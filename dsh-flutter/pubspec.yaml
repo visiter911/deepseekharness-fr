@@ -1,0 +1,98 @@
+name: dsh_flutter
+description: "DeepSeek Harness Android 客户端（Flutter）"
+publish_to: 'none'
+# 版本号规则：<semver>+<versionCode>。versionCode 必须**递增**，
+# 否则手机上装同 versionCode 的包会被安装器当成「版本没变」，覆盖安装不生效
+# （踩过：连续几轮内核改动都打 1.9.2+23，装了却还是旧行为，且无法分辨）。
+# --split-per-abi 会在 base 上再加 ABI 偏移：arm64 +2000、x86_64 +4000，
+# 所以 base 24 时实际是 2024 / 4024，base 25 => 2025 / 4025。
+#
+# 1.9.4+25：本轮是内核大改（事件形状 / LLM 请求体 / 工具面 / 安全 / compaction），
+# 版本号必须跨过设备上已装的 4023，否则覆盖安装不生效。
+#
+# 1.9.5+26：实机点击测试修掉三个 UI bug
+#   * <system-reminder> 注入被画成用户气泡（判据从正文前缀改为 source.kind，
+#     并覆盖 goal 注入）
+#   * 引导页空 API Key 能进主界面（改为必填校验）
+#   注：用户报的「打开模型列表时标题闪烁」在 emulator-5554 上**未能复现**
+#       （无损截图逐区域比对：标题/预览版胶囊/鱼/workspace 行/输入卡 差异均为 0，
+#        1.9.4 与 1.9.5 无差别）。曾加的 RepaintBoundary 因无法证明有效已撤除。
+#        该现象更可能是真机 GPU/Impeller 特有，需在实机复测。
+#
+# 1.9.7+28：修设置页「模型」卡头 provider 名被截断成 "De..."（Flexible + Spacer
+#   平分宽度；原版 rowHead 只有 rowIdentity + rowActions，无 Spacer）。
+# 1.9.8+29：首页 agent preset 胶囊改读内核真实预设
+#   （standard/ptc/minimal/cordis），此前写死 default/快速/深度 且点击不落库。
+# 1.9.9+30：修「获取可用模型」后保存失败（模型行缺 context_window/
+#   max_output 时无默认值补齐，_validate 判「上下文窗口必须是正数」）。
+# 1.9.10+31：目标条移除自创的「完成目标」「标记受阻」两颗按钮 —— 原版
+#   GoalBar 非编辑态只有 edit/clear/(pause|resume) 三个，且插件 Remote 全集
+#   无 complete/block。这两个按钮在 320px 屏上把目标正文挤到 43px（截成
+#   "finish..."），移除后实测 90.5px。
+# 1.9.12+33：设置页「当前版本」改为运行时读 PackageInfo（package_info_plus），
+#   不再在 general_section.dart 里写死 —— 以前那里写死 1.9.2，界面与包版本脱节。
+#   此后**只改本文件这一行**：界面自动跟随，不用再改第二处。
+version: 1.9.12+33
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  # Dart FFI：加载内置 C++ 内核（libdsh_core.so）
+  ffi: ^2.1.3
+  # HTTP 与真正的 WebSocket（dart:io 自带，但高层 API 更省事）
+  web_socket_channel: ^3.0.1
+  # Markdown 渲染：内核的回复是 markdown，原版 UI 就是这样渲染的
+  flutter_markdown_plus: ^1.0.3
+  # 代码高亮（原版 UI 有代码块着色）
+  flutter_highlight: ^0.7.0
+  highlight: ^0.7.0
+  # 相对时间、时区处理
+  intl: ^0.20.2
+  material_ui: ^1.11.1
+  xterm: ^4.0.0
+  webview_flutter: ^4.14.1
+  pdfx: ^2.11.0
+  # 字素（grapheme）切分：lib/dsh/process_groups.dart 的 160 字素截断直接用
+  # Characters，Flutter SDK 经 flutter 依赖也传递带入，但直接 import 要显式声明。
+  # 版本按 pubspec.lock 锁定的 1.4.1 固定，不用 ^ 大范围。
+  characters: 1.4.1
+  # 「在系统浏览器中打开」（原版 BrowserBody.tsx:99-101 的 window.open）：
+  # 安卓侧等价物是起一条 ACTION_VIEW Intent，url_launcher 包的就是它，
+  # 与 webview_flutter 一样是纯客户端插件，零内核改动。
+  url_launcher: ^6.3.2
+  # 设置页「当前版本」读真实版本：Android 上 PackageInfo.version = versionName
+  # （即 pubspec 的 version 冒号前半段），buildNumber = 冒号后的 versionCode。
+  # 有了它，改版本只需改本文件的 version 一处，界面自动跟随。
+  package_info_plus: ^10.2.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  test: ^1.32.0
+
+flutter:
+  uses-material-design: true
+  # 插件宿主的输入资源：
+  #   css/    设计令牌与控件样式（与插件版本无关），加上**兜底**的两份
+  #           module.css（类名哈希可能与本机插件版本不符，主路径是内核
+  #           的 plugin/slots -> stylesheets）。
+  #   plugin/ 图标几何表（icons.json）。
+  # 不声明这一段，APK 的 flutter_assets 里就只有 MaterialIcons 与 shaders，
+  # AssetManifest.bin 只有 107 B，运行时 rootBundle.load 一律
+  # "Unable to load asset"。
+  assets:
+    - assets/css/
+    - assets/plugin/
+    # 内置 PowerShell 7 运行时（两架构各一份 zip，由
+    # tools/pwsh-android/build.ps1 -Stage 产出；首启时 Flutter 侧按 ABI 选一份
+    # 解压到 <home>/pwsh，见 lib/dsh/pwsh_install.dart）。
+    # 为什么打 zip 而不是原样铺 250 个文件：APK 里 zip 还能再压一次，
+    # 直接铺 flat 会让 flutter_assets 多 250 个 entry 且不再压缩。
+    - assets/pwsh/
+
+
+

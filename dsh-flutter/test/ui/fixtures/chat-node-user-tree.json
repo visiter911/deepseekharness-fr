@@ -1,0 +1,117 @@
+{
+  "type": "#fragment",
+  "props": {},
+  "children": [
+    {
+      "type": "div",
+      "key": null,
+      "props": {
+        "className": "Sixlwa_userRow",
+        "data-actions-reveal": "always"
+      },
+      "children": [
+        {
+          "type": "div",
+          "key": null,
+          "props": {
+            "className": "Sixlwa_userStack"
+          },
+          "children": [
+            {
+              "type": "div",
+              "key": null,
+              "props": {
+                "className": "Sixlwa_bubble"
+              },
+              "children": [
+                {
+                  "type": "#text",
+                  "props": {
+                    "value": "列一下文件"
+                  },
+                  "children": []
+                },
+                {
+                  "type": "#fragment",
+                  "props": {},
+                  "children": []
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "div",
+          "key": null,
+          "props": {
+            "className": "xzv4MW_actions"
+          },
+          "children": [
+            {
+              "type": "span",
+              "key": null,
+              "props": {
+                "className": "xzv4MW_timeStart"
+              },
+              "children": [
+                {
+                  "type": "#text",
+                  "props": {
+                    "value": "11月23日 10:44"
+                  },
+                  "children": []
+                }
+              ]
+            },
+            {
+              "type": "button",
+              "key": null,
+              "props": {
+                "type": "button",
+                "className": "xzv4MW_action",
+                "aria-label": "copy",
+                "onClick": {
+                  "__fn": "fn:0",
+                  "__ev": "onClick"
+                },
+                "data-tooltip": "copy",
+                "data-tooltip-side": "bottom"
+              },
+              "children": [
+                {
+                  "type": "svg",
+                  "key": null,
+                  "props": {
+                    "width": 16,
+                    "height": 16,
+                    "data-icon": "dsw-icon-copy-outline-regular",
+                    "aria-hidden": "true"
+                  },
+                  "children": [
+                    {
+                      "type": "use",
+                      "key": null,
+                      "props": {
+                        "href": "#dsw-icon-copy-outline-regular"
+                      },
+                      "children": []
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "div",
+      "key": null,
+      "props": {
+        "data-dsh-slot": "user"
+      },
+      "children": []
+    }
+  ]
+}
+

@@ -1,0 +1,363 @@
+'use strict';
+// tools/share_server.js —— 本机 APK 下载页（局域网内任何设备可访问）。
+//
+// 为什么存在：_share/ 里放构建产物，这个脚本把它们挂成一个网页，
+//   http://<本机 LAN IP>:8899/          → 下载页
+//   http://<本机 LAN IP>:8899/<文件名>  → 直接下 APK
+//
+// 端口 8899 是因为本机已有只针对该端口的入站防火墙规则
+// （_share/_fw.ps1 创建，DisplayName = \"DSH APK share 8899\"），
+// 换端口就得再加一条规则。
+//
+// 用法：node tools/share_server.js [端口]
+
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const os = require('node:os');
+
+const PORT = Number(process.argv[2] || 8899);
+const ROOT = path.resolve(__dirname, '..', '_share');
+
+/// 每个 APK 的说明。只写实测已知的事实，不写推测的能力清单。
+const NOTES = {
+  // 分 ABI 两个包：每个只带自己那份 pwsh zip，单包约 52 MB。
+  // 为什么不再出「通用版」：内置了 PowerShell 运行时（28 MB 的 zip），
+  // 两个 ABI 合一起会到 104 MB，超过 100 MB 硬线。
+  // 为什么没有 armeabi-v7a：内核只构建了 arm64-v8a 与 x86_64 两个 ABI，
+  // v7a 包里没有 libdsh_core.so，装上跑不起来，所以不发布。
+  'DSH-1.9.2-arm64-v8a.apk': {
+    title: 'DSH 1.9.2 · arm64-v8a',
+    tag: '推荐',
+    lines: [
+      '真机（绝大多数安卓手机/平板）用这个',
+      '内置 PowerShell 7 运行时，首次启动自动解压到应用私有目录',
+    ],
+  },
+  'DSH-1.9.2-x86_64.apk': {
+    title: 'DSH 1.9.2 · x86_64',
+    tag: '模拟器',
+    lines: ['安卓模拟器 / x86 设备用这个', '与 arm64 版功能完全相同，只是 ABI 不同'],
+  },
+
+  'DSH-1.9.4-arm64-v8a.apk': {
+    title: 'DSH 1.9.4 · arm64-v8a',
+    tag: '推荐',
+    lines: [
+      '真机（绝大多数安卓手机/平板）用这个',
+      '内核大改：事件形状 / LLM 请求体 / 工具面 / 安全 / 上下文压缩',
+      '修掉 TLS 握手失败（ssl_err=5）：真机连打 180 次握手 0 失败',
+      '新增 edit / job_list / job_output / job_kill / web_search / web_fetch 工具',
+      '内置 PowerShell 7 运行时，首次启动自动解压到应用私有目录',
+    ],
+  },
+  'DSH-1.9.4-x86_64.apk': {
+    title: 'DSH 1.9.4 · x86_64',
+    tag: '模拟器',
+    lines: [
+      '安卓模拟器 / x86 设备用这个',
+      '与 arm64 版功能完全相同，只是 ABI 不同',
+      'versionCode 4025（arm64 为 2025）',
+    ],
+  },
+
+  'DSH-1.9.3-arm64-v8a.apk': {
+    title: 'DSH 1.9.3 · arm64-v8a',
+    tag: '历史',
+    lines: ['上一轮构建，保留作回退'],
+  },
+  'DSH-1.9.3-x86_64.apk': {
+    title: 'DSH 1.9.3 · x86_64',
+    tag: '历史',
+    lines: ['上一轮构建，保留作回退'],
+  },
+
+  'DSH-1.9.2.apk': {
+    title: 'DSH 1.9.2（旧）',
+    tag: '历史',
+    lines: ['上一轮构建，保留作回退'],
+  },
+
+  'DSH-1.9.11-arm64-v8a.apk': {
+    title: 'DSH 1.9.11 · arm64-v8a',
+    tag: '推荐',
+    lines: [
+      '真机（绝大多数安卓手机/平板）用这个',
+      '过程分组：同一轮相邻的工具调用合成一组，组头显示「已完成，用时 N」',
+      '技能菜单：输入 / 可同时选命令与技能，已发文本里的 /名字 显示为技能 chip',
+      '输入区：草稿按会话保存、选中文本可引用、命令幽灵提示、图片/文件引用 chip',
+      '工具卡：read_image 图片卡、web 搜索来源卡、问答转录卡；终端行显示退出码胶囊',
+      '作业面板：运行中/已结束分组、行内输出展开与复制、状态时长',
+      '设置：字号/代码字号/终端字号/字体族可调、连接状态指示、账号退出确认、模型目录与行排序',
+      '定时任务：详情页可改名称与指令、执行位置可选、会话顶部任务目录、会话行时钟标记',
+      '插件：包详情页、安装源选择、预设模式指南、插件市场发现页',
+      '本版说明：附件上传、模型徽标、计划审阅、Cordis 面板仍缺内核数据源，界面上不显示',
+      '内置 PowerShell 7 运行时，首次启动自动解压到应用私有目录',
+      'versionCode 2032',
+    ],
+  },
+  'DSH-1.9.11-x86_64.apk': {
+    title: 'DSH 1.9.11 · x86_64',
+    tag: '模拟器',
+    lines: [
+      '安卓模拟器 / x86 设备用这个',
+      '与 arm64 版功能完全相同，只是 ABI 不同',
+      '本轮已在 android-36 x86_64 模拟器上实测启动与设置页字体组',
+      'versionCode 4032',
+    ],
+  },
+
+  // ---- 高斯泼溅相机采集端 ----
+  // 真机（含小米17）与模拟器都直接用同一个通用包：这个包同时带 arm64 + x86_64
+  // 两套 ABI，装上即可，不需要像 DSH 那样分两个包发。
+  'GSplat-Camera-1.5-udp-discovery.apk': {
+    title: 'GSplat Camera 1.5',
+    tag: '高斯泼溅',
+    lines: [
+      '手机当相机，把画面实时推到电脑上的 3DGS 管线',
+      '不用填电脑 IP：启动后在局域网广播自动找后端（电脑上的后端会应答）',
+      '首次启动需授予相机权限',
+    ],
+  },
+
+  'flclash-aws.yaml': {
+    title: 'FlClash 配置 · AWS 悉尼 Hysteria2',
+    tag: '配置',
+    lines: [
+      '只让 Claude / ChatGPT 走 AWS 悉尼隧道，其余全部直连',
+      'FlClash 里删掉旧配置后导入；需管理员运行并开启 TUN',
+      '文件内含节点密码，别转发给别人',
+    ],
+  },
+};
+
+const TITLE = '局域网下载';
+
+// _share 里还堆着几百个调试产物（xml / ps1 / png / mp4），白名单必须精确到扩展名，
+// 放宽成"任意文件"会把它们一起暴露给局域网内所有设备。
+const ALLOWED_EXT = new Set(['.apk', '.yaml']);
+
+function isAllowed(name) {
+  return ALLOWED_EXT.has(path.extname(name).toLowerCase());
+}
+
+function humanBytes(n) {
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  return (n / 1024 / 1024).toFixed(2) + ' MB';
+}
+
+/// 列出 _share 下的 apk，按修改时间倒序（新的排前面）。
+function listApks() {
+  let entries;
+  try {
+    entries = fs.readdirSync(ROOT);
+  } catch (error) {
+    return [];
+  }
+  const out = [];
+  for (const name of entries) {
+    if (!isAllowed(name)) continue;
+    const full = path.join(ROOT, name);
+    let stat;
+    try {
+      stat = fs.statSync(full);
+    } catch (error) {
+      continue;
+    }
+    if (!stat.isFile()) continue;
+    const note = NOTES[name] || { title: name, tag: '', lines: [] };
+    out.push({
+      name: name,
+      title: note.title,
+      tag: note.tag,
+      lines: note.lines,
+      bytes: stat.size,
+      mtime: stat.mtime,
+      full: full,
+    });
+  }
+  out.sort((a, b) => b.mtime - a.mtime);
+  return out;
+}
+
+/// sha256 按 mtime+size 缓存：每次请求重算 48 MB 太浪费。
+const hashCache = new Map();
+function sha256Of(file) {
+  const stat = fs.statSync(file);
+  const cached = hashCache.get(file);
+  if (cached !== undefined && cached.mtime === stat.mtimeMs && cached.size === stat.size) {
+    return cached.hash;
+  }
+  const hash = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  hashCache.set(file, { mtime: stat.mtimeMs, size: stat.size, hash: hash });
+  return hash;
+}
+
+function esc(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/\"/g, '&quot;');
+}
+
+function renderCard(a) {
+  const sha = sha256Of(a.full);
+  const when = new Date(a.mtime).toLocaleString('zh-CN', { hour12: false });
+  const parts = [];
+  parts.push('<article class=\"card\">');
+  parts.push('  <div class=\"head\">');
+  parts.push('    <h2>' + esc(a.title) + '</h2>');
+  if (a.tag) parts.push('    <span class=\"tag\">' + esc(a.tag) + '</span>');
+  parts.push('  </div>');
+  parts.push('  <div class=\"meta\">' + esc(a.name) + '</div>');
+  if (a.lines.length > 0) {
+    parts.push('  <ul>' + a.lines.map(function (l) { return '<li>' + esc(l) + '</li>'; }).join('') + '</ul>');
+  }
+  parts.push('  <dl>');
+  parts.push('    <dt>大小</dt><dd>' + humanBytes(a.bytes) + '（' + a.bytes.toLocaleString('en-US') + ' 字节）</dd>');
+  parts.push('    <dt>构建时间</dt><dd>' + esc(when) + '</dd>');
+  parts.push('    <dt>SHA-256</dt><dd class=\"mono\">' + esc(sha) + '</dd>');
+  parts.push('  </dl>');
+  parts.push('  <a class=\"dl\" href=\"/' + encodeURIComponent(a.name) + '\">下载 ' + humanBytes(a.bytes) + '</a>');
+  parts.push('</article>');
+  return parts.join('\n');
+}
+
+/// 页面骨架。HTML 里有大量花括号与反引号，所以不用模板字面量：
+/// 一旦模板里出现反引号，整个文件就没法在 Node 里解析（已踩过）。
+function renderPage(apks) {
+  const cards = apks.map(renderCard).join('\n');
+  const body = [
+    '<!doctype html>',
+    '<html lang=\"zh-CN\">',
+    '<head>',
+    '<meta charset=\"utf-8\">',
+    '<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">',
+    '<title>' + TITLE + '</title>',
+    '<style>',
+    '  :root { color-scheme: light dark; }',
+    '  * { box-sizing: border-box; }',
+    '  body { margin: 0; padding: 24px 16px 48px;',
+    '    font: 15px/1.6 -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", sans-serif;',
+    '    background: #f6f7f9; color: #1a1c20; }',
+    '  @media (prefers-color-scheme: dark) {',
+    '    body { background: #15171a; color: #e8eaed; }',
+    '    .card { background: #1e2126; border-color: #2e3238; }',
+    '    .meta, dd { color: #9aa0a6; }',
+    '    dt { color: #80868b; }',
+    '    .dl { background: #2a5fd6; }',
+    '    .tag { background: #1b2b4d; color: #8ab0ff; }',
+    '  }',
+    '  .wrap { max-width: 720px; margin: 0 auto; }',
+    '  header { margin-bottom: 20px; }',
+    '  h1 { font-size: 22px; margin: 0 0 6px; }',
+    '  .sub { color: #6b7280; font-size: 13px; margin: 0; }',
+    '  .card { background: #fff; border: 1px solid #e3e6ea; border-radius: 14px;',
+    '    padding: 16px 18px; margin: 0 0 14px; }',
+    '  .head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }',
+    '  .head h2 { font-size: 17px; margin: 0; }',
+    '  .tag { font-size: 11px; padding: 2px 8px; border-radius: 999px;',
+    '    background: #e8f0fe; color: #1a56db; }',
+    '  .meta { font-size: 12px; color: #6b7280; margin: 2px 0 8px;',
+    '    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }',
+    '  ul { margin: 6px 0 10px; padding-left: 18px; font-size: 13px; color: #4b5563; }',
+    '  dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px;',
+    '    margin: 0 0 14px; font-size: 12px; }',
+    '  dt { color: #6b7280; }',
+    '  dd { margin: 0; color: #4b5563; }',
+    '  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;',
+    '    word-break: break-all; }',
+    '  .dl { display: inline-block; padding: 9px 18px; border-radius: 10px;',
+    '    background: #1a56db; color: #fff; text-decoration: none; font-size: 14px; }',
+    '  footer { margin-top: 22px; font-size: 12px; color: #9aa0a6; line-height: 1.7; }',
+    '</style>',
+    '</head>',
+    '<body>',
+    '<div class=\"wrap\">',
+    '  <header>',
+    '    <h1>' + TITLE + '</h1>',
+    '    <p class=\"sub\">共 ' + apks.length + ' 个文件，点下面的按钮直接下载。</p>',
+    '  </header>',
+    cards,
+    '  <footer>',
+    '    <p>安装前请在系统设置里允许「安装未知来源应用」。<br>',
+    '    校验方法：下载后比对 SHA-256，与页面上的一致即为完整文件。</p>',
+    '  </footer>',
+    '</div>',
+    '</body>',
+    '</html>',
+  ];
+  return body.join('\n');
+}
+
+const server = http.createServer(function (req, res) {
+  const url = new URL(req.url, 'http://localhost');
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('method not allowed');
+    return;
+  }
+  if (url.pathname === '/' || url.pathname === '/index.html') {
+    const apks = listApks();
+    const body = renderPage(apks);
+    res.writeHead(200, {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+    });
+    res.end(req.method === 'HEAD' ? undefined : body);
+    return;
+  }
+  const name = decodeURIComponent(url.pathname.replace(/^\//, ''));
+  // 只允许 _share 下真实存在的 apk：任何路径穿越都落到 404。
+  const target = path.join(ROOT, name);
+  if (path.dirname(target) !== ROOT || !isAllowed(name)) {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('not found');
+    return;
+  }
+  let stat;
+  try {
+    stat = fs.statSync(target);
+  } catch (error) {
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('not found');
+    return;
+  }
+  res.writeHead(200, {
+    'content-type': name.toLowerCase().endsWith('.apk')
+      ? 'application/vnd.android.package-archive'
+      : 'text/yaml; charset=utf-8',
+    'content-length': stat.size,
+    'content-disposition': 'attachment; filename=\"' + name.replace(/\"/g, '') + '\"',
+    'cache-control': 'no-store',
+  });
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  fs.createReadStream(target).pipe(res);
+});
+
+function lanUrls() {
+  const out = [];
+  const nets = os.networkInterfaces();
+  for (const name of Object.keys(nets)) {
+    for (const net of nets[name] || []) {
+      if (net.family !== 'IPv4' || net.internal) continue;
+      // 跳过 Hyper-V 的 198.18.x 段（它不对外）。
+      if (net.address.startsWith('198.18.')) continue;
+      out.push('http://' + net.address + ':' + PORT + '/');
+    }
+  }
+  return out;
+}
+
+server.listen(PORT, '0.0.0.0', function () {
+  console.log('[share] 目录 ' + ROOT);
+  const apks = listApks();
+  console.log('[share] 可下载文件 ' + apks.length + ' 个:');
+  for (const a of apks) console.log('  ' + a.name + '  ' + humanBytes(a.bytes));
+  console.log('[share] 下载页地址:');
+  for (const u of lanUrls()) console.log('  ' + u);
+  console.log('[share] 仅本机: http://127.0.0.1:' + PORT + '/');
+});

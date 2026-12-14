@@ -1,0 +1,373 @@
+[
+  {
+    "type": "event",
+    "event": {
+      "type": "user/message",
+      "seq": 0,
+      "time": 1795430698474,
+      "data": {
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "列一下文件"
+            }
+          ]
+        },
+        "source": {
+          "kind": "user"
+        }
+      }
+    }
+  },
+  {
+    "type": "event",
+    "event": {
+      "type": "session/title",
+      "seq": 1,
+      "time": 1795430698501,
+      "data": {
+        "title": "列一下文件",
+        "source": {
+          "kind": "fallback"
+        }
+      }
+    }
+  },
+  {
+    "type": "event",
+    "event": {
+      "type": "turn/start",
+      "seq": 2,
+      "time": 1795430698510,
+      "data": {
+        "turn": 1
+      }
+    }
+  },
+  {
+    "type": "event",
+    "event": {
+      "type": "step/start",
+      "seq": 3,
+      "time": 1795430698510,
+      "data": {
+        "turn": 1,
+        "step": 1
+      }
+    }
+  },
+  {
+    "type": "event",
+    "event": {
+      "type": "tool/call",
+      "seq": 4,
+      "time": 1795430698662,
+      "data": {
+        "turn": 1,
+        "step": 1,
+        "callId": "call_w1",
+        "name": "write",
+        "arguments": "{\"path\":\"notes/hello.txt\",\"content\":\"a\\nb\\nc\\n\"}"
+      }
+    }
+  },
+  {
+    "type": "event",
+    "event": {
+      "type": "tool/result",
+      "seq": 5,
+      "time": 1795430698726,
+      "data": {
+        "turn": 1,
+        "step": 1,
+        "message": {
+          "id": "result-call_w1",
+          "role": "tool",
+          "toolCallId": "call_w1",
+          "isError": false,
+          "source": {
+            "kind": "tool",
+            "callId": "call_w1"
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "已写入 notes/hello.txt（6 字节）"
+            }
+          ]
+        },
+        "result": {
+          "text": "已写入 notes/hello.txt（6 字节）",
+          "ok": true,
+          "meta": {
+            "path": "/storage/emulated/0/Android/data/com.deepseek.dsh_flutter/files/dsh/workspace/notes/hello.txt",
+            "bytes": 6,
+            "diffs": [
+              {
+                "path": "/storage/emulated/0/Android/data/com.deepseek.dsh_flutter/files/dsh/workspace/notes/hello.txt",
+                "oldText": null,
+                "newText": "a\nb\nc\n"
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "event",
+    "event": {
+      "type": "step/end",
+      "seq": 6,
+      "time": 1795430698730,
+      "data": {
+        "turn": 1,
+        "step": 1
+      }
+    }
+  },
+  {
+    "type": "event",
+    "event": {
+      "type": "step/start",
+      "seq": 7,
+      "time": 1795430698730,
+      "data": {
+        "turn": 1,
+        "step": 2
+      }
+    }
+  },
+  {
+    "type": "event",
+    "event": {
+      "type": "tool/call",
+      "seq": 8,
+      "time": 1795430698884,
+      "data": {
+        "turn": 1,
+        "step": 2,
+        "callId": "call_r1",
+        "name": "read",
+        "arguments": "{\"path\":\"notes/hello.txt\"}"
+      }
+    }
+  },
+  {
+    "type": "event",
+    "event": {
+      "type": "tool/result",
+      "seq": 9,
+      "time": 1795430698918,
+      "data": {
+        "turn": 1,
+        "step": 2,
+        "message": {
+          "id": "result-call_r1",
+          "role": "tool",
+          "toolCallId": "call_r1",
+          "isError": false,
+          "source": {
+            "kind": "tool",
+            "callId": "call_r1"
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "1: a\n2: b\n3: c\n"
+            }
+          ]
+        },
+        "result": {
+          "text": "1: a\n2: b\n3: c\n",
+          "ok": true,
+          "meta": {
+            "path": "/storage/emulated/0/Android/data/com.deepseek.dsh_flutter/files/dsh/workspace/notes/hello.txt",
+            "offset": 1,
+            "limit": 2000,
+            "lines": 3,
+            "endLine": 3,
+            "truncated": false,
+            "linesTruncated": 0
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "event",
+    "event": {
+      "type": "step/end",
+      "seq": 10,
+      "time": 1795430698918,
+      "data": {
+        "turn": 1,
+        "step": 2
+      }
+    }
+  },
+  {
+    "type": "event",
+    "event": {
+      "type": "step/start",
+      "seq": 11,
+      "time": 1795430698918,
+      "data": {
+        "turn": 1,
+        "step": 3
+      }
+    }
+  },
+  {
+    "type": "event",
+    "event": {
+      "type": "tool/call",
+      "seq": 12,
+      "time": 1795430698992,
+      "data": {
+        "turn": 1,
+        "step": 3,
+        "callId": "call_s1",
+        "name": "shell",
+        "arguments": "{\"command\":\"echo hi\"}"
+      }
+    }
+  },
+  {
+    "type": "event",
+    "event": {
+      "type": "tool/result",
+      "seq": 13,
+      "time": 1795430701663,
+      "data": {
+        "turn": 1,
+        "step": 3,
+        "message": {
+          "id": "result-call_s1",
+          "role": "tool",
+          "toolCallId": "call_s1",
+          "isError": false,
+          "source": {
+            "kind": "tool",
+            "callId": "call_s1"
+          },
+          "content": [
+            {
+              "type": "text",
+              "text": "hi\n"
+            }
+          ]
+        },
+        "result": {
+          "text": "hi\n",
+          "stdout": "hi\n",
+          "stderr": "",
+          "exitCode": 0,
+          "timedOut": false,
+          "meta": {
+            "exitCode": 0,
+            "timedOut": false
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "event",
+    "event": {
+      "type": "step/end",
+      "seq": 14,
+      "time": 1795430701664,
+      "data": {
+        "turn": 1,
+        "step": 3
+      }
+    }
+  },
+  {
+    "type": "event",
+    "event": {
+      "type": "step/start",
+      "seq": 15,
+      "time": 1795430701664,
+      "data": {
+        "turn": 1,
+        "step": 4
+      }
+    }
+  },
+  {
+    "type": "event",
+    "event": {
+      "type": "step/end",
+      "seq": 16,
+      "time": 1795430701810,
+      "data": {
+        "turn": 1,
+        "step": 4
+      }
+    }
+  },
+  {
+    "type": "event",
+    "event": {
+      "type": "assistant/message",
+      "seq": 17,
+      "time": 1795430701810,
+      "data": {
+        "turn": 1,
+        "step": 4,
+        "message": {
+          "id": "assistant-1-4",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "我先写一个文件。写完了，读回来也正常，shell 也跑了。"
+            }
+          ],
+          "source": {
+            "kind": "model",
+            "provider": "deepseek-official",
+            "model": "mock-model"
+          }
+        }
+      }
+    }
+  },
+  {
+    "type": "event",
+    "event": {
+      "type": "turn/end",
+      "seq": 18,
+      "time": 1795430701810,
+      "data": {
+        "turn": 1,
+        "reason": {
+          "kind": "completed"
+        }
+      }
+    }
+  },
+  {
+    "type": "event",
+    "event": {
+      "type": "workspace/changes",
+      "seq": 19,
+      "time": 1795430701811,
+      "data": {
+        "files": [
+          {
+            "path": "notes/hello.txt",
+            "added": 3,
+            "removed": 0
+          }
+        ],
+        "added": 3,
+        "removed": 0
+      }
+    }
+  }
+]

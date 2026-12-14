@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+# dsh-flutter/assets/pwsh/.gitignore —— 运行时产物不入库。
+#
+# 这两个 zip 由 tools/pwsh-android/build.ps1 生成（每个约 28 MB），
+# 作者在 tools/pwsh-android/.gitignore 里已明确「产物一律不入库」，
+# 但产物复制到 assets/ 这一层时绕过了那条规则，于是被提交进了仓库。
+#
+# 首次启动时 lib/dsh/pwsh_install.dart 按 ABI 选一份解压到 <home>/pwsh；
+# 没有 zip 时该路径会失败，但 bash 工具仍可用 —— 需要的开发者跑一次
+# tools/pwsh-android/build.ps1 即可重建。
+*.zip

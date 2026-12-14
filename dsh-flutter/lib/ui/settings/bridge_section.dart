@@ -1,0 +1,908 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:material_ui/material_ui.dart';
+
+import '../../dsh/client.dart';
+import '../../dsh/models.dart';
+import '../../dsh/theme.dart';
+import 'settings_data.dart';
+import 'settings_rows.dart';
+
+/// 「电脑连接」section（原版没有这一段，是手机端补的）。
+///
+/// 内核已有 `bridge/status`、`bridge/probe`、`bridge/pair`、`bridge/ticket`、
+/// `bridge/rekey` 五个无参端点（见 `dsh-core-cpp/src/core/engine.cc` 里同名
+/// Engine::BridgeStatus / BridgeProbe / BridgePair / BridgeTicket /
+/// Engine::BridgeRekey），参数全部从设置层 `bridge` namespace（或 home 目录的
+/// device.json）现读现用。所以这里不做任何网络请求拼装：六个字段照 schema
+/// 读写，端点原样调用。
+///
+/// 与其它 section 的差异只有「读哪个命名空间」和「额外调几个 RPC」，
+/// 视觉一律复用 [SettingsRow] / [SettingsTextField]，不新造样式。
+///
+/// 界面上刻意只暴露三个动作：配对（bridge/pair）、换票（bridge/ticket）、
+/// 重新配对（bridge/rekey）。**不做定时换票**：后台轮询会在用户不知情时
+/// 把凭据续期，出问题时更难查，所以只有用户点了才换。
+///
+/// 刻意**不做**「搬到电脑」入口：那条路的内核端点还没做完，先摆按钮
+/// 只会让用户点到一个必然失败的东西。
+class BridgeSection extends StatefulWidget {
+  const BridgeSection({super.key, required this.pal, required this.client});
+
+  final DshPalette pal;
+  final DshClient client;
+
+  @override
+  State<BridgeSection> createState() => _BridgeSectionState();
+}
+
+/// 一个桥接字段的静态描述（key 与内核 `bridge` schema 的 dict 同名）。
+class _BridgeField {
+  const _BridgeField(this.key, this.title, this.hint, this.fallbackDescription);
+
+  final String key;
+  final String title;
+  final String hint;
+
+  /// `settings/describe` 里读不到 description 时的兜底文案。
+  final String fallbackDescription;
+}
+
+/// 顺序与内核 `settings/endpoints.cc` 的 bridge dict 一致。
+const List<_BridgeField> _fields = <_BridgeField>[
+  _BridgeField(
+    'host',
+    '电脑 IP',
+    '例如 192.168.1.114',
+    '电脑侧局域网 IP，手机内核会主动连这个地址',
+  ),
+  _BridgeField(
+    'port',
+    '端口',
+    '默认 53900',
+    '桥接端口；留空表示用默认 53900',
+  ),
+  _BridgeField(
+    'device_id',
+    '设备 id',
+    'phone-<uuid>',
+    '配对设备 id，由电脑侧 /bridge/auth 分配',
+  ),
+  _BridgeField(
+    'ticket',
+    'ticket',
+    '粘贴 ticket',
+    '桥接 ticket（/bridge/auth 换得，15 分钟过期；因此不隐藏，方便核对）',
+  ),
+  _BridgeField(
+    'ca_file',
+    '钉住的 CA 文件',
+    '/path/to/bridge-ca.pem',
+    '钉住的自签 CA 文件（PEM 路径），证书按逐字节比对，不按链校验',
+  ),
+  _BridgeField(
+    'server_name',
+    'TLS 主机名校验名',
+    'localhost',
+    'TLS 主机名校验名：host 填 IP 时必须填（填证书里的 DNS 名，'
+        '如 localhost / dsh-lan-bridge），否则握手会 verify=62',
+  ),
+];
+
+class _BridgeSectionState extends State<BridgeSection> {
+  late final SettingsData _data = SettingsData(widget.client);
+
+  /// key -> 输入框控制器；失焦/回车才写回，避免每敲一个字刷一次 CAS 写。
+  final Map<String, TextEditingController> _ctl = <String, TextEditingController>{};
+
+  Map<String, dynamic>? _status;
+  String? _statusError;
+
+  Map<String, dynamic>? _probe;
+  String? _probeError;
+  bool _probing = false;
+
+  /// 配对 / 换票 / 重新配对三个动作各自的进行中标记。
+  ///
+  /// 分开三个而不是共用一个 _busy：三个按钮要各自转自己的圈，
+  /// 且要能独立防连点（与自检的 _probing 同一套做法）。
+  bool _pairing = false;
+  bool _ticketing = false;
+  bool _rekeying = false;
+
+  /// 「凭据」行展示用的 bridge/ticket 快照（原样存 `bridge/ticket` 的返回值）。
+  ///
+  /// 为什么单独存一份而不从 _data 读：`bridge/status` 不回 expiresAt，
+  /// 而「票还有没有效」只有拿 expiresAt 和本机时钟比才知道。
+  /// 写入者只有配对/换票/重新配对三个动作的回调：这一行是**只读展示**，
+  /// 进页面不会自己发 `bridge/ticket`（那会顺手换票、甚至替用户续期）。
+  Map<String, dynamic>? _ticketView;
+
+  /// 服务端值只补一次（describe 回来后），之后用户输入优先。
+  bool _syncedFromServer = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // 用当前值初始化：此刻 describe 还没回来，拿到的是空默认值；
+    // 真正的服务端值在 _onData 里补一次（见 [_syncControllers]）。
+    for (final f in _fields) {
+      _ctl[f.key] = TextEditingController(text: _data.stringOf('bridge', f.key));
+    }
+    _data.addListener(_onData);
+    unawaited(_data.load());
+    // 状态与设置是两条独立的数据面：设置还没读回来也能先问一次连接状态。
+    unawaited(_refreshStatus());
+  }
+
+  @override
+  void dispose() {
+    for (final c in _ctl.values) {
+      c.dispose();
+    }
+    _data.removeListener(_onData);
+    _data.dispose();
+    super.dispose();
+  }
+
+  void _onData() {
+    if (!mounted) return;
+    _syncControllers();
+    setState(() {});
+  }
+
+  void _syncControllers() {
+    if (_syncedFromServer || _data.loading) return;
+    _syncedFromServer = true;
+    for (final f in _fields) {
+      final c = _ctl[f.key];
+      final v = _data.stringOf('bridge', f.key);
+      // 用户已经改过的框不覆盖：否则慢网下一次 describe 会把输入吞掉。
+      if (c != null && c.text.isEmpty && v.isNotEmpty) c.text = v;
+    }
+  }
+
+  /// 字段描述：优先读 schema 里的 description，读不到用本文件的兜底文案。
+  String _descriptionOf(_BridgeField f) {
+    final desc = asMap(_data.dictOf('bridge')[f.key])['description'];
+    if (desc is String && desc.trim().isNotEmpty) return desc;
+    return f.fallbackDescription;
+  }
+
+  /// 失焦/回车写回一个字段。值没变就不写——CAS 写会把 revision 推高。
+  Future<void> _commit(String key, String raw) async {
+    final value = raw.trim();
+    if (value == _data.stringOf('bridge', key)) return;
+    final err = await _data.save('bridge', key, value);
+    if (!mounted) return;
+    if (err != null) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(content: Text('保存失败：$err', maxLines: 3)),
+      );
+      return;
+    }
+    // 端口/地址可能变了，重新问一次状态。
+    unawaited(_refreshStatus());
+  }
+
+  Future<void> _refreshStatus() async {
+    try {
+      final v = await widget.client.rpc('bridge/status', const {});
+      if (!mounted) return;
+      setState(() {
+        _status = v;
+        _statusError = null;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _statusError = e.toString();
+      });
+    }
+  }
+
+  /// 自检：`bridge/probe` 的业务失败是 200 + ok:false（不抛），
+  /// 所以这里必须读 `ok` 字段，catch 只兜传输层异常。
+  Future<void> _runProbe() async {
+    setState(() {
+      _probing = true;
+      _probe = null;
+      _probeError = null;
+    });
+    try {
+      final v = await widget.client.rpc('bridge/probe', const {});
+      if (!mounted) return;
+      setState(() => _probe = v);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _probeError = e.toString());
+    } finally {
+      if (mounted) setState(() => _probing = false);
+    }
+    if (!mounted) return;
+    // probe 会顺手更新内核里的 connected/lastError，状态行跟着刷新。
+    unawaited(_refreshStatus());
+  }
+
+  // ---------------------------------------------------------- 配对与换票
+  //
+  // 三个动作对应内核三个无参端点：配对（bridge/pair）、换票（bridge/ticket）、
+  // 重新配对（bridge/rekey）。它们的失败都是 **200 + ok:false（不抛）**，
+  // 所以每个回调都必须读 `ok` 字段，catch 只兜传输层异常。
+  //
+  // 刻意不做定时换票：后台轮询会在用户不知情时把凭据续期，出问题时更难查；
+  // 只有用户点「配对」或「换票」才换。
+
+  /// 取业务失败原文：`error` 可能是 `{code,message}`，也可能只是字符串。
+  ///
+  /// 一定要把 code 带出来（如 `pairing-disabled` / `not-paired`），
+  /// 只写一句「失败」的话用户在设置页里根本没法排查。
+  static String _errorText(Object? raw, String fallback) {
+    final Map<String, dynamic> m = asMap(raw);
+    if (m.isNotEmpty) {
+      final String code = m['code']?.toString() ?? '';
+      final String message = m['message']?.toString() ?? '';
+      if (code.isEmpty && message.isEmpty) return compactJson(raw);
+      if (code.isEmpty) return message;
+      if (message.isEmpty) return code;
+      return '$code：$message';
+    }
+    if (raw is String && raw.isNotEmpty) return raw;
+    return fallback;
+  }
+
+  void _toast(String text) {
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(content: Text(text, maxLines: 3)),
+    );
+  }
+
+  /// 剩余分钟（向上取整）；已过期或内核没给 expiresAt 时返回 null。
+  static int? _minutesLeft(int expiresAtMs) {
+    if (expiresAtMs <= 0) return null;
+    final int leftMs = expiresAtMs - DateTime.now().millisecondsSinceEpoch;
+    if (leftMs <= 0) return null;
+    return (leftMs / 60000).ceil();
+  }
+
+  /// 把新票摊到用户能看见的两处：ticket 输入框 + 「凭据」行，并写回设置层。
+  ///
+  /// **设置层里的 ticket 只是给人看的镜像**：内核真正的凭据落在 home 目录
+  /// 的 device.json 里（bridge/pair、bridge/ticket 自己写的），桥接请求根本
+  /// 不读设置层这一格。所以这里写回失败不算致命（票在内存/device.json 里仍然
+  /// 可用），也绝不反向用设置层的旧值去覆盖内核。
+  ///
+  /// 返回写回设置层时的错误文本；成功或无票可写时为 null。
+  Future<String?> _applyTicket(
+    Object? rawTicket,
+    Map<String, dynamic>? snapshot,
+  ) async {
+    final String ticket = rawTicket is String ? rawTicket : '';
+    if (mounted) {
+      setState(() => _ticketView = snapshot);
+      if (ticket.isNotEmpty) _ctl['ticket']?.text = ticket;
+    }
+    if (ticket.isEmpty) return null;
+    return _data.save('bridge', 'ticket', ticket);
+  }
+
+  /// 配对：内核本地生成（或复用）设备密钥，登记公钥到电脑，立刻换票落盘。
+  ///
+  /// 端点会**复用**已有密钥，所以按钮可以重复点（换电脑前应先点「重新配对」）；
+  /// 仍然用 [_pairing] 防连点，避免一次误触打出一串配对请求。
+  Future<void> _runPair() async {
+    if (_pairing) return;
+    setState(() => _pairing = true);
+    Map<String, dynamic>? v;
+    try {
+      v = await widget.client.rpc('bridge/pair', const {});
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _pairing = false);
+      _toast('配对请求失败：$e');
+      return;
+    }
+    if (!mounted) return;
+    setState(() => _pairing = false);
+    if (v['ok'] != true) {
+      _toast('配对失败：${_errorText(v['error'], '配对被拒')}');
+      unawaited(_refreshStatus());
+      return;
+    }
+    final String deviceId = v['deviceId']?.toString() ?? '';
+    final String? mirror = await _applyTicket(v['ticket'], v);
+    if (!mounted) return;
+    _toast(
+      mirror == null
+          ? '已配对（$deviceId）'
+          : '已配对（$deviceId），但设置层 ticket 没写回：$mirror',
+    );
+    // 配对会改内核里的 connected/lastError，状态行跟着刷新。
+    unawaited(_refreshStatus());
+  }
+
+  /// 换票：未过期（留 60 秒余量）时内核直接复用，过期才换新票。
+  ///
+  /// 用返回的 `reused` 区分文案：复用要告诉用户「票还能用多久」，
+  /// 换新票则给一句确认；剩余分钟一律按 expiresAt 与本机时钟算。
+  Future<void> _runTicket() async {
+    if (_ticketing) return;
+    setState(() => _ticketing = true);
+    Map<String, dynamic>? v;
+    try {
+      v = await widget.client.rpc('bridge/ticket', const {});
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _ticketing = false);
+      _toast('换票请求失败：$e');
+      return;
+    }
+    if (!mounted) return;
+    setState(() => _ticketing = false);
+    if (v['ok'] != true) {
+      final String code = asMap(v['error'])['code']?.toString() ?? '';
+      // not-paired 是最常见的一种：直接告诉用户点哪个按钮，别让他去翻字段。
+      if (code == 'not-paired') {
+        _toast('还没配对：先点「配对」');
+      } else {
+        _toast('换票失败：${_errorText(v['error'], '换票被拒')}');
+      }
+      unawaited(_refreshStatus());
+      return;
+    }
+    final bool reused = v['reused'] == true;
+    final String? mirror = await _applyTicket(v['ticket'], v);
+    if (!mounted) return;
+    final String tail = mirror == null ? '' : '；设置层 ticket 没写回：$mirror';
+    if (reused) {
+      final int? m = _minutesLeft(asInt(v['expiresAt']));
+      // 剩余分钟按 expiresAt 与本机时钟算、向上取整；算出来 <= 0 时说明内核对
+      // 「未过期」的判断与手机时钟不一致，这时不能再说「仍有效」，直接说已过期。
+      _toast(m == null ? '票已过期$tail' : '票仍有效（还剩 $m 分钟）$tail');
+    } else {
+      _toast('已换新票$tail');
+    }
+    unawaited(_refreshStatus());
+  }
+
+  /// 重新配对：危险动作。先弹确认框，取消就**不发** bridge/rekey。
+  ///
+  /// 说明清楚后果：这只清掉本机的设备身份（device.json 里的密钥 + ticket），
+  /// 电脑侧 peers.json 的旧行不会、也无法由手机删除；下次要用「配对」重新登记。
+  Future<void> _confirmRekey() async {
+    if (_rekeying) return;
+    final bool? ok = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext ctx) {
+        final DshPalette pal = DshPalette.of(ctx);
+        return AlertDialog(
+          backgroundColor: pal.bgBase,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(DshRadius.lg),
+          ),
+          title: Text(
+            '重新配对？',
+            style: TextStyle(
+              fontSize: 15,
+              height: 22 / 15,
+              fontWeight: FontWeight.w600,
+              color: pal.labelPrimary,
+            ),
+          ),
+          content: Text(
+            '这会清掉本机的设备身份（device.json 里的设备密钥与 ticket）。'
+            '电脑侧的记录不会跟着删，下次要用「配对」重新登记。',
+            style: TextStyle(
+              fontSize: 13,
+              height: 20 / 13,
+              color: pal.labelSecondary,
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: Text('取消', style: TextStyle(color: pal.labelSecondary)),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text(
+                '确认清除',
+                style: TextStyle(color: DshColors.error),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+    if (ok != true || !mounted) return;
+    await _runRekey();
+  }
+
+  Future<void> _runRekey() async {
+    setState(() => _rekeying = true);
+    Map<String, dynamic>? v;
+    try {
+      v = await widget.client.rpc('bridge/rekey', const {});
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _rekeying = false);
+      _toast('清除设备身份失败：$e');
+      return;
+    }
+    if (!mounted) return;
+    setState(() => _rekeying = false);
+    if (v['ok'] != true) {
+      _toast('清除设备身份失败：${_errorText(v['error'], '清除被拒')}');
+      unawaited(_refreshStatus());
+      return;
+    }
+    // 身份没了，界面上的票与「凭据」行必须一起失效，否则用户会以为票还在。
+    setState(() => _ticketView = null);
+    _ctl['ticket']?.text = '';
+    if (_data.stringOf('bridge', 'ticket').isNotEmpty) {
+      await _data.save('bridge', 'ticket', '');
+    }
+    if (!mounted) return;
+    _toast('已清除设备身份，可以重新配对');
+    unawaited(_refreshStatus());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pal = widget.pal;
+    if (_data.loading) {
+      return const Center(
+        child: SizedBox(
+          width: 18,
+          height: 18,
+          child: CircularProgressIndicator(strokeWidth: 1.6),
+        ),
+      );
+    }
+    return ListView(padding: EdgeInsets.zero, children: _rows(pal));
+  }
+
+  List<Widget> _rows(DshPalette pal) {
+    final rows = <Widget>[_header(pal)];
+    for (final f in _fields) {
+      rows.add(SettingsRow(
+        pal: pal,
+        title: f.title,
+        description: _descriptionOf(f),
+        // 手机宽度下「标题 + 右侧输入框」会把输入框挤到几十像素，
+        // 所以和外观行一样换成 stacked：输入框独占下一行整宽。
+        stacked: true,
+        // Focus 只是用来接「失焦」这一半的提交时机：输入框自己只报
+        // onSubmitted（回车/完成键）。不包一层的话，把光标点到别处
+        // 这次编辑就丢了——用户以为已经保存。包住后 hasFocus 变 false
+        // 就写回；与回车重复时 _commit 里「值没变就不写」会挡掉。
+        control: Focus(
+          onFocusChange: (focused) {
+            if (!focused) unawaited(_commit(f.key, _ctl[f.key]!.text));
+          },
+          child: SettingsTextField(
+            pal: pal,
+            controller: _ctl[f.key]!,
+            hint: f.hint,
+            // ticket 不 obscure：用户要能核对，它 15 分钟就过期。
+            obscure: false,
+            onSubmitted: (v) => unawaited(_commit(f.key, v)),
+          ),
+        ),
+      ));
+    }
+    rows.add(_statusRow(pal));
+    rows.add(_portRow(pal));
+    // 「凭据」紧跟状态：它回答的是同一件事的下一层——有没有一张可用的票。
+    rows.add(_credentialRow(pal));
+    rows.add(_pairRow(pal));
+    rows.add(_ticketRow(pal));
+    rows.add(_probeRow(pal, last: false));
+    // 危险动作永远排最后，且点之前必须确认（见 [_confirmRekey]）。
+    rows.add(_rekeyRow(pal, last: true));
+    return rows;
+  }
+
+  Widget _header(DshPalette pal) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          '电脑连接',
+          style: TextStyle(
+            fontSize: 16,
+            height: 24 / 16,
+            fontWeight: FontWeight.w500,
+            color: pal.labelPrimary,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          '填好电脑侧 LAN bridge 的参数后，手机内核会主动连回电脑。',
+          style: TextStyle(
+            fontSize: 14,
+            height: 22 / 14,
+            color: pal.labelTertiary,
+          ),
+        ),
+        if (_data.error != null) ...[
+          const SizedBox(height: 6),
+          Text(
+            '读取设置失败：${_data.error}',
+            style: TextStyle(
+              fontSize: 12,
+              height: 18 / 12,
+              color: DshColors.error,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  /// 「连接状态」：connected / paired / lastError 三项都由 bridge/status 给。
+  /// paired 的语义是 host+device_id+ticket 三项齐全，由内核判定，这里不另算。
+  Widget _statusRow(DshPalette pal) {
+    final lines = <String>[];
+    Color color;
+    final status = _status;
+    if (_statusError != null) {
+      lines.add('读取失败：${_statusError!}');
+      color = DshColors.error;
+    } else if (status == null) {
+      lines.add('读取中…');
+      color = pal.labelTertiary;
+    } else {
+      final connected = status['connected'] == true;
+      final paired = status['paired'] == true;
+      final lastError = status['lastError'];
+      lines.add('连接：${connected ? '已连接' : '未连接'}');
+      lines.add('配对：${paired ? '已配对' : '未配对'}');
+      lines.add(
+        '最近错误：${(lastError is String && lastError.isNotEmpty) ? lastError : '无'}',
+      );
+      color = connected ? DshColors.success : pal.labelSecondary;
+    }
+    return SettingsRow(
+      pal: pal,
+      title: '连接状态',
+      description: '内核最近一次桥接会话的结果（bridge/status）',
+      stacked: true,
+      control: Text(
+        lines.join('\n'),
+        style: TextStyle(fontSize: 12, height: 18 / 12, color: color),
+      ),
+    );
+  }
+
+  /// 「实际端口」：显示 bridge/status 返回的 port（未配置时内核给默认 53900）。
+  Widget _portRow(DshPalette pal) {
+    final port = _status?['port'];
+    return SettingsRow(
+      pal: pal,
+      title: '实际端口',
+      description: 'bridge/status 返回的端口；端口留空时是默认 53900',
+      control: Text(
+        port is num ? '${port.toInt()}' : '—',
+        style: TextStyle(
+          fontSize: 14,
+          height: 22 / 14,
+          color: pal.labelPrimary,
+          fontFeatures: const [FontFeature.tabularFigures()],
+        ),
+      ),
+    );
+  }
+
+  /// 「连通性自检」：按钮 + 原样结果。ok/endpoints/error 都不加工，
+  /// 错误保留 code（如 unauthenticated），否则用户只知道「失败」没法排查。
+  Widget _probeRow(DshPalette pal, {required bool last}) {
+    final lines = <String>[];
+    Color color;
+    if (_probing) {
+      lines.add('正在请求电脑侧 session/list…');
+      color = pal.labelTertiary;
+    } else if (_probeError != null) {
+      lines.add('请求失败：${_probeError!}');
+      color = DshColors.error;
+    } else if (_probe == null) {
+      lines.add('还没自检过');
+      color = pal.labelTertiary;
+    } else if (_probe!['ok'] == true) {
+      lines.add('✓ 自检通过');
+      lines.add(_raw(_probe!['endpoints']));
+      color = pal.labelPrimary;
+    } else {
+      lines.add('✗ 自检未通过');
+      lines.add(_raw(_probe!['error']));
+      color = DshColors.error;
+    }
+    return SettingsRow(
+      pal: pal,
+      title: '连通性自检',
+      description: '调用 bridge/probe，让电脑侧真的执行一次 session/list',
+      last: last,
+      stacked: true,
+      control: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Align(
+            alignment: Alignment.centerLeft,
+            child: GestureDetector(
+              // 请求进行中禁用，避免连点打出一串 probe。
+              onTap: _probing ? null : () => unawaited(_runProbe()),
+              behavior: HitTestBehavior.opaque,
+              child: Container(
+                height: 36,
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                decoration: BoxDecoration(
+                  color: _probing ? pal.modulePlatform : pal.buttonInfoFill,
+                  borderRadius: BorderRadius.circular(DshRadius.md),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (_probing) ...[
+                      SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 1.6,
+                          color: pal.labelSecondary,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                    ],
+                    Text(
+                      _probing ? '自检中…' : '开始自检',
+                      style: TextStyle(
+                        fontSize: 14,
+                        height: 22 / 14,
+                        color: _probing ? pal.labelSecondary : pal.labelOnColor,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Text(
+            lines.join('\n'),
+            style: TextStyle(
+              fontFamily: DshFonts.code,
+              fontSize: 12,
+              height: 18 / 12,
+              color: color,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 一个 36 高的填充按钮：配对与换票共用，只换文案。
+  ///
+  /// 尺寸、底色、转圈都是照抄本文件自检按钮（`_probing` 那段）的做法，
+  /// 免得同一种「动作按钮」在同一个页面里长出两套外观。
+  ///
+  /// busy 为真时按钮不可点并显示转圈，避免连点打出一串请求。
+  Widget _actionButton(
+    DshPalette pal, {
+    required String buttonKey,
+    required String label,
+    required String busyLabel,
+    required bool busy,
+    required VoidCallback? onTap,
+  }) {
+    final bool enabled = !busy && onTap != null;
+    return GestureDetector(
+      key: ValueKey<String>(buttonKey),
+      onTap: enabled ? onTap : null,
+      behavior: HitTestBehavior.opaque,
+      child: Container(
+        height: 36,
+        padding: const EdgeInsets.symmetric(horizontal: 14),
+        decoration: BoxDecoration(
+          color: busy ? pal.modulePlatform : pal.buttonInfoFill,
+          borderRadius: BorderRadius.circular(DshRadius.md),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (busy) ...[
+              SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(
+                  strokeWidth: 1.6,
+                  color: pal.labelSecondary,
+                ),
+              ),
+              const SizedBox(width: 8),
+            ],
+            Text(
+              busy ? busyLabel : label,
+              style: TextStyle(
+                fontSize: 14,
+                height: 22 / 14,
+                color: busy ? pal.labelSecondary : pal.labelOnColor,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 「凭据」：只读展示这一台手机现在有没有可用的票。
+  ///
+  /// 这正是用户最容易困惑的状态：`bridge/status` 说「已配对」（host+device_id+
+  /// ticket 三项齐全），但 ticket 那格可能早就过期了。这里把「有票但过期」
+  /// 与「压根没配对」分成两句完全不同的话说清楚。
+  ///
+  /// 数据来自 [_ticketView]（最近一次 配对/换票 的返回）或设置层镜像的 ticket；
+  /// **不在这里自动换票**，那会变成一次状态查询顺手改凭据。
+  Widget _credentialRow(DshPalette pal) {
+    final List<String> lines = <String>[];
+    Color color = pal.labelTertiary;
+    final Map<String, dynamic>? view = _ticketView;
+    if (view != null && view['ok'] == true) {
+      final int? minutes = _minutesLeft(asInt(view['expiresAt']));
+      if (minutes == null) {
+        lines.add('票已过期');
+        color = DshColors.error;
+      } else {
+        lines.add(
+          '票有效至 ${_timeText(asInt(view['expiresAt']))}（还剩 $minutes 分钟）',
+        );
+        color = pal.labelPrimary;
+      }
+    } else if (_status == null) {
+      lines.add('读取中…');
+    } else if (_status!['paired'] != true) {
+      // 这里的「未配对」是内核按 host+device_id+ticket 三项判的，界面不另算。
+      lines.add('未配对');
+      color = pal.labelTertiary;
+    } else if (_data.stringOf('bridge', 'ticket').isNotEmpty) {
+      lines.add('设置层有一张 ticket，但不知道它的有效期（点「换票」查一次）');
+      color = pal.labelTertiary;
+    } else {
+      lines.add('已配对，但设置层没有 ticket（点「换票」让内核换一张）');
+      color = pal.labelSecondary;
+    }
+    return SettingsRow(
+      pal: pal,
+      title: '凭据',
+      description: '本机设备身份对应的 ticket 状态（只读展示，不会自动换票）',
+      stacked: true,
+      control: Text(
+        lines.join('\n'),
+        style: TextStyle(fontSize: 12, height: 18 / 12, color: color),
+      ),
+    );
+  }
+
+  static String _timeText(int expiresAtMs) {
+    final DateTime t = DateTime.fromMillisecondsSinceEpoch(expiresAtMs);
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${two(t.hour)}:${two(t.minute)}';
+  }
+
+  /// 「配对」行：一键建立设备身份并立刻拿到票。
+  Widget _pairRow(DshPalette pal) {
+    return SettingsRow(
+      pal: pal,
+      title: '配对',
+      description: '调用 bridge/pair：本机生成（或复用）设备密钥，登记公钥到电脑并立刻换票',
+      stacked: true,
+      control: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _actionButton(
+            pal,
+            // 稳定的 key：测试与集成脚本据此点按钮（按文案找会同时命中行标题）。
+            buttonKey: 'bridge-pair-button',
+            label: '配对',
+            busyLabel: '配对中…',
+            busy: _pairing,
+            onTap: () => unawaited(_runPair()),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 「换票」行：手动换一张票（未过期就直接复用）。
+  Widget _ticketRow(DshPalette pal) {
+    return SettingsRow(
+      pal: pal,
+      title: '换票',
+      description: '调用 bridge/ticket：未过期（留 60 秒余量）就复用，过期才换新票',
+      stacked: true,
+      control: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _actionButton(
+            pal,
+            buttonKey: 'bridge-ticket-button',
+            label: '换票',
+            busyLabel: '换票中…',
+            busy: _ticketing,
+            onTap: () => unawaited(_runTicket()),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 「重新配对」行：危险动作，红色 outline 按钮，点之前一定弹确认框。
+  Widget _rekeyRow(DshPalette pal, {required bool last}) {
+    return SettingsRow(
+      pal: pal,
+      title: '重新配对',
+      description: '调用 bridge/rekey：清掉本机设备身份（device.json），换电脑时用',
+      last: last,
+      stacked: true,
+      control: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          GestureDetector(
+            key: const ValueKey<String>('bridge-rekey-button'),
+            // 进行中禁用，避免确认框连弹；真正的危险动作在 [_runRekey] 里。
+            onTap: _rekeying ? null : () => unawaited(_confirmRekey()),
+            behavior: HitTestBehavior.opaque,
+            child: Container(
+              height: 36,
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(DshRadius.md),
+                border: Border.all(
+                  color: DshColors.error.withValues(alpha: 0.45),
+                  width: 0.5,
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (_rekeying) ...[
+                    SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 1.6,
+                        color: pal.labelSecondary,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                  ],
+                  Text(
+                    _rekeying ? '清除中…' : '重新配对',
+                    style: TextStyle(
+                      fontSize: 14,
+                      height: 22 / 14,
+                      color: _rekeying ? pal.labelSecondary : DshColors.error,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 返回值原样展示：字符串照抄，其余按 JSON 编码；
+  /// 只做这一层是为了保证 code 字段（unauthenticated 等）一定能看见。
+  static String _raw(Object? v) {
+    if (v == null) return '（无）';
+    if (v is String) return v.isEmpty ? '（空）' : v;
+    try {
+      return jsonEncode(v);
+    } catch (_) {
+      return v.toString();
+    }
+  }
+}

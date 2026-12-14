@@ -1,0 +1,44 @@
+MIT License
+
+Copyright (c) 2026 DeepSeek Harness Android Port contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---------------------------------------------------------------------------------
+Third-party notices
+
+This project is a clean-room-style reimplementation targeting wire compatibility
+with the desktop DeepSeek Harness (DSH) client. Portions of the protocol
+semantics, UI layout values (CSS pixel sizes, radii, font metrics), localized
+strings and event shapes were derived by reading the original DSH client
+packages, which are distributed under the MIT License:
+
+    Copyright (c) 2026 DeepSeek
+    Licensed under the MIT License (see above).
+
+Specifically derived from @deepseek-ai/dsh-client-ui-chat,
+dsh-client-ui-conversation, dsh-session-stats, dsh-token-meter, dsh-agent-loop,
+dsh-tool-fs, dsh-skill, dsh-deepseek-account and related packages.
+
+Bundled third-party components:
+  - QuickJS (third_party/quickjs) -- Copyright (c) Fabrice Bellard and Charlie
+    Gordon; MIT License.
+  - PowerShell 7 (dsh-flutter/assets/pwsh) -- Copyright (c) Microsoft
+    Corporation; MIT License.
+  - Flutter / Dart -- Copyright (c) Google LLC; BSD-3-Clause License.

@@ -1,0 +1,20 @@
+# dsh-lan-bridge — bundle patch
+#
+# One Host row. The plugin mounts an *isolated* second WebServer (independent
+# host/port/TLS) and registers only the /bridge/* routes there; the main GUI
+# listener keeps its loopback bind and browser Cookie, and receives none of the
+# bridge traffic (Cordis webServer isolation).
+- insert:
+    - id: lan-bridge
+      name: dsh-lan-bridge
+      inject: [webServer]
+      config:
+        # Concrete local IPv4/IPv6 literal. Wildcard addresses are refused by
+        # the WebServer itself; the bridge never widens past one interface.
+        host: ""
+        port: 53900
+        # TLS material is mandatory: device credentials are useless in clear.
+        tlsCertFile: ""
+        tlsKeyFile: ""
+        # Pairing must be armed deliberately for each new device.
+        pairingEnabled: true

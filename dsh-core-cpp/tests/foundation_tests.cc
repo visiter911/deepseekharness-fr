@@ -1,0 +1,496 @@
+// SPDX-License-Identifier: Apache-2.0
+// tests/foundation_tests.cc —— 已实现模块的协议一致性测试。
+//
+// 只测纯函数：不碰时钟、网络、文件系统，保证任何机器上结果一致。
+// 这里重复声明 main.cc 里的测试框架接口与宏：任务只允许新增两个文件，
+// 不建公共头，所以两份必须逐字一致。
+
+#include <cstddef>
+#include <cstdint>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <vector>
+
+#include "dsh/core/bytes.h"
+#include "dsh/core/json.h"
+#include "dsh/core/status.h"
+
+namespace dsh_test {
+
+template <typename T>
+std::string Str(const T& v) {
+  if constexpr (std::is_same_v<T, bool>) {
+    return v ? "true" : "false";
+  } else if constexpr (std::is_enum_v<T>) {
+    // 枚举没有 operator<<，退化成底层整数，至少能看出对不上哪个值。
+    return std::to_string(static_cast<long long>(
+        static_cast<std::underlying_type_t<T>>(v)));
+  } else {
+    std::ostringstream os;
+    os << v;
+    return os.str();
+  }
+}
+
+bool Register(const char* name, void (*fn)());
+void Expect(bool ok, const char* file, int line, const char* what,
+            const std::string& expected, const std::string& actual);
+
+/// ErrorCode 打印成 wire 字符串，失败信息才看得懂。
+std::string Str(const dsh::ErrorCode& code) {
+  return std::string("ErrorCode(") + dsh::ErrorCodeName(code) + ")";
+}
+
+}  // namespace dsh_test
+
+#define EXPECT_TRUE(expr)                                                    \
+  do {                                                                       \
+    const bool dsh_ok_ = static_cast<bool>(expr);                            \
+    ::dsh_test::Expect(dsh_ok_, __FILE__, __LINE__, #expr, "true",           \
+                       dsh_ok_ ? "true" : "false");                          \
+  } while (0)
+
+#define EXPECT_EQ(actual, expected)                                          \
+  do {                                                                       \
+    const auto dsh_actual_ = (actual);                                       \
+    const auto dsh_expected_ = (expected);                                   \
+    ::dsh_test::Expect(static_cast<bool>(dsh_actual_ == dsh_expected_),      \
+                       __FILE__, __LINE__, #actual " == " #expected,         \
+                       ::dsh_test::Str(dsh_expected_),                        \
+                       ::dsh_test::Str(dsh_actual_));                        \
+  } while (0)
+
+#define RUN_TEST(fn)                                                         \
+  static void fn();                                                          \
+  [[maybe_unused]] static const bool dsh_reg_##fn =                          \
+      ::dsh_test::Register(#fn, &fn);                                        \
+  static void fn()
+
+namespace {
+
+using dsh::Base64Decode;
+using dsh::Base64Encode;
+using dsh::Bytes;
+using dsh::ErrorCode;
+using dsh::ErrorCodeName;
+using dsh::HexEncode;
+using dsh::IsLlmDefaultRetryableCode;
+using dsh::IsLlmFailureCode;
+using dsh::IsLlmRetryChoiceCode;
+using dsh::Json;
+using dsh::JsonArray;
+using dsh::JsonObject;
+using dsh::RandomUuidV4;
+using dsh::Sha256Hex;
+
+Bytes B(std::string_view s) { return Bytes(s); }
+
+// 解析成功时返回该值；失败直接判失败并返回空值，让后续断言自然暴雷。
+Json MustParse(const char* text, const char* file, int line) {
+  Json out;
+  const dsh::Status st = Json::Parse(text, &out);
+  ::dsh_test::Expect(st.ok(), file, line, "Json::Parse succeeds",
+                     std::string("ok"), st.ok() ? std::string("ok") : st.message());
+  return out;
+}
+
+}  // namespace
+
+#define MUST_PARSE(text) MustParse((text), __FILE__, __LINE__)
+
+// ---------------- bytes: SHA-256 ----------------
+
+RUN_TEST(Sha256Hex_EmptyString) {
+  EXPECT_EQ(Sha256Hex(B("")),
+            std::string("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+}
+
+RUN_TEST(Sha256Hex_Abc) {
+  EXPECT_EQ(Sha256Hex(B("abc")),
+            std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+}
+
+RUN_TEST(Sha256Hex_LengthIs64LowercaseHex) {
+  const std::string hex = Sha256Hex(B("dsh"));
+  EXPECT_EQ(hex.size(), std::size_t{64});
+  for (const char c : hex) {
+    const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    EXPECT_TRUE(ok);
+  }
+}
+
+RUN_TEST(Sha256Hex_CrossesBlockBoundary) {
+  // 55/56/64/65 字节覆盖 padding 的两种分支：单块与双块。
+  const std::string s55(55, 'a');
+  const std::string s56(56, 'a');
+  const std::string s64(64, 'a');
+  const std::string s65(65, 'a');
+  EXPECT_EQ(Sha256Hex(B(s55)),
+            std::string("9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"));
+  EXPECT_EQ(Sha256Hex(B(s56)),
+            std::string("b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"));
+  EXPECT_EQ(Sha256Hex(B(s64)),
+            std::string("ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"));
+  EXPECT_EQ(Sha256Hex(B(s65)),
+            std::string("635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"));
+}
+
+// ---------------- bytes: hex / base64 ----------------
+
+RUN_TEST(HexEncode_Basic) {
+  const std::uint8_t raw[] = {0x00, 0x0f, 0xa5, 0xff};
+  EXPECT_EQ(HexEncode(Bytes(raw, 4)), std::string("000fa5ff"));
+  EXPECT_EQ(HexEncode(B("")), std::string(""));
+}
+
+RUN_TEST(Base64_StandardVectors) {
+  // RFC 4648 第 10 节的向量。
+  EXPECT_EQ(Base64Encode(B("")), std::string(""));
+  EXPECT_EQ(Base64Encode(B("f")), std::string("Zg=="));
+  EXPECT_EQ(Base64Encode(B("fo")), std::string("Zm8="));
+  EXPECT_EQ(Base64Encode(B("foo")), std::string("Zm9v"));
+  EXPECT_EQ(Base64Encode(B("foob")), std::string("Zm9vYg=="));
+  EXPECT_EQ(Base64Encode(B("fooba")), std::string("Zm9vYmE="));
+  EXPECT_EQ(Base64Encode(B("foobar")), std::string("Zm9vYmFy"));
+}
+
+RUN_TEST(Base64_DecodeRoundTrip) {
+  // 0..255 全字节覆盖：确保二进制安全（不能因 0 字节截断）。
+  std::string all;
+  for (int i = 0; i < 256; ++i) all.push_back(static_cast<char>(i));
+  for (std::size_t len = 0; len <= all.size(); len += 17) {
+    const std::string in = all.substr(0, len);
+    const std::string enc = Base64Encode(B(in));
+    std::string dec;
+    EXPECT_TRUE(Base64Decode(enc, &dec));
+    EXPECT_EQ(dec, in);
+  }
+}
+
+RUN_TEST(Base64_DecodeRejectsInvalidChar) {
+  std::string out = "sentinel";
+  EXPECT_TRUE(!Base64Decode("Zm9v!mFy", &out));
+  EXPECT_TRUE(!Base64Decode("Zm9vYmFy@", &out));
+}
+
+RUN_TEST(Base64_DecodeKnownValues) {
+  std::string out;
+  EXPECT_TRUE(Base64Decode("Zm9vYmFy", &out));
+  EXPECT_EQ(out, std::string("foobar"));
+  EXPECT_TRUE(Base64Decode("", &out));
+  EXPECT_EQ(out, std::string(""));
+}
+
+// ---------------- bytes: UUIDv4 ----------------
+
+RUN_TEST(RandomUuidV4_Format) {
+  // 不比较具体值，只校验 v4 的结构不变量；跑多次以覆盖随机位。
+  for (int i = 0; i < 32; ++i) {
+    const std::string u = RandomUuidV4();
+    EXPECT_EQ(u.size(), std::size_t{36});
+    if (u.size() != 36) continue;
+    EXPECT_TRUE(u[8] == '-' && u[13] == '-' && u[18] == '-' && u[23] == '-');
+    EXPECT_EQ(u[14], '4');  // 第 15 位 = 版本号
+    const char variant = u[19];  // 第 20 位 = variant
+    const bool variant_ok = variant == '8' || variant == '9' || variant == 'a' ||
+                            variant == 'b';
+    EXPECT_TRUE(variant_ok);
+    for (std::size_t k = 0; k < u.size(); ++k) {
+      if (k == 8 || k == 13 || k == 18 || k == 23) continue;
+      const bool hex = (u[k] >= '0' && u[k] <= '9') || (u[k] >= 'a' && u[k] <= 'f');
+      EXPECT_TRUE(hex);
+    }
+  }
+}
+
+RUN_TEST(RandomUuidV4_NoHyphenInsideGroups) {
+  const std::string u = RandomUuidV4();
+  std::size_t hyphens = 0;
+  for (const char c : u) {
+    if (c == '-') ++hyphens;
+  }
+  EXPECT_EQ(hyphens, std::size_t{4});
+}
+
+// ---------------- json: 解析 ----------------
+
+RUN_TEST(Json_ParseBasicShape) {
+  const Json v = MUST_PARSE("{\"a\":1,\"b\":[true,null,\"x\"]}");
+  EXPECT_TRUE(v.is_object());
+  EXPECT_EQ(v.object().size(), std::size_t{2});
+
+  const Json* a = v.find("a");
+  EXPECT_TRUE(a != nullptr);
+  if (a != nullptr) {
+    EXPECT_TRUE(a->is_number());
+    EXPECT_EQ(a->as_int64(-1), std::int64_t{1});
+  }
+
+  const Json* b = v.find("b");
+  EXPECT_TRUE(b != nullptr);
+  if (b == nullptr) return;
+  EXPECT_TRUE(b->is_array());
+  EXPECT_EQ(b->array().size(), std::size_t{3});
+  const Json* e0 = b->at(0);
+  const Json* e1 = b->at(1);
+  const Json* e2 = b->at(2);
+  EXPECT_TRUE(e0 != nullptr && e0->is_bool() && e0->as_bool(false));
+  EXPECT_TRUE(e1 != nullptr && e1->is_null());
+  EXPECT_TRUE(e2 != nullptr && e2->is_string());
+  if (e2 != nullptr) EXPECT_EQ(e2->as_string(), std::string("x"));
+  EXPECT_TRUE(b->at(3) == nullptr);
+  EXPECT_EQ(v.dump(), std::string("{\"a\":1,\"b\":[true,null,\"x\"]}"));
+}
+
+RUN_TEST(Json_DumpParseRoundTrip) {
+  const char* text =
+      "{\"s\":\"a\\\"b\\\\c\",\"n\":-12.5,\"big\":9007199254740991,"
+      "\"t\":true,\"f\":false,\"z\":null,\"arr\":[{},[],[[1]]],\"o\":{\"k\":\"v\"}}";
+  const Json first = MUST_PARSE(text);
+  const std::string d1 = first.dump();
+  const Json second = MUST_PARSE(d1.c_str());
+  const std::string d2 = second.dump();
+  EXPECT_EQ(d1, d2);
+  EXPECT_EQ(first.dump(), second.dump());
+}
+
+RUN_TEST(Json_ParseBadInputReturnsParseCode) {
+  const char* bad[] = {
+      "{\"a\":", "{\"a\" 1}", "[1,]", "{\"a\":1,}", "\"unterminated", "tru",
+      "{\"a\":}", "[1 2]",
+  };
+  for (const char* text : bad) {
+    Json out;
+    const dsh::Status st = Json::Parse(text, &out);
+    EXPECT_TRUE(!st.ok());
+    EXPECT_EQ(st.code(), ErrorCode::kParse);
+  }
+}
+
+RUN_TEST(Json_ParseEmptyInputFails) {
+  Json out;
+  const dsh::Status st = Json::Parse("", &out);
+  EXPECT_TRUE(!st.ok());
+  EXPECT_EQ(st.code(), ErrorCode::kParse);
+}
+
+RUN_TEST(Json_FindMissingReturnsNull) {
+  const Json v = MUST_PARSE("{\"a\":1}");
+  EXPECT_TRUE(v.find("missing") == nullptr);
+  EXPECT_TRUE(v.find("") == nullptr);
+  // 非对象上的 find 也必须是 nullptr，不能崩。
+  const Json arr = MUST_PARSE("[1,2]");
+  EXPECT_TRUE(arr.find("a") == nullptr);
+  const Json scalar = MUST_PARSE("42");
+  EXPECT_TRUE(scalar.find("a") == nullptr);
+}
+
+RUN_TEST(Json_GetDefaults) {
+  const Json v = MUST_PARSE("{\"s\":\"x\",\"i\":7,\"b\":true,\"wrong\":\"7\"}");
+  EXPECT_EQ(v.get_string("s"), std::string("x"));
+  EXPECT_EQ(v.get_string("missing"), std::string(""));
+  // 类型不符时不能把 "7" 当数字用。
+  EXPECT_EQ(v.get_string("i"), std::string(""));
+  EXPECT_EQ(v.get_int64("i"), std::int64_t{7});
+  EXPECT_EQ(v.get_int64("missing"), std::int64_t{0});
+  EXPECT_EQ(v.get_int64("missing", -3), std::int64_t{-3});
+  EXPECT_EQ(v.get_int64("wrong", -1), std::int64_t{-1});
+  EXPECT_EQ(v.get_bool("b"), true);
+  EXPECT_EQ(v.get_bool("missing"), false);
+  EXPECT_EQ(v.get_bool("missing", true), true);
+  EXPECT_EQ(v.get_bool("wrong", true), true);
+}
+
+RUN_TEST(Json_Utf8RawPassthrough) {
+  // 原样 UTF-8 字节（"你好"）必须原样往返，不能被转义或截断。
+  const std::string raw = "\xe4\xbd\xa0\xe5\xa5\xbd";
+  const std::string text = "{\"k\":\"" + raw + "\"}";
+  const Json v = MUST_PARSE(text.c_str());
+  EXPECT_EQ(v.get_string("k"), raw);
+  EXPECT_EQ(v.dump(), text);
+}
+
+RUN_TEST(Json_UnicodeEscapes) {
+  // \u0041 -> 'A'；\u00e9 -> C3 A9（2 字节）；\u4f60 -> E4 BD A0（3 字节）。
+  const Json v = MUST_PARSE(
+      "{\"ascii\":\"\\u0041\",\"latin\":\"\\u00e9\",\"cjk\":\"\\u4f60\\u597d\"}");
+  EXPECT_EQ(v.get_string("ascii"), std::string("A"));
+  EXPECT_EQ(v.get_string("latin"), std::string("\xc3\xa9"));
+  EXPECT_EQ(v.get_string("cjk"), std::string("\xe4\xbd\xa0\xe5\xa5\xbd"));
+  // 转义解析出来后再 dump，字节必须与之等价。
+  const Json back = MUST_PARSE(v.dump().c_str());
+  EXPECT_EQ(back.get_string("cjk"), v.get_string("cjk"));
+}
+
+RUN_TEST(Json_EscapeRoundTrip) {
+  const Json v = MUST_PARSE("{\"k\":\"a\\tb\\nc\\\"d\\\\e\\/f\"}");
+  EXPECT_EQ(v.get_string("k"), std::string("a\tb\nc\"d\\e/f"));
+  const Json back = MUST_PARSE(v.dump().c_str());
+  EXPECT_EQ(back.get_string("k"), v.get_string("k"));
+}
+
+RUN_TEST(Json_ControlCharEscapedOnDump) {
+  Json v;
+  v["k"] = Json(std::string("a\x01z"));
+  const std::string d = v.dump();
+  EXPECT_EQ(d, std::string("{\"k\":\"a\\u0001z\"}"));
+  const Json back = MUST_PARSE(d.c_str());
+  EXPECT_EQ(back.get_string("k"), std::string("a\x01z"));
+}
+
+RUN_TEST(Json_IntegersStayIntegral) {
+  const Json v = MUST_PARSE("[0,-1,2147483647,-2147483648]");
+  const std::int64_t want[] = {0, -1, 2147483647, -2147483648};
+  EXPECT_EQ(v.array().size(), std::size_t{4});
+  for (std::size_t i = 0; i < 4; ++i) {
+    const Json* e = v.at(i);
+    EXPECT_TRUE(e != nullptr);
+    if (e != nullptr) EXPECT_EQ(e->as_int64(-9), want[i]);
+  }
+}
+
+// ---------------- status ----------------
+
+RUN_TEST(ErrorCodeName_AllValues) {
+  struct Row {
+    ErrorCode code;
+    const char* name;
+  };
+  const Row rows[] = {
+      {ErrorCode::kOk, "ok"},
+      {ErrorCode::kArgumentsInvalid, "gateway/arguments-invalid"},
+      {ErrorCode::kGatewayInternal, "gateway/internal"},
+      {ErrorCode::kNotFound, "gateway/not-found"},
+      {ErrorCode::kUnsupported, "gateway/unsupported"},
+      {ErrorCode::kUnauthenticated, "gateway/unauthenticated"},
+      {ErrorCode::kForbidden, "gateway/forbidden"},
+      {ErrorCode::kWorkspaceInvalidPath, "workspace/invalid-path"},
+      {ErrorCode::kWorkspaceNameConflict, "workspace/name-conflict"},
+      {ErrorCode::kWorkspaceNotFound, "workspace/not-found"},
+      {ErrorCode::kSessionNotFound, "session/not-found"},
+      {ErrorCode::kDirectoryPickerUnavailable, "directory-picker/unavailable"},
+      {ErrorCode::kTransport, "transport/error"},
+      {ErrorCode::kIo, "io/error"},
+      {ErrorCode::kParse, "parse/error"},
+      {ErrorCode::kDisconnected, "transport/disconnected"},
+      // LLM 失败码：wire 字符串逐字等于原版
+      // @deepseek-ai/dsh-llm/src/error.ts:17-71 的 LLM_FAILURE_CODES 键名。
+      {ErrorCode::kLlmAborted, "ABORTED"},
+      {ErrorCode::kLlmAccountQuota, "ACCOUNT_QUOTA"},
+      {ErrorCode::kLlmAccountSignInRequired, "ACCOUNT_SIGN_IN_REQUIRED"},
+      {ErrorCode::kLlmAccountTokenInvalid, "ACCOUNT_TOKEN_INVALID"},
+      {ErrorCode::kLlmAuth, "AUTH"},
+      {ErrorCode::kLlmClientUpgradeRequired, "CLIENT_UPGRADE_REQUIRED"},
+      {ErrorCode::kLlmContentRefused, "CONTENT_REFUSED"},
+      {ErrorCode::kLlmContextWindowExceeded, "CONTEXT_WINDOW_EXCEEDED"},
+      {ErrorCode::kLlmDiscoveryFailed, "DISCOVERY_FAILED"},
+      {ErrorCode::kLlmDiscoveryUnsupported, "DISCOVERY_UNSUPPORTED"},
+      {ErrorCode::kLlmDuplicateAdapter, "DUPLICATE_ADAPTER"},
+      {ErrorCode::kLlmDuplicateDirectory, "DUPLICATE_DIRECTORY"},
+      {ErrorCode::kLlmDuplicateDiscovery, "DUPLICATE_DISCOVERY"},
+      {ErrorCode::kLlmEmptyResponse, "EMPTY_RESPONSE"},
+      {ErrorCode::kLlmFilesApi, "FILES_API"},
+      {ErrorCode::kLlmImageOffloadRequired, "IMAGE_OFFLOAD_REQUIRED"},
+      {ErrorCode::kLlmInvalidAdapter, "INVALID_ADAPTER"},
+      {ErrorCode::kLlmInvalidCatalog, "INVALID_CATALOG"},
+      {ErrorCode::kLlmInvalidConfig, "INVALID_CONFIG"},
+      {ErrorCode::kLlmInvalidCredential, "INVALID_CREDENTIAL"},
+      {ErrorCode::kLlmInvalidDirectory, "INVALID_DIRECTORY"},
+      {ErrorCode::kLlmInvalidDiscovery, "INVALID_DISCOVERY"},
+      {ErrorCode::kLlmInvalidModelContext, "INVALID_MODEL_CONTEXT"},
+      {ErrorCode::kLlmInvalidModelInfo, "INVALID_MODEL_INFO"},
+      {ErrorCode::kLlmInvalidModelMaxTokens, "INVALID_MODEL_MAX_TOKENS"},
+      {ErrorCode::kLlmInvalidModelReasoning, "INVALID_MODEL_REASONING"},
+      {ErrorCode::kLlmInvalidPreparedCall, "INVALID_PREPARED_CALL"},
+      {ErrorCode::kLlmInvalidReplayState, "INVALID_REPLAY_STATE"},
+      {ErrorCode::kLlmInvalidRequest, "INVALID_REQUEST"},
+      {ErrorCode::kLlmInvalidResponse, "INVALID_RESPONSE"},
+      {ErrorCode::kLlmMalformedResponse, "MALFORMED_RESPONSE"},
+      {ErrorCode::kLlmMissingCredential, "MISSING_CREDENTIAL"},
+      {ErrorCode::kLlmModelSwitchCompactionFailed, "MODEL_SWITCH_COMPACTION_FAILED"},
+      {ErrorCode::kLlmModelUnsupported, "MODEL_UNSUPPORTED"},
+      {ErrorCode::kLlmNoAdapter, "NO_ADAPTER"},
+      {ErrorCode::kLlmNoCredentialStore, "NO_CREDENTIAL_STORE"},
+      {ErrorCode::kLlmNoDiscovery, "NO_DISCOVERY"},
+      {ErrorCode::kLlmPiAiError, "PI_AI_ERROR"},
+      {ErrorCode::kLlmQuota, "QUOTA"},
+      {ErrorCode::kLlmRateLimit, "RATE_LIMIT"},
+      {ErrorCode::kLlmRegistrationDisposed, "REGISTRATION_DISPOSED"},
+      {ErrorCode::kLlmRequestExtension, "REQUEST_EXTENSION"},
+      {ErrorCode::kLlmRequestHeaders, "REQUEST_HEADERS"},
+      {ErrorCode::kLlmServer, "SERVER"},
+      {ErrorCode::kLlmStreamClosed, "STREAM_CLOSED"},
+      {ErrorCode::kLlmTimeout, "TIMEOUT"},
+      {ErrorCode::kLlmTransport, "TRANSPORT"},
+      {ErrorCode::kLlmUnknown, "UNKNOWN"},
+      {ErrorCode::kLlmUnknownModel, "UNKNOWN_MODEL"},
+      {ErrorCode::kLlmUnstorableProviderId, "UNSTORABLE_PROVIDER_ID"},
+      {ErrorCode::kLlmUnsupportedContent, "UNSUPPORTED_CONTENT"},
+      {ErrorCode::kLlmUnsupportedOption, "UNSUPPORTED_OPTION"},
+      {ErrorCode::kLlmUnsupportedReasoningEffort, "UNSUPPORTED_REASONING_EFFORT"},
+  };
+  for (const Row& r : rows) {
+    const char* got = ErrorCodeName(r.code);
+    EXPECT_TRUE(got != nullptr);
+    EXPECT_EQ(std::string(got == nullptr ? "" : got), std::string(r.name));
+  }
+}
+
+// 原版把哪些码可选进重试策略、默认重试哪些，是两张不同的表：
+//   * retryChoice（8 个）—— dsh-llm/src/error.ts:31/48/56/57/61/62/63/64、
+//     RETRY_CODE_CHOICES 见 :77-80；
+//   * 默认可重试（5 个）—— dsh-llm/src/retry-policy.ts:19-25。
+// 这里逐项钉住，改动时不会悄悄漂移。
+RUN_TEST(LlmErrorCode_RetrySetsMatchOriginal) {
+  struct Row {
+    ErrorCode code;
+    bool retry_choice;
+    bool default_retryable;
+  };
+  const Row rows[] = {
+      {ErrorCode::kLlmEmptyResponse, true, true},        // error.ts:31
+      {ErrorCode::kLlmMalformedResponse, true, false},   // :48
+      {ErrorCode::kLlmQuota, true, false},               // :56
+      {ErrorCode::kLlmRateLimit, true, true},            // :57
+      {ErrorCode::kLlmServer, true, true},               // :61
+      {ErrorCode::kLlmStreamClosed, true, false},        // :62
+      {ErrorCode::kLlmTimeout, true, true},              // :63
+      {ErrorCode::kLlmTransport, true, true},            // :64
+      {ErrorCode::kLlmAuth, false, false},
+      {ErrorCode::kLlmAborted, false, false},
+      {ErrorCode::kLlmContextWindowExceeded, false, false},
+      {ErrorCode::kLlmInvalidRequest, false, false},
+      {ErrorCode::kLlmUnknown, false, false},
+  };
+  for (const Row& r : rows) {
+    EXPECT_TRUE(IsLlmFailureCode(r.code));
+    EXPECT_EQ(IsLlmRetryChoiceCode(r.code), r.retry_choice);
+    EXPECT_EQ(IsLlmDefaultRetryableCode(r.code), r.default_retryable);
+  }
+  // 非 LLM 码不能混进 LLM 码表（尤其 kTransport：它与原版 TRANSPORT 同名不同义）。
+  EXPECT_TRUE(!IsLlmFailureCode(ErrorCode::kTransport));
+  EXPECT_TRUE(!IsLlmFailureCode(ErrorCode::kOk));
+  EXPECT_TRUE(!IsLlmRetryChoiceCode(ErrorCode::kParse));
+}
+
+RUN_TEST(ErrorCodeName_OkIsZeroAndStatusDefaultsOk) {
+  EXPECT_EQ(static_cast<int>(ErrorCode::kOk), 0);
+  const dsh::Status ok;
+  EXPECT_TRUE(ok.ok());
+  EXPECT_EQ(ok.code(), ErrorCode::kOk);
+  const dsh::Status bad = dsh::Status::Error(ErrorCode::kParse, "json: boom at 3");
+  EXPECT_TRUE(!bad.ok());
+  EXPECT_EQ(bad.code(), ErrorCode::kParse);
+  EXPECT_EQ(bad.message(), std::string("json: boom at 3"));
+}
+
+RUN_TEST(Json_ParseErrorCarriesOffset) {
+  // wire 上要能定位坏包，message 必须带字节偏移。
+  Json out;
+  const dsh::Status st = Json::Parse("{\"a\"1}", &out);
+  EXPECT_TRUE(!st.ok());
+  EXPECT_EQ(st.code(), ErrorCode::kParse);
+  EXPECT_TRUE(st.message().find(" at ") != std::string::npos);
+}

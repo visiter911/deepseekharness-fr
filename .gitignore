@@ -1,0 +1,134 @@
+# ── 构建产物（都能重建，不入库）────────────────────────────
+build/
+build-*/
+**/build/
+**/build-android-*/
+.dart_tool/
+.packages
+.pub-cache/
+.gradle/
+.cxx/
+**/.cxx/
+*.o
+*.a
+*.so
+*.obj
+*.exe
+*.dll
+*.jar
+*.apk
+*.dex
+*.lib
+
+# ── Flutter ──────────────────────────────────────────────
+dsh-flutter/.flutter-plugins
+dsh-flutter/.flutter-plugins-dependencies
+dsh-flutter/android/.gradle/
+dsh-flutter/android/local.properties
+dsh-flutter/ios/Pods/
+dsh-flutter/**/*.iml
+
+# ── 依赖与缓存（体积大，按脚本重建）─────────────────────────
+_deps/
+_dsh_npm/
+_qjs_host_check/
+_apkchk/
+_share/
+node_modules/
+**/node_modules/
+deepseek-harness/
+
+# ── 上一轮的探索工程：227MB，绝大多数是 proofs/ 里的
+#    jar/apk/so 与 node 头文件，与本项目源码无关。
+android-native/
+
+# ── 运行时数据。绝不入库 ─────────────────────────────────
+dsh-e2e-home/
+**/dsh_llm_dump.json
+*.db
+*.db-wal
+*.db-shm
+
+# ── 临时/备份/一次性脚本与探针产物 ────────────────────────
+*.bak
+*.orig
+*.tmp
+*~
+_*.txt
+_*.js
+_*.log
+_*.png
+_seq*.js
+_wstest.js
+_diag*.png
+_e2e_*.log
+tmp_*.txt
+probe_asserts.dart
+__cmake_systeminformation/
+%SystemDrive%/
+undefined/
+
+# ── 编辑器/系统 ──────────────────────────────────────────
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# ── 脱敏备份（含原始私钥，绝不入库）──────────────────────
+_desense_backup_*/
+
+# ── TLS 探针产物（运行时由 openssl 现生成，不入库）─────────
+lan-bridge/.standdesk-tls/key.pem
+lan-bridge/.standdesk-tls/cert.pem
+**/.standdesk-tls/key.pem
+**/.standdesk-tls/cert.pem
+
+# ── 一次性探测/调试产物（根目录 _ 开头的散文件与目录）─────
+/_*.json
+/_*.js
+/_*.cjs
+/_*.sh
+/_*.diff
+/_*.out
+/_*.txt
+/_*.ps1
+/_task*/
+/_devtheme/
+/_badplugin*/
+/_apkchk/
+/_deps/
+/_dsh_npm/
+/_qjs_host_check/
+/_share/
+/undefined/
+/%SystemDrive%/
+
+# ── PowerShell 运行时产物（tools/pwsh-android/build.ps1 生成，可重建）──
+dsh-flutter/assets/pwsh/*.zip
+
+# ── 探针编译产物目录（ELF 可执行文件，不应入库）────────
+**/_t72_tmp/
+
+# ── 截图证据：只保留 README 引用的 p-*.png（其余是测试运行产物）──
+dsh-flutter/proofs/*
+!dsh-flutter/proofs/p-ref-hero.png
+!dsh-flutter/proofs/p-light.png
+!dsh-flutter/proofs/p-dark.png
+!dsh-flutter/proofs/p-rail-chat.png
+!dsh-flutter/proofs/p-trajectory.png
+!dsh-flutter/proofs/p-preset.png
+!dsh-flutter/proofs/p-menu.png
+!dsh-flutter/proofs/p-question.png
+!dsh-flutter/proofs/p-approval.png
+!dsh-flutter/proofs/p-anim-idle.png
+!dsh-flutter/proofs/p-anim-pressed.png
+!dsh-flutter/proofs/p-a16-hero.png
+!dsh-flutter/proofs/p-a16-chat.png
+!dsh-flutter/proofs/p-a16-drawer.png
+!dsh-flutter/proofs/p-a16-reasoning-open.png
+!dsh-flutter/proofs/p-a16k-hero.png
+!dsh-flutter/proofs/p-a16k-chat.png
+!dsh-flutter/proofs/p-a16k-session.png
+
+# 发布快照不含探针运行日志
+dsh-core-cpp/tools/probe-runs/

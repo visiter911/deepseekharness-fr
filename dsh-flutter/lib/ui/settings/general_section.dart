@@ -1,0 +1,361 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+import 'package:package_info_plus/package_info_plus.dart';
+
+import '../../dsh/client.dart';
+import '../../dsh/theme.dart';
+import '../../main.dart';
+import 'developer_tools_row.dart';
+import 'font_settings_group.dart';
+import 'settings_rows.dart';
+import 'session_log_section.dart';
+import 'settings_data.dart';
+
+/// 「通用设置」section（原版 `general`，注册 order 0）。
+///
+/// 行顺序严格按原版 `settings.general.item` 的注册 order 排：
+/// -20 权限 / 0 语言 / 10 外观 / 11 字号 / 12 工作步骤展示 /
+/// 15 显示代码工作视图 / 20 繁忙时的发送行为 / 30 性能与用量 / 100 当前版本。
+///
+/// 原版这些行由 5 个不同插件分别注册（ui-permission-presets、locale、
+/// ui-theme、ui-chat、ui-conversation、ui-settings-general），
+/// 但外观完全一致：`padding: 16px 0` + 0.5px border-l2 分隔线，末行无线。
+class GeneralSection extends StatefulWidget {
+  const GeneralSection({
+    super.key,
+    required this.pal,
+    required this.client,
+    this.versionLoader,
+  });
+
+  final DshPalette pal;
+  final DshClient client;
+
+  /// 版本号读取口。null = 用 [loadAppVersion]（即 `PackageInfo.fromPlatform()`）。
+  /// 注入只是测试抓手（widget 测试里没有 Android 宿主可查），
+  /// 生产路径永远走真实来源。
+  final Future<String?> Function()? versionLoader;
+
+  @override
+  State<GeneralSection> createState() => _GeneralSectionState();
+}
+
+class _GeneralSectionState extends State<GeneralSection> {
+  late final SettingsData _data = SettingsData(widget.client);
+
+  /// 真实版本号（`PackageInfo.version` = Android 的 versionName，即 pubspec
+  /// `version:` 冒号前半段）。读到之前为 null —— 这时**不画这一行**，
+  /// 绝不用任何写死的兜底值（以前写死 `1.9.2` 正是界面与包版本脱节的根源）。
+  String? _appVersion;
+
+  /// 挂载时读一次真实版本号。读失败（非 Android 宿主、插件缺平台实现）时
+  /// 保持 null —— 对应「整行不画」，见 [_appVersion]。
+  Future<void> _loadVersion() async {
+    final String? v;
+    try {
+      v = await (widget.versionLoader ?? loadAppVersion)();
+    } catch (_) {
+      // 读不到就是读不到：不编造版本号。
+      if (!mounted) return;
+      setState(() => _appVersion = null);
+      return;
+    }
+    if (!mounted) return;
+    if (v != _appVersion) setState(() => _appVersion = v);
+  }
+
+  /// settings/describe 顶层的 writable（与 ShellSection 同一口径）。
+  ///
+  /// 原版只读部署下每一颗控件都 disabled（dsh-client-ui-settings-models/src/client/
+  /// locales.ts:215 的 readOnly 就是这层语义）。describe 没回该字段时按 true 读——
+  /// 内核在 settings/endpoints.cc:193 恒发 true，缺省 false 会把整页误判成只读。
+  bool get _writable => _data.viewOf('settings').containsKey('writable')
+      ? _data.boolOf('settings', 'writable', true)
+      : true;
+
+  @override
+  void initState() {
+    super.initState();
+    _data.addListener(_onData);
+    unawaited(_data.load());
+    unawaited(_loadVersion());
+  }
+
+  @override
+  void dispose() {
+    _data.removeListener(_onData);
+    _data.dispose();
+    super.dispose();
+  }
+
+  void _onData() {
+    if (!mounted) return;
+    setState(() {});
+    // 外观是全局状态：拉回来就推给 MaterialApp。
+    final theme = _data.stringOf('general', 'theme');
+    if (theme.isNotEmpty) dshThemeMode.value = themeModeOf(theme);
+  }
+
+  Future<void> _save(String ns, String key, Object? value) async {
+    final err = await _data.save(ns, key, value);
+    if (!mounted || err == null) return;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(content: Text('保存失败：$err', maxLines: 3)),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pal = widget.pal;
+    if (_data.loading) {
+      return const Center(
+        child: SizedBox(
+          width: 18,
+          height: 18,
+          child: CircularProgressIndicator(strokeWidth: 1.6),
+        ),
+      );
+    }
+    if (_data.error != null) {
+      return Center(
+        child: Text(
+          '读取设置失败',
+          style: TextStyle(fontSize: 13, height: 20 / 13, color: pal.labelTertiary),
+        ),
+      );
+    }
+    return ListView(
+      padding: EdgeInsets.zero,
+      children: _rows(pal),
+    );
+  }
+
+  List<Widget> _rows(DshPalette pal) {
+    final rows = <Widget>[];
+
+    // ---- 权限（order -20）----
+    if (_data.hasNs('permission')) {
+      rows.add(SettingsRow(
+        pal: pal,
+        title: '权限',
+        description: '选择新会话的默认权限模式',
+        control: SettingsSelector<String>(
+          pal: pal,
+          value: _data.stringOf('permission', 'mode', 'workspace-write'),
+          label: _permLabel(_data.stringOf('permission', 'mode', 'workspace-write')),
+          options: const [
+            ('read-only', '只读'),
+            ('workspace-write', '工作区可写'),
+            ('danger-full-access', '完全访问'),
+          ],
+          onChanged: (v) => _save('permission', 'mode', v),
+        ),
+      ));
+    }
+
+    // ---- 语言（order 0）----
+    if (_data.hasNs('language')) {
+      rows.add(SettingsRow(
+        pal: pal,
+        title: '语言',
+        control: SettingsSelector<String>(
+          pal: pal,
+          value: _data.stringOf('language', 'locale', 'zh'),
+          label: _localeLabel(_data.stringOf('language', 'locale', 'zh')),
+          options: const [
+            ('zh', '简体中文'),
+            ('en', 'English'),
+            ('ja', '日本語'),
+            ('es', 'Español'),
+            ('fr', 'Français'),
+            ('de', 'Deutsch'),
+            ('ru', 'Русский'),
+            ('pt', 'Português'),
+          ],
+          onChanged: (v) => _save('language', 'locale', v),
+        ),
+      ));
+    }
+
+    // ---- 外观（order 10）：三宫格，撑满整行 ----
+    rows.add(SettingsRow(
+      pal: pal,
+      title: '外观',
+      stacked: true,
+      control: AppearanceCubes(
+        pal: pal,
+        value: _data.stringOf('general', 'theme', 'system'),
+        onChanged: (v) => _save('general', 'theme', v),
+      ),
+    ));
+
+    // ---- 字号大小（order 11）：FontSettingsGroup ----
+    //
+    // 原版这一行不是「步进器 + 单位」：组件是 FontSettingsGroup
+    // (dsh-client-ui-theme/src/client/index.ts:639-653，注册 id 'font-size'、order 11)，
+    // 组体在 FontSettingsGroup.tsx:34-56：正文行（带展开按钮）→ 展开后
+    // 正文字体 / 代码字体 / 代码字号 / 终端字体 / 终端字号。
+    //
+    // 为什么不把它再套进 SettingsRow：组件自己就画正文行
+    // (FontSizeRow.module.css:5-11 的 padding 16px 0 + 0.5px border-l2)，
+    // 外面再包一层会得到两行「字号大小」；而且只有组件内部的展开态存在，
+    // 「更多字体设置」按钮才会出现——原来的 SettingsStepper 没有展开按钮，
+    // 展开组根本出不来。ui-theme 没被服务时组件整组不画（等价于原版
+    // configForms.whileServed 不注册这一行），所以这里不再自己判 hasNs。
+    rows.add(FontSettingsGroup(
+      pal: pal,
+      client: widget.client,
+      writable: _writable,
+    ));
+
+    // ---- 工作步骤展示（order 12）----
+    if (_data.hasNs('ui-chat')) {
+      rows.add(SettingsRow(
+        pal: pal,
+        title: '工作步骤展示',
+        description: '选择希望看到多少工具调用细节',
+        control: SettingsSelector<String>(
+          pal: pal,
+          value: _data.stringOf('ui-chat', 'transcript_view', 'compact'),
+          label: _data.stringOf('ui-chat', 'transcript_view', 'compact') == 'compact'
+              ? '紧凑'
+              : '详细',
+          options: const [('compact', '紧凑'), ('detailed', '详细')],
+          onChanged: (v) => _save('ui-chat', 'transcript_view', v),
+        ),
+      ));
+    }
+
+    // ---- 显示代码工作视图（order 15）：DeveloperToolsRow ----
+    //
+    // 原版这一行是 DeveloperToolsRow（dsh-client-ui-settings-general/src/client/
+    // DeveloperToolsRow.tsx:19-37），偏好落在 ui-settings.enabled，schema 默认
+    // **true**（dsh-client-ui-settings/src/developer-tools-settings.ts:14-16
+    // 的注释：New installations and missing values enable the full interface）。
+    //
+    // 改动前这一行自己读 boolOf('ui-settings','enabled')，而 SettingsData.boolOf
+    // 的缺省值是 false（settings_data.dart:58）——namespace 没被服务、或字段缺省
+    // 时都落成 false，于是 requiresCodingTools 的两处消费点（新任务胶囊
+    // AgentPresetSeat.tsx:105-108、设置页卡片 AgentPresetSection.tsx:106-107）
+    // 恒把 PTC / 极简过滤掉。「PTC / 极简未被过滤」的根因就在这一行的缺省值。
+    // DeveloperToolsRow 在 namespace 缺席时按 developerToolsDefaultEnabled=true
+    // （dsh/developer_tools.dart:41）取值，与原版 schema 默认同一口径。
+    rows.add(DeveloperToolsRow(
+      pal: pal,
+      client: widget.client,
+      // 原版偏好一变就收起已打开的菜单（AgentPresetSeat.tsx:110-112）；
+      // 本仓菜单没有常驻开态，这里只把「值变了」通知给宿主。
+      onChanged: (_) {},
+    ));
+
+    // ---- 繁忙时的发送行为（order 20）----
+    if (_data.hasNs('ui-conversation')) {
+      rows.add(SettingsRow(
+        pal: pal,
+        title: '繁忙时的发送行为',
+        description: '智能体运行时 Enter 键和发送按钮的行为',
+        control: SettingsSelector<String>(
+          pal: pal,
+          value: _data.stringOf('ui-conversation', 'composer_enter', 'queue'),
+          label: _data.stringOf('ui-conversation', 'composer_enter', 'queue') ==
+                  'queue'
+              ? '排队发送'
+              : '插话发送',
+          options: const [('queue', '排队发送'), ('steer', '插话发送')],
+          onChanged: (v) => _save('ui-conversation', 'composer_enter', v),
+        ),
+      ));
+    }
+
+    // ---- 性能与用量（order 30）----
+    if (_data.hasNs('ui-chat')) {
+      rows.add(SettingsRow(
+        pal: pal,
+        title: '性能与用量',
+        description: '选择性能与用量信息展示的详细程度',
+        control: SettingsSelector<String>(
+          pal: pal,
+          value: _data.stringOf('ui-chat', 'performance_usage', 'detailed'),
+          label: _data.stringOf('ui-chat', 'performance_usage', 'detailed') ==
+                  'compact'
+              ? '简洁'
+              : '详细',
+          options: const [('compact', '简洁'), ('detailed', '详细')],
+          onChanged: (v) => _save('ui-chat', 'performance_usage', v),
+        ),
+      ));
+    }
+
+    // ---- 会话日志上传（原版 order 90，见 settings-session-log/src/client/index.ts:25-41）----
+    //
+    // 原版这一行编译在 configForms.whileServed(['session-log-deepseek']) 上：
+    // 宿主没服务该 namespace 时**整行不画**（client/index.ts:36）。
+    // 本内核确实没有该 namespace（dsh-core-cpp/src 全树无 session-log 端点），
+    // 所以 SessionLogSection 内部按 _served 短路返回 SizedBox.shrink() ——
+    // 接上后当前不会有视觉变化，这正是原版此刻的形态。
+    rows.add(SessionLogSection(
+      pal: pal,
+      client: widget.client,
+      // 原版把结局弹在 shell.overlay 的 Toast 上；本仓没有那层浮层，
+      // 用 SnackBar 承接同语义（文案由 sessionLogNoticeText 给，逐字照 locales.ts:5-7）。
+      onNotice: (notice) {
+        final messenger = ScaffoldMessenger.maybeOf(context);
+        if (messenger != null) {
+          messenger.showSnackBar(
+            SnackBar(content: Text(sessionLogNoticeText(notice))),
+          );
+        }
+      },
+    ));
+
+    // ---- 当前版本（order 100）：纯文本行 ----
+    final String? version = _appVersion;
+    if (version != null) {
+      rows.add(SettingsRow(
+        pal: pal,
+        title: '当前版本：$version',
+        last: true,
+      ));
+    }
+
+    return rows;
+  }
+
+  static String _permLabel(String v) => switch (v) {
+        'read-only' => '只读',
+        'danger-full-access' => '完全访问',
+        _ => '工作区可写',
+      };
+
+  static String _localeLabel(String v) => switch (v) {
+        'en' => 'English',
+        'ja' => '日本語',
+        'es' => 'Español',
+        'fr' => 'Français',
+        'de' => 'Deutsch',
+        'ru' => 'Русский',
+        'pt' => 'Português',
+        _ => '简体中文',
+      };
+}
+
+/// 版本号的**唯一来源**：运行时从安装包读（`PackageInfo.fromPlatform()`）。
+///
+/// 为什么不再写死常量：以前这里是 `const String _uiVersion = '1.9.2'`，
+/// 与 `pubspec.yaml` 的 `version` 各改各的，界面停在被遗忘的旧值（实际包
+/// 是 1.9.11 时设置页还写 1.9.2）。
+///
+/// Android 侧 `PackageInfoPlugin.kt:50` 把 `info.versionName` 作为 `version`、
+/// `:87` 把 `versionCode` 作为 `buildNumber`；`versionName` 正是 pubspec
+/// `version: 1.9.12+33` 冒号前半段。所以**只改 pubspec 那一行**，界面自动跟随。
+///
+/// 返回纯主版本号（不含 `+33` 这种构建号）——用户看到的应当是 1.9.12。
+/// 读失败时返回 null，调用方据此整行不画（不编造）。
+Future<String?> loadAppVersion() async {
+  final PackageInfo info = await PackageInfo.fromPlatform();
+  // 防御：个别平台可能把 `+build` 塞进 version，按冒号前截断，与 pubspec 语义对齐。
+  final int plus = info.version.indexOf('+');
+  final String bare = plus < 0 ? info.version : info.version.substring(0, plus);
+  return bare.isEmpty ? null : bare;
+}

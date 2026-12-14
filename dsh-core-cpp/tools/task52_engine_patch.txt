@@ -1,0 +1,489 @@
+# task-52 接线补丁：job_output / job_list / job_kill（原版 dsh-tool-jobs）
+
+本任务（task-52）写入范围只到 `dsh-core-cpp/src/tools/`；engine.cc / agent_ops.cc
+由别的任务占用，所以**接线在这里出精确补丁**，由协调者落地。
+
+## 已验证（2026-12-04 实测）
+
+| 验证项 | 命令 | 结果 |
+| --- | --- | --- |
+| 工具层编译 | MSVC cl /std:c++20 /W4 | 0 error 0 warning |
+| 工具层行为 | `dsh-core-cpp/tools/jobs_tool_probe.exe` | ALL PASS（46 项断言，0 失败） |
+| 补丁后 agent_ops.cc | NDK clang 27.2 `-fsyntax-only -Wall -Wextra` | 0 error 0 warning |
+| 补丁后 engine.cc | 同上 | 0 error 0 warning |
+| 补丁前基线 | 同上（HEAD 版本与现场版本各一次） | 0 error，排除工具链假阳性 |
+| 补丁可应用性 | `git apply --check` | 两段均 exit 0 |
+
+验证基线（本补丁针对这两个 blob 生成，`git hash-object`）：
+
+- `dsh-core-cpp/src/core/agent_ops.cc` = `a777efbc4e64f302830938c4c5a8b79613b2c099`
+- `dsh-core-cpp/src/core/engine.cc` = `6d2293243f9b88f30bebeb59c0eede50dfedb052`
+
+> 现场文件又被别的任务改动过（且仍在动）。**应用前先跑一遍**
+> `node _apply_jobs_patch.mjs <agent_ops.cc> <engine.cc>`：它是幂等的锚点替换脚本，
+> 会逐条回报 `ok` / `already-applied` / `ANCHOR-MISSING`；只要没有 ANCHOR-MISSING，
+> 结果就当于 git apply 成功。脚本在仓库根（本任务外的临时文件，落地后可删）。
+
+## 落地三块
+
+1. **`src/tools/CMakeLists.txt`** —— 本任务内已改好：`jobs_tool.cc` 已加入 `dsh_tools`。
+2. **`src/core/agent_ops.cc`** —— 见下面「二」的 diff：
+   - `JobRecord` 补 `kind` / `has_detail` / `detail` 三个字段；
+   - `BeginShellJob` 多一个 `kind` 形参；`Engine::BeginShellJob` 传 "shell"，新增 `BeginPwshJob`；
+   - `JobViewJson` 补 `kind` / `label` / `detail`（wire 只增字段）；
+   - `SyncFromShell` / `FinishShellJob` 的终态口径改为原版 processOutcome；
+   - 文件末尾追加 `EngineJobHost`（JobHost 端口的内核实现）+ 每个引擎一个的 `JobsTool` 工厂；
+   - include 区加 `#include "dsh/tools/jobs_tool.h"`。
+3. **`src/core/engine.cc`** —— 见下面「三」的 diff：
+   - include + 三个前置声明；
+   - `~Engine()` 先 `ReleaseEngineJobsTool(this)` 再 `Stop()`；
+   - pwsh 分支改用 `BeginPwshJob`；
+   - `shell_background` 分支之后插入 `job_output / job_list / job_kill` 分发；
+   - `shell_background` 声明之后插入三条工具声明。
+
+## 锚点表（手工改时按源码原文定位，不按行号）
+
+### agent_ops.cc
+
+| # | 锚点原文 | 改动 |
+| --- | --- | --- |
+| 1 | `struct JobRecord {` … `std::string output;    ///< 已保留的输出` | 其后插 `kind`/`has_detail`/`detail` |
+| 2 | `std::string BeginShellJob(const std::string& session_id, const std::string& command) {` | 加第 3 个形参 `kind`，体内 `job.kind = kind;` |
+| 3 | `Json JobViewJson(const JobRecord& job) {` | `out["id"]` 之后插 `kind`/`label`；`finishedAt` 之前插 `detail` |
+| 4 | `job.status = running ? "running" : (r.exit_code == 0 ? "completed" : "failed");` | 改 `"running" : "completed"` + 补 detail |
+| 5 | `job.status = timed_out ? "killed" : (exit_code == 0 ? "completed" : "failed");` | 换成三态（killed/completed/failed(-1)）+ detail |
+| 6 | `return dsh::BeginShellJob(session_id, command);` | 改传 `"shell"`；同处新增 `BeginPwshJob` |
+| 7 | 最后一个 `}  // namespace dsh` 之前 | 追加 Host 适配器整段 |
+| 8 | `#include "dsh/tools/shell.h"` | 其前加 `#include "dsh/tools/jobs_tool.h"` |
+
+注意：文件里还有一个更早的 `}  // namespace`（内层匿名命名空间，当前在 `:709` 一带），
+锚点 7 必须用**文件里最后一个** `}  // namespace dsh`。
+
+### engine.cc
+
+| # | 锚点原文 | 改动 |
+| --- | --- | --- |
+| 1 | `#include "dsh/tools/shell.h"` | 其前加 `#include "dsh/tools/jobs_tool.h"` |
+| 2 | `Status AdvanceGoalRound(const std::string& home_dir, const std::string& session_id,` … `Json* out_view);` | 其后插三个前置声明 |
+| 3 | `Engine::~Engine() { Stop(); }` | 改成大括号体，先 `ReleaseEngineJobsTool(this)` |
+| 4 | `const std::string job_id = BeginShellJob(session_id, command);` 紧跟 `const tools::PwshResult pr =` 那一处 | 改 `BeginPwshJob(session_id, command)`（**别改** shell 与 shell_background 两处） |
+| 5 | `shell_background` 分支结尾 `return Status();\n    }\n\n    if (name == "ask_question") {` | 两者之间插 job_* 分发分支 |
+| 6 | `"shell_background",` 的 `spec(...)` 之后、`"ask_question"` 的 `spec(...)` 之前 | 插三条 `tools::JobsTool::*Declaration()` |
+
+## 落地后应做的验证
+
+1. `cmake --build build-android-x64`（或既有的内核构建脚本）—— 本任务按约束**没有跑**全量构建。
+2. `tools/jobs_tool_probe`（桌面，已通过）：工具层的 schema/文案/增量/错误/等待全覆盖。
+3. 真机 e2e：让模型 `shell_background` 起一条长命令 -> `job_list` 看到行 ->
+   `job_output` 两次（第二次只有新增）-> `job_kill` -> 再 `job_kill`（应得
+   `job <id> had already finished [status: killed, ...]`）。
+
+---
+
+## 二、agent_ops.cc 的 unified diff
+
+```diff
+diff --git a/dsh-core-cpp/src/core/agent_ops.cc b/_scratch_jobs_patch/src/core/agent_ops.cc
+index a777efb..e02196b 100644
+--- a/dsh-core-cpp/src/core/agent_ops.cc
++++ b/_scratch_jobs_patch/src/core/agent_ops.cc
+@@ -26,6 +26,7 @@
+ #include "dsh/pluginhost/event_bus.h"
+ #include "dsh/session/goal_fold.h"
+ #include "dsh/session/store.h"
++#include "dsh/tools/jobs_tool.h"
+ #include "dsh/tools/shell.h"
+ 
+ namespace dsh {
+@@ -674,6 +675,14 @@ struct JobRecord {
+   bool has_exit_code = false;
+   int exit_code = 0;
+   std::string output;    ///< 已保留的输出（本实现不分 channel，拼接即可）
++  /// 原版 JobView.kind（jobs/view.ts:72）：生产者种类，也进作业 id 前缀
++  /// （jobs/view.ts:65-66 的 <kind>-<short-uuid>）。本内核的生产者只有 shell/pwsh
++  /// 两条路，所以只可能是这两个值。
++  std::string kind = "shell";
++  /// 终态原因（原版 JobView.detail，jobs/view.ts:83-84）。原版把 kill 的 reason
++  /// 并进这里（jobs/src/types.ts:70-77），所以它不是能从 exitCode 推出来的派生值。
++  bool has_detail = false;
++  std::string detail;
+ };
+ 
+ std::mutex g_jobs_mu;
+@@ -682,9 +691,15 @@ std::map<std::string, JobRecord> g_jobs;
+ Json JobViewJson(const JobRecord& job) {
+   Json out(JsonObject{});
+   out["id"] = Json(job.id);
++  // 原版 JobView.kind / label（jobs/view.ts:72-74）。此前内核只发 command，客户端
++  // （ui-jobs 与 ctx-data.js:974-1033 的 jobViewOf）只好各自推导 kind/label，两份
++  // 推导必然漂移；这里据实补上原字段。老客户端按可选读取，不受影响。
++  out["kind"] = Json(job.kind.empty() ? std::string("shell") : job.kind);
++  out["label"] = Json(job.command);
+   out["command"] = Json(job.command);
+   out["status"] = Json(job.status);
+   out["startedAt"] = Json(job.started_at);
++  if (job.has_detail) out["detail"] = Json(job.detail);
+   if (job.has_finished_at) out["finishedAt"] = Json(job.finished_at);
+   if (job.has_exit_code) out["exitCode"] = Json(static_cast<std::int64_t>(job.exit_code));
+   if (!job.output.empty()) out["output"] = Json(job.output);
+@@ -698,10 +713,12 @@ Json JobViewJson(const JobRecord& job) {
+ // 这条差异写在这里，避免后来者以为漏了实现。
+ 
+ /// 为一条即将执行的 shell 命令登记作业，返回作业 id。
+-std::string BeginShellJob(const std::string& session_id, const std::string& command) {
++std::string BeginShellJob(const std::string& session_id, const std::string& command,
++                          const std::string& kind) {
+   JobRecord job;
+   job.id = "job-" + RandomUuidV4();
+   job.command = command;
++  job.kind = kind;
+   job.status = "running";
+   job.owner = session_id;
+   job.started_at = NowMs();
+@@ -727,13 +744,17 @@ void SyncFromShell(ShellTool* shell, std::map<std::string, std::string>* map) {
+     const auto it = g_jobs.find(kv.second);
+     if (it == g_jobs.end()) continue;
+     JobRecord& job = it->second;
+-    job.status = running ? "running" : (r.exit_code == 0 ? "completed" : "failed");
++    // 终态口径照原版 processOutcome（dsh-tool-bash/src/background.ts:54-65）：
++    // 其它一律 completed，detail = "exit code: N"（非零退出也不是 failed）。
++    job.status = running ? "running" : "completed";
+     job.output = r.stdout_text + r.stderr_text;
+     if (!running) {
+       job.has_finished_at = true;
+       job.finished_at = NowMs();
+       job.has_exit_code = true;
+       job.exit_code = r.exit_code;
++      job.has_detail = true;
++      job.detail = "exit code: " + std::to_string(r.exit_code);
+     }
+   }
+ }
+@@ -745,7 +766,16 @@ void FinishShellJob(const std::string& job_id, int exit_code, bool timed_out,
+   const auto it = g_jobs.find(job_id);
+   if (it == g_jobs.end()) return;
+   JobRecord& job = it->second;
+-  job.status = timed_out ? "killed" : (exit_code == 0 ? "completed" : "failed");
++  // 终态口径照原版 processOutcome（dsh-tool-bash/src/background.ts:54-65）：
++  //   * 超时/取消 -> killed，detail = 'killed before exit'（拿不到信号名时的兜底，
++  //     background.ts:60-62）；与「启动就失败」的 -1 分开：那种仍是 failed；
++  //   * 其它（含非零退出）-> completed，detail = "exit code: N"。
++  const bool launch_failed = !timed_out && exit_code == -1;
++  job.status = timed_out ? "killed" : (launch_failed ? "failed" : "completed");
++  job.has_detail = true;
++  job.detail = timed_out ? std::string("killed before exit")
++                         : (launch_failed ? std::string("failed to start")
++                                          : ("exit code: " + std::to_string(exit_code)));
+   job.has_finished_at = true;
+   job.finished_at = NowMs();
+   job.has_exit_code = true;
+@@ -854,7 +884,16 @@ void Engine::KillBackgroundForJob(const std::string& job_id) {
+ 
+ std::string Engine::BeginShellJob(const std::string& session_id,
+                                   const std::string& command) {
+-  return dsh::BeginShellJob(session_id, command);
++  // 原版 shell 工具登记作业时 kind 是 'bash'（dsh-tool-bash/src/index.ts:290-291）。
++  // 本内核的同位工具叫 shell（engine.cc 的 shell 分支），所以用 "shell"。
++  return dsh::BeginShellJob(session_id, command, "shell");
++}
++
++/// pwsh 分支专用的登记入口（原版 kind:'pwsh'，dsh-tool-pwsh/src/index.ts:304-306）。
++/// 为什么不加进 engine.h：本轮 engine.h 由别的改动方持有，而引擎侧只要一个符号名
++/// （engine.cc 用同命名空间前置声明，与 ReadGoalView 同一条做法）。
++std::string BeginPwshJob(const std::string& session_id, const std::string& command) {
++  return dsh::BeginShellJob(session_id, command, "pwsh");
+ }
+ 
+ void Engine::FinishShellJob(const std::string& job_id, int exit_code,
+@@ -1191,4 +1230,183 @@ Status Engine::JobKill(const Json& args, Json* value, void* user) {
+   return Status();
+ }
+ 
++// ==================================================================== job_* 工具端口
++//
++// 模型可见的 job_output / job_list / job_kill（原版 dsh-tool-jobs）要读作业表，
++// 而作业表是本文件匿名命名空间里的 g_jobs。工具层（src/tools/jobs_tool.cc）只认
++// 端口接口 JobHost（src/tools/include/dsh/tools/jobs_tool.h），这里给出内核侧实现。
++//
++// 为什么适配器放在本文件而不是 src/tools/：JobRecord / g_jobs / g_jobs_mu 都在
++// 本文件的匿名命名空间里，只有这里看得见；搬进 tools/ 就得把作业表挪进公共头，
++// 等于重排数据面（还会与别的改动冲突）。
++//
++// 三条口径翻译（都是原版有明确出处、本内核数据面没表达的）：
++//   1) kind：原版由生产者登记（bash 生产者 dsh-tool-bash/src/index.ts:290-291
++//      kind:'bash'、pwsh 生产者 dsh-tool-pwsh/src/index.ts:304-306 kind:'pwsh'）。
++//      本内核给 JobRecord 补 kind 字段，由登记点填（缺省 "shell"），端口原样回。
++//   2) 非零退出码：原版是 **completed + detail "exit code: N"**，不是 failed
++//      （dsh-tool-bash/src/background.ts:54-65 processOutcome）。exitCode == -1 是
++//      「启动就失败」的哨兵（engine.cc:5192 / :5246 的 FinishShellJob(-1)），
++//      那种保持 failed。
++//   3) 被 kill 的任务：原版 detail 拿不到信号名时是 'killed before exit'
++//      （dsh-tool-bash/src/background.ts:60-62）。
++namespace {
++
++/// 把 JobRecord 翻成模型可见投影（原版 render.ts:38-49 publicJob 的字段集）。
++tools::JobSnapshot SnapshotOfJobRecord(const JobRecord& job) {
++  tools::JobSnapshot out;
++  out.id = job.id;
++  // 缺省 kind 用 "shell"：此前所有作业只经 shell/pwsh 两条路进来，不存在别的生产者。
++  out.kind = job.kind.empty() ? std::string("shell") : job.kind;
++  // 原版 label 是「生产者给的一行标签」，shell/pwsh 生产者给的就是命令原文
++  // （dsh-tool-bash/src/index.ts:291 label: args.command）。
++  out.label = job.command;
++  out.status = job.status;
++  out.started_at = job.started_at;
++  out.has_finished_at = job.has_finished_at;
++  out.finished_at = job.finished_at;
++  if (job.has_detail) {
++    out.has_detail = true;
++    out.detail = job.detail;
++  } else if (job.status == "killed") {
++    out.has_detail = true;
++    out.detail = "killed before exit";
++  } else if (job.has_exit_code && job.status == "failed" && job.exit_code != -1) {
++    out.status = "completed";
++    out.has_detail = true;
++    out.detail = "exit code: " + std::to_string(job.exit_code);
++  } else if (job.has_exit_code && job.status == "completed") {
++    out.has_detail = true;
++    out.detail = "exit code: " + std::to_string(job.exit_code);
++  }
++  return out;
++}
++
++/// JobHost 的内核实现：直接读 g_jobs（归属围栏与错误文案照原版）。
++class EngineJobHost final : public tools::JobHost {
++ public:
++  explicit EngineJobHost(Engine* engine) : engine_(engine) {}
++
++  Status List(const std::string& session_id,
++              std::vector<tools::JobSnapshot>* out) override {
++    if (engine_ == nullptr || out == nullptr) {
++      return Status::Error(ErrorCode::kGatewayInternal, "job host is not attached");
++    }
++    // 后台句柄的真实状态由 shell 侧持有：读表前先同步一次，口径与
++    // Engine::JobList 端点一致（本文件 :1092-1109）。
++    engine_->SyncBackgroundJobs();
++    const std::lock_guard<std::mutex> lock(g_jobs_mu);
++    for (const auto& kv : g_jobs) {
++      // 采集口径与原版一致：自己的作业 + 所有无主作业。
++      if (!kv.second.owner.empty() && kv.second.owner != session_id) continue;
++      out->push_back(SnapshotOfJobRecord(kv.second));
++    }
++    return Status();
++  }
++
++  Status Read(const std::string& session_id, const std::string& job_id,
++              tools::JobCumulative* out) override {
++    if (out == nullptr) {
++      return Status::Error(ErrorCode::kGatewayInternal, "job host is not attached");
++    }
++    if (engine_ != nullptr) engine_->SyncBackgroundJobs();
++    const std::lock_guard<std::mutex> lock(g_jobs_mu);
++    const auto it = g_jobs.find(job_id);
++    if (it == g_jobs.end()) {
++      // 原版文案：dsh-jobs-local/src/index.ts:411 unknown job <id>。
++      return Status::Error(ErrorCode::kNotFound, "unknown job " + job_id);
++    }
++    if (!it->second.owner.empty() && it->second.owner != session_id) {
++      // 原版文案：dsh-jobs-local/src/index.ts:423。
++      return Status::Error(ErrorCode::kForbidden,
++                           "job " + job_id + " belongs to another session");
++    }
++    // 本内核把 stdout/stderr 拼成一个 output 字段（JobRecord.output，:629），没有分道，
++    // 所以全部从 stdout 一侧给；stderr 恒空 —— 工具层因此渲染不出 [stderr] 段落。
++    // 这是数据面差距（见报告），不是工具层取舍。
++    out->stdout_text = it->second.output;
++    out->stderr_text.clear();
++    out->lossy = false;
++    out->spill_paths.clear();
++    out->job = SnapshotOfJobRecord(it->second);
++    return Status();
++  }
++
++  Status Kill(const std::string& session_id, const std::string& job_id,
++              const std::string& reason, bool* requested,
++              tools::JobSnapshot* out) override {
++    if (requested == nullptr || out == nullptr) {
++      return Status::Error(ErrorCode::kGatewayInternal, "job host is not attached");
++    }
++    bool kill_now = false;
++    {
++      const std::lock_guard<std::mutex> lock(g_jobs_mu);
++      const auto it = g_jobs.find(job_id);
++      if (it == g_jobs.end()) {
++        return Status::Error(ErrorCode::kNotFound, "unknown job " + job_id);
++      }
++      if (!it->second.owner.empty() && it->second.owner != session_id) {
++        return Status::Error(ErrorCode::kForbidden,
++                             "job " + job_id + " belongs to another session");
++      }
++      JobRecord& job = it->second;
++      // 原版 killJob（dsh-jobs-local/src/index.ts:495-505）：已结算直接回
++      // 'already-finished'；否则请求取消，等生产者结算 killed。
++      const bool live = job.status == "running" || job.status == "stopping";
++      if (!live) {
++        *requested = false;
++      } else {
++        *requested = true;
++        kill_now = true;
++        job.status = "killed";
++        job.has_finished_at = true;
++        job.finished_at = NowMs();
++        // 原版把 kill reason 并进终态 detail（jobs/src/types.ts:70-77）；没有 reason
++        // 时用 background.ts:60-62 的兜底文案。
++        job.has_detail = true;
++        job.detail = reason.empty() ? std::string("killed before exit")
++                                    : ("killed before exit; " + reason);
++      }
++      *out = SnapshotOfJobRecord(job);
++    }
++    // 真去杀进程：只改状态不杀进程的话 UI 显示已终止但命令还在跑。
++    if (kill_now) engine_->KillBackgroundForJob(job_id);
++    return Status();
++  }
++
++ private:
++  Engine* engine_ = nullptr;
++};
++
++}  // namespace
++
++// ------------------------------------------------- job_* 工具实例（装配层入口）
++//
++// 每个 Engine 一个 JobsTool：模型游标是「会话 x 作业」的状态，必须跟着引擎走。
++// 用 g_jobs_tools 而不是 Engine 成员，是因为本轮不允许改 engine.h（它由别的改动
++// 持有）；生命周期在 Engine::~Engine 里 ReleaseEngineJobsTool 结束（engine.cc）。
++namespace {
++
++std::mutex g_jobs_tool_mu;
++std::map<Engine*, std::unique_ptr<tools::JobsTool>> g_jobs_tools;
++
++}  // namespace
++
++tools::JobsTool* EngineJobsTool(Engine* engine) {
++  if (engine == nullptr) return nullptr;
++  const std::lock_guard<std::mutex> lock(g_jobs_tool_mu);
++  const auto it = g_jobs_tools.find(engine);
++  if (it != g_jobs_tools.end()) return it->second.get();
++  auto tool = std::make_unique<tools::JobsTool>(
++      std::make_unique<EngineJobHost>(engine));
++  tools::JobsTool* raw = tool.get();
++  g_jobs_tools[engine] = std::move(tool);
++  return raw;
++}
++
++void ReleaseEngineJobsTool(Engine* engine) {
++  const std::lock_guard<std::mutex> lock(g_jobs_tool_mu);
++  g_jobs_tools.erase(engine);
++}
++
+ }  // namespace dsh
+```
+
+## 三、engine.cc 的 unified diff
+
+```diff
+diff --git a/dsh-core-cpp/src/core/engine.cc b/_scratch_jobs_patch/src/core/engine.cc
+index 6d22932..cea3252 100644
+--- a/dsh-core-cpp/src/core/engine.cc
++++ b/_scratch_jobs_patch/src/core/engine.cc
+@@ -50,6 +50,7 @@
+ #include "dsh/tools/fs_tools.h"
+ #include "dsh/tools/image_gen.h"
+ #include "dsh/tools/pwsh_hosted.h"
++#include "dsh/tools/jobs_tool.h"
+ #include "dsh/tools/shell.h"
+ // web_search / web_fetch（原版 dsh-tool-web 的两个面向模型工具）。
+ // 为什么是内核原生而不是插件：手机插件宿主没有 ctx.web 服务，也没有 turndown 的
+@@ -70,6 +71,14 @@ Status ReadGoalView(const std::string& home_dir, const std::string& session_id,
+ Status AdvanceGoalRound(const std::string& home_dir, const std::string& session_id,
+                         std::int64_t round, Json* out_view);
+ 
++// job_* 工具的装配入口（实现在 agent_ops.cc）：每个引擎一个 JobsTool —— 模型游标是
++// 「会话 x 作业」的状态，必须跟着引擎走、并在析构时释放（Engine::~Engine）。
++// 与 ReadGoalView 同一条做法：不进 engine.h，这里同命名空间前置声明。
++tools::JobsTool* EngineJobsTool(Engine* engine);
++void ReleaseEngineJobsTool(Engine* engine);
++/// pwsh 分支的作业登记（实现在 agent_ops.cc，kind 固定 'pwsh'）。
++std::string BeginPwshJob(const std::string& session_id, const std::string& command);
++
+ namespace {
+ 
+ /// 单条用户消息带动的自动续跑次数默认值（设置 goal.maxAutoRounds 的默认）。
+@@ -380,7 +389,12 @@ Engine::Engine(EngineConfig config) : config_(std::move(config)) {
+   launch_token_ = config_.launch_token;
+ }
+ 
+-Engine::~Engine() { Stop(); }
++Engine::~Engine() {
++  // 先丢 job 工具：EngineJobHost 持有本引擎的裸指针，引擎析构之后再被调用就是
++  // use-after-free。
++  ReleaseEngineJobsTool(this);
++  Stop();
++}
+ 
+ Status Engine::Start() {
+   namespace fs = std::filesystem;
+@@ -5318,7 +5332,8 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
+       if (timeout_ms <= 0) timeout_ms = cfg.timeout_ms;
+       std::string cwd = args.get_string("cwd");
+       if (cwd.empty()) cwd = cfg.script_dir;
+-      const std::string job_id = BeginShellJob(session_id, command);
++      // 原版 pwsh 生产者登记的 kind 是 'pwsh'（dsh-tool-pwsh/src/index.ts:304-306）。
++      const std::string job_id = BeginPwshJob(session_id, command);
+       const tools::PwshResult pr =
+           pwsh_->Run(command, timeout_ms, cwd);
+       if (!pr.status.ok()) {
+@@ -5427,6 +5442,37 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
+       return Status();
+     }
+ 
++    // ---- job_output / job_list / job_kill：原版 dsh-tool-jobs 的三个模型工具 ----
++    //
++    // 系统提示（loop/agent_loop.cc:376-379）一直在让模型「poll job/list、用 job/kill
++    // 停掉」，而工具表里从来没有这三个名字 —— 模型照提示调用必然拿到 unknown tool
++    // （审计 A7-C-01 / A3-M9-M11 判 P0）。这里把原版那三个工具接上：schema / 文案 /
++    // 增量读取全在 src/tools/jobs_tool.cc（逐字照原版），本分支只做转发与信封折叠。
++    if (name == "job_output" || name == "job_list" || name == "job_kill") {
++      tools::JobsTool* jobs_tool = EngineJobsTool(this);
++      if (jobs_tool == nullptr) {
++        return Status::Error(ErrorCode::kGatewayInternal, "job tools are not attached");
++      }
++      tools::ToolResult r;
++      if (name == "job_output") {
++        r = jobs_tool->RunOutput(session_id, args);
++      } else if (name == "job_list") {
++        r = jobs_tool->RunList(session_id, args);
++      } else {
++        r = jobs_tool->RunKill(session_id, args);
++      }
++      // 信封与文件工具一致（text/ok/meta）：AgentLoop 取 text 给模型，客户端取 meta。
++      Json body(JsonObject{});
++      body["text"] = Json(r.text);
++      body["ok"] = Json(r.ok);
++      body["meta"] = r.meta.is_object() ? r.meta : Json(JsonObject{});
++      *result = std::move(body);
++      // 失败要把 text 原样交给模型：AgentLoop 拿到非 ok Status 时用 status.message()
++      // 当工具结果正文（loop/agent_loop.cc:688-708），所以让 message 等于 text。
++      if (!r.ok) return Status::Error(tools::JobToolErrorCode(r), r.text);
++      return Status();
++    }
++
+     if (name == "ask_question") {
+       if (waterfall_ == nullptr) {
+         return Status::Error(ErrorCode::kGatewayInternal, "waterfall broker is not attached");
+@@ -5854,6 +5900,12 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
+                    {"cwd", field("string", "工作目录")},
+                    {"timeout_ms", field("integer", "超时毫秒，默认 120000")}},
+         {"command"}));
++    // job_* 三件套：schema 逐字照原版 dsh-tool-jobs/index.ts:433-441 / :548-550 /
++    // :570-575，由 src/tools/jobs_tool.cc 的静态方法生成（不在 engine.cc 手抄，免得
++    // 文案两处漂移）。
++    tools.push_back(tools::JobsTool::OutputDeclaration());
++    tools.push_back(tools::JobsTool::ListDeclaration());
++    tools.push_back(tools::JobsTool::KillDeclaration());
+     tools.push_back(spec(
+         "ask_question", "向用户提问并等待回答。需要澄清需求时使用。",
+         JsonObject{{"question", field("string", "要向用户提出的问题")},
+```

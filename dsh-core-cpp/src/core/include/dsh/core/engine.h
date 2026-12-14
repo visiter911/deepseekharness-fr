@@ -1,0 +1,858 @@
+// SPDX-License-Identifier: Apache-2.0
+// src/core/include/dsh/core/engine.h —— 装配层：把各模块接成一个可跑的服务器。
+//
+// 这是唯一同时知道所有模块的地方。其它模块之间互不依赖（只依赖 foundation），
+// 装配成本集中在这里，代价是这一个文件较大，收益是下层全部可单测。
+//
+// 职责：
+//   1. 凭据交换（GET /?token= → Set-Cookie 303）
+//   2. 一元 RPC 分发（POST /api/<ns>/<method> → Router）
+//   3. WebSocket 流（/api/remote.mux）：$events 瀑布 + session/follow
+//   4. 会话生命周期（create / list / messages / prompt → AgentLoop）
+#pragma once
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "dsh/core/json.h"
+#include "dsh/core/status.h"
+#include "dsh/plugins/inventory.h"
+#include "dsh/schedule/endpoints.h"
+#include "dsh/schedule/scheduler.h"
+#include "dsh/schedule/store.h"
+#include "dsh/session/events.h"
+#include "dsh/session/store.h"
+#include "dsh/settings/endpoints.h"
+#include "dsh/settings/store.h"
+#include "dsh/wire/router.h"
+
+namespace dsh {
+
+namespace llm { struct LlmConfig; }
+namespace pluginhost {
+class PluginHost;
+}  // namespace pluginhost
+namespace questions {
+class WaterfallBroker;
+struct PendingEvent;
+}  // namespace questions
+namespace tools { class FsTools; }
+/// 内置 PowerShell 7 的进程内托管宿主（Android：fork + dlopen(libhostfxr)）。
+namespace tools { class PwshHosted; }
+class AgentLoop;
+class AssistantStream;
+class ShellTool;
+class WorkspaceStore;
+struct WorkspaceView;
+
+/// 插件自己 listen 的一个 node:http 服务器（定义在 engine.cc，见 Engine::PluginHttpServerListen）。
+///
+/// 为什么在头文件里只给前置声明：服务器本体持有 std::unique_ptr<Listener> 与
+/// std::thread，需要 net.h 的完整类型；而 engine.h 刻意不 include net.h（那会把
+/// socket 头文件带进每个用 Engine 的编译单元）。Engine 的析构函数在 engine.cc 里
+/// 定义，那里 net.h 是完整的，所以 unique_ptr 的删除器能正常实例化。
+struct PluginHttpServer;
+
+/// 引擎配置。
+struct EngineConfig {
+  /// $DSH_HOME（放 sessions / workspaces.json）。
+  std::string home_dir;
+  /// 会话默认工作目录（决定 sessions 子目录名）。
+  std::string cwd;
+  /// 监听地址；只接受具体 IP 字面量。
+  std::string bind_host = "127.0.0.1";
+  /// 0 表示由 OS 分配。
+  std::uint16_t bind_port = 0;
+  /// 凭据交换用的 launch token；空则自动生成。
+  std::string launch_token;
+  /// 模型网关（OpenAI 兼容）。
+  ///
+  /// 三个字段**出厂全空**：网关地址与模型 id 都取决于用户用谁家的 API，
+  /// 硬编码任何一个具体服务商都会让别的用户装上去就是错的。
+  /// 空值时调用方应提示「还没配置模型」，而不是拿一个默认地址去连。
+  std::string llm_base_url;
+  std::string llm_api_key;
+  std::string llm_model;
+  std::string llm_provider = "deepseek-official";
+  /// 部署级沙箱/权限缺省模式（read-only / workspace-write / danger-full-access）。
+  ///
+  /// 语义对齐原版 dsh-sandbox-policy 的 deployment default
+  /// （dsh-sandbox-policy/src/index.ts:95-97、137-143；原版 fail-safe 缺省是 read-only）。
+  ///
+  /// 生效顺序（原版 resolve 的优先级，dsh-sandbox-policy/src/index.ts:208-220）：
+  ///   设置层 permission.mode 的**用户层** > 这里的缺省。
+  /// 由 core/permission.cc 的 EffectiveSandboxMode 统一解析，工具派发前每次现算
+  /// （见 engine.cc 的 cb.call_tool 第一段），所以设置页/`/权限` 命令改完下一条
+  /// 工具调用立即生效。
+  ///
+  /// 早先这里写「仅写入会话元数据」并真的没人读——那是死配置（审计 A6 P5 判 P0），
+  /// 现在它是权限判定的部署缺省值，不再是摆设。
+  std::string permission_mode = "workspace-write";
+  /// 默认工作区根（App 私有目录下的 workspace）。
+  /// 启动时若清单为空会自动注册它，用户不必手动选。
+  std::string default_workspace_root;
+};
+
+/// 模型 wire 协议。
+///
+/// engine 只负责「选哪个客户端去发」，具体报文与流解析在 llm/ 各自的实现里：
+///   openai-chat        -> OpenAiClient::Stream（/v1/chat/completions，默认）
+///   openai-responses   -> OpenAiClient::StreamResponses（/v1/responses）
+///   anthropic-messages -> AnthropicClient::Stream（/v1/messages）
+enum class LlmProtocol {
+  kOpenAiChat = 0,
+  kOpenAiResponses,
+  kAnthropicMessages,
+};
+
+/// 枚举的规范名（与设置、wire 上的字符串一致）。
+const char* LlmProtocolName(LlmProtocol protocol) noexcept;
+
+/// 配置字符串 -> 枚举。未知值按 openai-chat 兜底（这是默认行为，不因为
+/// 一个拼错的协议名就让会话完全发不出请求）。
+///
+/// 兼容设置层 models.providers[].protocol 的旧取值：
+///   "openai"    -> openai-chat
+///   "anthropic" -> anthropic-messages
+/// 新取值 "openai-responses" / "anthropic-messages" 原样识别。
+LlmProtocol ParseLlmProtocol(std::string_view text) noexcept;
+
+/// 思考等级：none < low < medium < high。
+///
+/// 两处语义必须分开（这是本字段最容易被用错的地方）：
+///   * `models.providers[*].models[*].reasoning` 是**能力上限**（这个模型最高支持到哪一档）；
+///   * `ui-chat.reasoning_effort` 是**当前选择**（用户这一刻要哪一档），默认 none。
+/// 每次发请求都按「选择与上限取小」算出生效值，所以改完下一轮立即生效。
+inline int ReasoningRank(std::string_view name) noexcept {
+  if (name == "low") return 1;
+  if (name == "medium") return 2;
+  if (name == "high") return 3;
+  return 0;  // none / 未知值
+}
+
+/// 等级序号 -> 规范名。越界一律 none。
+inline std::string ReasoningName(int rank) {
+  switch (rank) {
+    case 1: return "low";
+    case 2: return "medium";
+    case 3: return "high";
+    default: return "none";
+  }
+}
+
+/// 当前生效的模型调用参数（设置层覆盖后的结果）。
+struct LlmRuntime {
+  std::string base_url;
+  std::string api_key;
+  std::string model;
+  /// wire 协议。优先级：models.providers[default_provider].protocol
+  /// > 设置 llm.protocol > 默认 openai-chat。
+  LlmProtocol protocol = LlmProtocol::kOpenAiChat;
+  /// 本次生效的思考等级（已按当前模型的能力上限裁剪）：none/low/medium/high。
+  /// 由 CurrentLlm 每轮现算，保证「设置里改完下一条消息就变」。
+  std::string reasoning_effort = "none";
+  /// 当前模型声明的能力上限（models[*].reasoning），供目录/UI 决定能选哪几档。
+  std::string reasoning_cap = "none";
+  /// 关闭思考时用的兼容写法（空串＝沿用协议默认）。
+  /// 取值目前只认 "deepseek"：none 发送 thinking:{type:"disabled"}，
+  /// 其余档再发 thinking:{type:"enabled"}（桌面版 compat.thinkingFormat 的等价物）。
+  std::string thinking_format;
+};
+
+/// 一条已建立的 WebSocket 连接（由传输层提供写回通道）。
+class StreamSink {
+ public:
+  virtual ~StreamSink() = default;
+  /// 投递一个文本帧；返回失败表示连接已断，引擎应清理该连接的所有流。
+  virtual Status SendText(const std::string& text) = 0;
+};
+
+/// 一个会话的运行时状态（事件折叠 + 订阅者）。
+struct SessionRuntime {
+  std::string session_id;
+  /// 用户按过「停止」：本会话后续所有轮次都立刻以 turn/end{kind:"cancelled"} 收尾。
+  ///
+  /// **不能**用全局 stopped_：那是引擎关机（Stop() 之后所有会话都不能再跑）。
+  /// 取消是单会话的，且必须能被下一条用户消息清掉 —— 否则用户取消一次，
+  /// 这个会话就永久死了。RunPrompt 在开跑时清零，SessionCancel 置位。
+  std::atomic<bool> cancel_requested{false};
+  std::string workspace_id;
+  std::string cwd;
+  std::int64_t created_at = 0;
+  EventFolder folder;
+  /// 尚未落盘的 wire 事件（只可能是装饰事件：session/title、session/archive）。
+  ///
+  /// 场景：客户端连上内核就 session/create，但用户可能一条消息都不发。
+  /// 若 session/title、session/archive 立刻写盘，磁盘上就会留下只有一条
+  /// title/archive 的「空会话」文件。所以这两种装饰事件在「会话还没物化且还
+  /// 没有对话内容」时先折叠进 folder、同时暂存在这里，等第一条真正需要落盘的
+  /// 事件到达时再按原顺序补写。
+  ///
+  /// **只有装饰事件会进这里**：goal/change 这类 durable 事件必须立刻物化
+  /// （否则「空白会话设目标 -> 不发消息 -> 重启」就丢目标，见 AppendEvent 的
+  /// 判定注释），所以它们不会出现在本向量里。
+  std::vector<Json> pending_wire_events;
+  /// 该会话上的 follow 订阅：streamId → sink。
+  std::map<std::string, StreamSink*> followers;
+};
+
+class Engine final {
+ public:
+  explicit Engine(EngineConfig config);
+  ~Engine();
+
+  Engine(const Engine&) = delete;
+  Engine& operator=(const Engine&) = delete;
+
+  /// 初始化：建目录、加载工作区、注册端点。
+  Status Start();
+
+  /// 停止：断开所有流、等后台任务。
+  void Stop();
+
+  // ---- 传输层入口 ----
+
+  /// 处理一个进站 HTTP 请求；写出完整响应字节。
+  ///
+  /// 五参数形态是传输层的既有调用（只带 cookie 头）。插件路由（ctx.webServer）
+  /// 的 handler 需要读 req.headers（dsh-live-tps 靠 host / origin /
+  /// sec-fetch-site 判来源可信），所以另给出六参数重载，由 Server 传入全量表。
+  Status HandleHttp(const std::string& method, const std::string& target,
+                    const std::string& cookie_header, const std::string& body,
+                    std::string* response_bytes);
+
+  /// 六参数形态：@param headers 完整请求头（头名已小写），null 表示调用方没给
+  ///        （此时插件路由的 req.headers 退化成「cookie + host」最小集）。
+  Status HandleHttp(const std::string& method, const std::string& target,
+                    const std::string& cookie_header, const std::string& body,
+                    std::string* response_bytes,
+                    const std::map<std::string, std::string>* headers);
+
+  /// 处理一个 WebSocket 帧（文本）。
+  /// @param connection_key 连接标识（同一连接的多条流共用）。
+  /// @param sink 回写通道；引擎不持有其生命周期。
+  Status HandleWsFrame(const std::string& connection_key, StreamSink* sink,
+                       const std::string& text);
+
+  /// 连接断开：清理该连接上的全部流。
+  void HandleWsClose(const std::string& connection_key);
+
+  // ---- 供 FFI 读取 ----
+
+  const EngineConfig& config() const noexcept { return config_; }
+  const std::string& launch_token() const noexcept { return launch_token_; }
+  std::uint16_t bound_port() const noexcept { return bound_port_.load(); }
+  void set_bound_port(std::uint16_t port) noexcept { bound_port_.store(port); }
+
+  /// 插件宿主（未启动时 nullptr）。调用方必须持 plugin_mu_（见 host.h 的线程约定）。
+  ///
+  /// 为什么把锁单独暴露：PluginHost 内部持有一个 JSRuntime，QuickJS 只允许
+  /// 单线程访问，而 RPC 分发发生在服务线程上（可能并发），所以串行化只能由
+  /// 装配层做。所有用到宿主的端点（render/invoke/load/unload/reload）都必须
+  /// 先 lock 这把锁，再碰 plugin_host_。
+  pluginhost::PluginHost* plugin_host() const noexcept { return plugin_host_.get(); }
+  std::mutex& plugin_mutex() noexcept { return plugin_mu_; }
+
+ private:
+  // ---- 端点实现 ----
+  void RegisterEndpoints();
+
+  // ---- 流管理 ----
+  Status HandleStreamOpen(const std::string& connection_key, StreamSink* sink,
+                          const Json& frame);
+  Status HandleStreamItem(const std::string& connection_key, StreamSink* sink,
+                          const Json& frame);
+  void HandleStreamCancel(const std::string& connection_key,
+                          const std::string& stream_id);
+
+  /// 打开 $events 流：下发 ready 帧并记住 clientId。
+  Status OpenEventsStream(const std::string& connection_key, StreamSink* sink,
+                          const std::string& stream_id);
+
+  /// 打开 session/follow：下发 snapshot，之后增量由 AppendEvent 推送。
+  Status OpenSessionFollow(const std::string& connection_key, StreamSink* sink,
+                           const std::string& stream_id, const Json& args);
+
+  /// 追加一条持久事件：写盘 + 折叠 + 广播给 followers。
+  void AppendEvent(SessionRuntime* session, SessionEvent event);
+
+  /// 向所有连接的 $events 流投递一个瀑布事件。
+  void BroadcastWaterfall(const questions::PendingEvent& pending);
+
+  /// 把插件 setState 的重绘通知投给所有 $events 流。
+  ///
+  /// @param value_json 事件 payload 本体（{type,event,pluginId,componentPath?,
+  ///        sessionId?}），由 pluginhost::event_bus 的节流线程产生。
+  /// 端到端：插件 setState -> 协调器 __dshPluginNeedsRender -> event_bus
+  /// 16ms 合并 -> 这里 -> 客户端 -> 只重渲染该 plugin 的 slot。
+  void BroadcastPluginNeedsRender(const std::string& value_json);
+
+  /// 把一条原版 emit 转发事件投给所有 $events 流。
+  ///
+  /// @param value_json 事件 payload 本体（{type:"emit", event, args}），由
+  ///        pluginhost::event_bus 的转发线程产生。端到端：
+  ///        宿主状态变化 -> PublishForwardedEvent -> 转发线程 ->
+  ///        这里 -> 客户端 -> ctx.remote.$on(name, fn) 的回调。
+  /// 形状依据：原版 RemoteEventEmitFrame（dsh-api-gateway/src/stream-protocol.ts:44-49）。
+  void BroadcastForwardedEvent(const std::string& value_json);
+
+  /// 向某会话的 followers 投递一个 assistant-stream chunk。
+  void BroadcastChunk(SessionRuntime* session, const Json& chunk);
+
+  /// 向所有 workspace/follow 订阅者投递一个 upsert。
+  /// 新建工作区后必须推，否则客户端清单不会更新（只有 baseline 是全量）。
+  void BroadcastWorkspaceUpsert(const WorkspaceView* workspace);
+
+  // ---- 会话 ----
+  SessionRuntime* FindSession(const std::string& session_id);
+  /// @param session_id 指定会话 id；空串表示现生成 `session-<uuid>`（默认行为）。
+  ///        定时任务的 new_once 必须指定预留 id，否则每次触发都会换一个会话。
+  /// @param workspace_id 空串表示不归属任何工作区。
+  /// @param cwd 空串表示用 config_.cwd。
+  SessionRuntime* CreateSession(const std::string& workspace_id,
+                                const std::string& cwd,
+                                const std::string& session_id = std::string());
+  Status LoadSessions();
+
+  /// 跑一轮对话（在后台线程上）。
+  void RunPrompt(SessionRuntime* session, const std::string& text);
+
+  // ---- 端点 handler（签名受 wire::Router 约束：自由函数 + void*） ----
+  static Status SessionList(const Json& args, Json* value, void* user);
+  static Status SessionCreate(const Json& args, Json* value, void* user);
+  static Status SessionMessages(const Json& args, Json* value, void* user);
+  static Status SessionPrompt(const Json& args, Json* value, void* user);
+  static Status SessionCancel(const Json& args, Json* value, void* user);
+  /// 手动压缩一个空闲会话（原版 ctx.compaction.compactNow，task-101 S2）。
+  ///
+  /// args 扁平 {sessionId, sourceCommandId?}：
+  ///   * 成功且真的压了：{compacted:true, compactionId, shadowedItems, shadowedTokens,
+  ///     summarySeq, compactionStartSeq, compactionEndSeq, message}；
+  ///   * 没有可压区间：{compacted:false}（原版「一个字节都不写」，region.ts:141/148）。
+  /// 失败六类码照原版（dsh-compaction/src/index.ts:35-41）：busy / cancelled / changed /
+  /// summary / commit / persistence，落在 compactError，message 用原版文案逐字。
+  static Status SessionCompact(const Json& args, Json* value, void* user);
+  static Status SessionModelCatalog(const Json& args, Json* value, void* user);
+  static Status SessionSelectModel(const Json& args, Json* value, void* user);
+  /// 设置思考等级（args 扁平 {effort}）：写 ui-chat.reasoning_effort 并回生效值。
+  static Status SessionSetReasoning(const Json& args, Json* value, void* user);
+  static Status WorkspaceCreate(const Json& args, Json* value, void* user);
+  static Status WorkspaceList(const Json& args, Json* value, void* user);
+  static Status DirectoryList(const Json& args, Json* value, void* user);
+  static Status EventsResult(const Json& args, Json* value, void* user);
+  static Status PluginSetEnabled(const Json& args, Json* value, void* user);
+  static Status CommandsList(const Json& args, Json* value, void* user);
+  static Status CommandsExecute(const Json& args, Json* value, void* user);
+  static Status FeedbackList(const Json& args, Json* value, void* user);
+  static Status FeedbackPut(const Json& args, Json* value, void* user);
+  static Status FeedbackDelete(const Json& args, Json* value, void* user);
+  Status SaveFeedback() const;
+  Status LoadFeedback();
+  static Status SessionRename(const Json& args, Json* value, void* user);
+  static Status SessionArchive(const Json& args, Json* value, void* user);
+  static Status SessionUnarchive(const Json& args, Json* value, void* user);
+  static Status SessionSearch(const Json& args, Json* value, void* user);
+  static Status SessionFork(const Json& args, Json* value, void* user);
+  // 目标（原版 goal 包）与后台作业（原版 job-controller）；实现在 agent_ops.cc。
+  static Status GoalsGet(const Json& args, Json* value, void* user);
+  static Status GoalsCreate(const Json& args, Json* value, void* user);
+  static Status GoalsEdit(const Json& args, Json* value, void* user);
+  static Status GoalsPause(const Json& args, Json* value, void* user);
+  static Status GoalsResume(const Json& args, Json* value, void* user);
+  static Status GoalsClear(const Json& args, Json* value, void* user);
+  /// 两个终态入口：mark complete（active/paused/blocked -> complete）与
+  /// mark blocked（active -> blocked，带 {code,message} reason）。
+  ///
+  /// 原版对应 dsh-goal/src/index.ts:392-402（complete，@Remote）与 :411-426
+  /// （block，**不是** Remote —— 它是进程内服务方法，只被 goal-round-driver 与
+  /// goal 工具直调）。本内核没有进程内服务层，故两者都开成端点；goals/block 的
+  /// 端点名是**有意的形状扩展**，详见 agent_ops.cc 的 GoalsBlock 注释。
+  static Status GoalsComplete(const Json& args, Json* value, void* user);
+  static Status GoalsBlock(const Json& args, Json* value, void* user);
+  static Status JobList(const Json& args, Json* value, void* user);
+  static Status JobKill(const Json& args, Json* value, void* user);
+
+  /// 为一条 shell 命令登记/结算作业记录（实现在 agent_ops.cc）。
+  /// shell 是同步的，所以这两件事是「包住一次调用」，不是异步句柄。
+  static std::string BeginShellJob(const std::string& session_id,
+                                   const std::string& command);
+  static void FinishShellJob(const std::string& job_id, int exit_code,
+                             bool timed_out, const std::string& output);
+  /// 目标类端点共用的会话存在性校验（原版 assertLive，goal/index.ts:472-475）。
+  static Status EnsureSession(Engine* engine, const std::string& session_id);
+
+  EngineConfig config_;
+  std::string launch_token_;
+  std::atomic<std::uint16_t> bound_port_{0};
+  std::atomic<bool> stopped_{false};
+
+  std::mutex mu_;  ///< 保护下面全部容器
+  std::map<std::string, std::unique_ptr<SessionRuntime>> sessions_;
+
+  /// connection_key → (streamId → sink)：用于断连清理。
+  std::map<std::string, std::map<std::string, StreamSink*>> connection_streams_;
+  /// 每条连接上 $events 流的 streamId（一条连接最多一个）。
+  std::map<std::string, std::string> events_streams_;
+  std::string event_client_id_;
+
+  std::unique_ptr<SessionStore> store_;
+  std::unique_ptr<settings::SettingsStore> settings_;
+  std::unique_ptr<schedule::ScheduleStore> schedules_;
+  std::unique_ptr<schedule::Scheduler> scheduler_;
+  /// 新模块的端点上下文：必须是成员，生命周期不短于 router_。
+  settings::EndpointContext settings_ctx_;
+  schedule::EndpointContext schedule_ctx_;
+  plugins::EndpointContext plugins_ctx_;
+
+  /// 插件宿主（QuickJS）。懒创建：Start() 里只建对象，JSRuntime 等真正要
+  /// 编译/载入插件时才在 PluginHost::EnsureRuntime 里建，所以没有 plugins
+  /// 目录时不会白建一个 JS 运行时。
+  std::unique_ptr<pluginhost::PluginHost> plugin_host_;
+  /// 保护 plugin_host_ 的全部调用：QuickJS 的 JSRuntime 只能被一个线程访问。
+  /// 单独一把锁（不用 mu_）：render/invoke 里会跑 JS，可能耗时，不该挡住会话。
+  std::mutex plugin_mu_;
+
+  /// 后台「载入已装插件」线程的握手（Start 里 detached，没有 join 可用）。
+  ///
+  /// 为什么需要：detached 线程若在 Engine 析构之后才第一次跑起来，它读的
+  /// plugin_mu_ / plugin_host_ 已经是释放过的内存。所以 Stop() 在拿宿主锁之前
+  /// 先等它退出（线程进去时置 running，退出时置回并 notify）。
+  std::mutex plugin_load_mu_;
+  std::condition_variable plugin_load_cv_;
+  bool plugin_load_running_ = false;
+
+  /// 运行期显式选择的模型（空表示用设置层的默认值）。
+  /// 热切换只改这里，下一次 RunPrompt 立即生效，不重启任何东西。
+  std::string selected_model_;
+  /// 运行期显式选择的 provider id（空表示用 `models.default_provider`）。
+  /// 目录会把多个 provider 的模型都列出来，选了别家的模型就必须连别家的
+  /// base_url/api_key/protocol，否则等于拿 A 家的地址发 B 家的模型名。
+  std::string selected_provider_;
+  /// 专门保护 selected_model_：CurrentLlm 是 const，需要 mutable 锁；
+  /// 不把整个 mu_ 改成 mutable，避免别的 const 方法误用。
+  mutable std::mutex model_mu_;
+
+  /// 插件开关状态：插件名 -> 是否启用。缺省视为启用。
+  std::map<std::string, bool> plugin_enabled_;
+  /// 端点 -> 所属插件名。用于门禁判定。
+  std::map<std::string, std::string> endpoint_owner_;
+
+  /// 插件元数据覆盖（plugins.json 的 meta 段）：改文案不用重编译。
+  struct PluginMeta {
+    std::string title;
+    std::string description;
+  };
+  std::map<std::string, PluginMeta> plugin_meta_;
+
+  /// 消息反馈：键是 "<sessionId>\n<messageId>"，值是反馈记录。
+  std::map<std::string, Json> feedback_;
+  /// 专门保护 feedback_：SaveFeedback 是 const，需要 mutable 锁。
+  mutable std::mutex feedback_mu_;
+
+  /// 桥接连通性状态：bridge/probe 写、bridge/status 读。
+  ///
+  /// 刻意不落盘：进程重启后「上次连通」就该重新验证，拿一份旧结论当现状
+  /// 是网络类问题里最误导人的那种。lastError 保留最近一次失败原文，
+  /// 供设置页在用户没点「自检」时也能看到上一次为什么没通。
+  mutable std::mutex bridge_mu_;
+  std::string bridge_last_error_;
+  bool bridge_connected_ = false;
+
+  /// shell 后台句柄 id -> 作业记录 id（供 job/list 轮询真实状态）。
+  std::map<std::string, std::string> bg_job_ids_;
+
+ public:
+  /// 把 shell 后台句柄的最新状态同步进作业表（job/list 前调用）。
+  void SyncBackgroundJobs();
+
+  /// 按作业记录 id 找到后台句柄并发 SIGKILL（job/kill 用）。
+  void KillBackgroundForJob(const std::string& job_id);
+
+  /// 当前 Agent 预设 id（读 `agent-preset.default`，缺省 standard）。
+  std::string CurrentPreset() const;
+
+  /// 命令是否命中「需人工审批」的危险模式（实现在 engine.cc）。
+  bool CommandNeedsApproval(const std::string& command) const;
+
+  /// 弹审批并等结果（供 shell/run 端点与 shell 工具共用）。
+  Status AskCommandApproval(const std::string& session_id,
+                            const std::string& command, bool* approved);
+
+  // 终端用的直接 shell 端点（实现在 shell_ops.cc）。
+  static Status ShellRun(const Json& args, Json* value, void* user);
+  static Status ShellStart(const Json& args, Json* value, void* user);
+  static Status ShellPoll(const Json& args, Json* value, void* user);
+  static Status ShellKill(const Json& args, Json* value, void* user);
+  // 交互式 PTY（终端面板用）。
+  static Status ShellPtyOpen(const Json& args, Json* value, void* user);
+  static Status ShellPtyWrite(const Json& args, Json* value, void* user);
+  static Status ShellPtyRead(const Json& args, Json* value, void* user);
+  static Status ShellPtyResize(const Json& args, Json* value, void* user);
+  static Status ShellPtyClose(const Json& args, Json* value, void* user);
+  // 文件预览（右侧栏用）：直接读原文，不经过 read 工具。
+  static Status FsReadFile(const Json& args, Json* value, void* user);
+  // 文件写入（右侧栏/编辑器用）：整文件覆盖，父目录缺失自动补建。
+  static Status FsWriteFile(const Json& args, Json* value, void* user);
+  // 目录树列举（文件树用）：递归、跳过隐藏项与符号链接、单目录限 500 项。
+  static Status FsListTree(const Json& args, Json* value, void* user);
+  // 删除单个文件（文件树用）：目录一律拒绝，不做递归删除。
+  static Status FsDelete(const Json& args, Json* value, void* user);
+  // 上游模型列表（设置页用）：GET {baseUrl}/v1/models，回 {models:[{id, owned_by?}]}。
+  // args 扁平 {baseUrl, apiKey, protocol}；TLS 由 net 层负责（https 时 opts.tls=true）。
+  static Status ModelsFetch(const Json& args, Json* value, void* user);
+  // 局域网桥接（手机内核 -> 电脑 LAN bridge，实现在 engine.cc）：
+  //   bridge/status 无参数 -> {connected,host,port,deviceId,paired,lastError}
+  //   bridge/probe  无参数 -> {ok:true, endpoints:<session/list 的原样 value>}
+  //                       或 {ok:false, error:<原样错误>}
+  // 配置来自设置层 bridge namespace（见 settings/endpoints.cc），不走 FFI 结构体：
+  // 电脑 IP / 端口 / 设备 id / ticket / 钉住的自签 CA 都是用户可填的运行时参数，
+  // 改一次不该重编译或重启内核。
+  static Status BridgeStatus(const Json& args, Json* value, void* user);
+  static Status BridgeProbe(const Json& args, Json* value, void* user);
+  // 配对与换票（实现在 engine.cc）：device.json 里的设备身份让手机自己完成
+  // /bridge/pair 与 /bridge/auth，用户不必再手工粘 device_id/ticket。
+  //   bridge/pair   无参数 -> {ok:true, deviceId, publicKey, ticket, expiresAt, generatedKey}
+  //   bridge/ticket 无参数 -> {ok:true, ticket, expiresAt, reused}（未过期就不换票）
+  //   bridge/rekey  无参数 -> {ok:true, cleared}（清掉本机设备密钥，便于换电脑）
+  // 失败一律 200 + {ok:false, error:{code,message}}：这些失败要原样显示给用户。
+  static Status BridgePair(const Json& args, Json* value, void* user);
+  static Status BridgeTicket(const Json& args, Json* value, void* user);
+  static Status BridgeRekey(const Json& args, Json* value, void* user);
+  // 把本地会话搬到电脑：读 SessionStore 的全部事件 -> jsonl -> POST /bridge/import。
+  // args 扁平 {sessionId, cwd?, sessionIdOnDesktop?}
+  //   -> {ok:true, sessionId:"<电脑侧 id>", eventCount:N, localEventCount:M}
+  //   或 {ok:false, error:"no-such-session" | {code,message}}（200 + ok:false，不抛错误码）。
+  // 公开是为了让探针（tools/bridge_import_probe.cc）能直接驱动这个 handler。
+  static Status BridgeImport(const Json& args, Json* value, void* user);
+  // 插件安装链路（实现在 src/pluginhost/install_rpc.cc）。
+  //   plugin/install   扁平 {spec, registry?} -> {id,dir,version,entry,spec}
+  //   plugin/uninstall 扁平 {id}              -> {id,removed}
+  //   plugin/list      无参数                  -> {plugins:[...],dir}
+  // 公开是为了让探针（tools/install_rpc_probe.cc）能直接驱动这三个 handler，
+  // 与 shell/fs 那批端点的可见性一致；Router 的注册仍在 endpoints.cc。
+  //   plugin/load     扁平 {id}  -> {id, ok, error?}
+  //   plugin/unload   扁平 {id}  -> {id, unloaded}
+  //   plugin/reload   扁平 {id}  -> {id, ok, error?}（先 Unload 再 Load）
+  static Status PluginInstall(const Json& args, Json* value, void* user);
+  static Status PluginUninstall(const Json& args, Json* value, void* user);
+  static Status PluginList(const Json& args, Json* value, void* user);
+  /// 载入一个已安装插件（实现在 install_rpc.cc）；需要 plugin_host_ 已装配。
+  static Status PluginLoad(const Json& args, Json* value, void* user);
+  /// 卸载一个已载入插件（幂等）。
+  static Status PluginUnload(const Json& args, Json* value, void* user);
+  /// 重新载入一个插件：Unload 后 Load，等价于热重载字节码。
+  static Status PluginHotReload(const Json& args, Json* value, void* user);
+  /// 把插件在 ctx-compat 里登记的 slot 元数据摊平给 Flutter（实现同 install_rpc.cc）。
+  static Status PluginSlots(const Json& args, Json* value, void* user);
+
+  /// 插件侧 IO 端口（实现在 engine.cc）：node:fs/os/crypto 三个 shim 的唯一后端。
+  ///
+  /// 为什么要有它：桌面插件用 node:fs 写文件、node:os 取 homedir、node:crypto 取
+  /// 随机字节；手机宿主没有这些内置模块，也不能在 JS 里自己造 IO（没有 libc
+  /// 绑定）。所以由内核开一个**同步**端点，JS shim 经 global.__dshHostBridge
+  /// 调它（bridge 是同步的，所以 fs 的同步 API 与 promises API 都能落地）。
+  ///
+  /// args 扁平 {op, path?, data?, length?, recursive?}，op ∈
+  ///   writeBase64 | readBase64 | mkdir | exists | paths | randomBytes
+  /// 见实现处的注释。
+  static Status PluginFs(const Json& args, Json* value, void* user);
+
+  /// 插件侧出站 HTTP 端口（实现在 engine.cc）：插件 shim 的 fetch 的唯一后端。
+  ///
+  /// 原版桌面插件用 fetch 下载图片 / 调 API；手机宿主没有 Node 网络栈，也没有
+  /// 事件循环，所以由内核做真正的 HTTP 往返（底层是 src/net/http_request.cc），
+  /// JS 侧把同步结果包成 Promise，宿主 DrivePromise 再把它 drain 到 settled。
+  ///
+  /// args 扁平 {method?, url, headers?, body?, timeoutMs?, maxResponseBytes?}
+  ///   -> {ok:true, status, headers:{...}, body, truncated, finalUrl}
+  ///   失败 -> {ok:false, error:{code,message}}（200 上的 ok:false，不抛错误码）
+  /// 安全：只允许 http/https；**允许**回环与私网地址（本机 llm-router /
+  /// image-gen 这类场景就要连 127.0.0.1），这一事实写在 shims/README.md 里，
+  /// 让用户知情。响应体上限 8 MiB、超时上限 120 s，超过就截断/超时。
+  static Status PluginHttp(const Json& args, Json* value, void* user);
+
+  /// 插件侧 node:zlib 端口（实现在 src/pluginhost/host.cc 的 ZlibTransform）。
+  ///
+  /// args 扁平 {op, dataBase64}，op ∈ inflate | gunzip | deflate | gzip
+  ///   -> {dataBase64}
+  /// 单次输入/输出都限 16 MiB（压缩炸弹挡在输出这一侧），超限报可读错误。
+  /// 与 plugin/fs、plugin/http 同一口径：**不是**给客户端用的。
+  static Status PluginZlib(const Json& args, Json* value, void* user);
+
+  // ---- 插件自己的 node:http 服务器（真监听端口）----
+  //
+  // 与上面的 ctx.webServer 是两条通道：webServer 挂在内核自己的 HTTP 服务上
+  // （要 cookie 鉴权）；这里是插件自己 listen 的端口（插件自己决定鉴权）。
+  //
+  // 端点（ArgsShape::kFlat，插件侧专用）：
+  //   plugin/httpServer/listen  {id, pluginId, host, port} -> {port}
+  //   plugin/httpServer/close   {id}                      -> {closed}
+  //
+  // 线程模型：每个服务器一条 accept 线程（不是线程池 —— 手机上插件服务器通常
+  // 只有 1-2 个、并发请求也少）。accept 到连接后**就地**读完一个请求，再持
+  // plugin_mu_ 进插件 context 调 handler（QuickJS 单线程，插件之间本来就要串行），
+  // 于是「同一服务器上的并发请求」自然排成一队。不做 keep-alive（响应固定
+  // Connection: close），每个请求一条连接、处理完即关。
+  //
+  // 安全边界：host 只允许回环（127.0.0.1 / 127.x / ::1 / localhost）。0.0.0.0
+  // 与任何外部地址**明确报错**，不静默改成 loopback —— 插件一句 listen 不该把
+  // 内核暴露到局域网，但也不该让插件误以为自己对外可访问。
+  static Status PluginHttpServerListen(const Json& args, Json* value, void* user);
+  static Status PluginHttpServerClose(const Json& args, Json* value, void* user);
+
+  // ---- 插件 HTTP 路由（ctx.webServer 的内核侧登记）----
+  //
+  // 桌面 DSH 的 webServer 服务让插件真挂 HTTP 路由；dsh-live-tps / dsh-thinking-guard /
+  // dsh-custom-sysprompt 三个插件的全部功能都走它。手机内核的 HTTP 栈就是
+  // HandleHttp，所以「插件路由」必须是这里的一等公民，而不是另开一个服务器。
+  //
+  // 分工：
+  //   * 内核（本文件）只做**路由表 + 请求分发**：按 kind 匹配路径，组 req/res 描述，
+  //     把 handler 交给插件 context 里跑，再把结果序列化成 HTTP 响应；
+  //   * 宿主（PluginHost::WebRoutes / DispatchWebRoute）持有路由身份并在插件 context
+  //     里调用 JS；handler 本体留在 JS 注册表（ctx-compat.js 的 __dshWebRoutes）。
+  //   * 注册/注销经数据桥走下面两个端点（与 plugin/fs 同一口径：插件侧专用）。
+  //   plugin/webServer/register   扁平 {kind, path, pluginId} -> {id, kind, path}
+  //   plugin/webServer/unregister 扁平 {id}                 -> {id, removed}
+  static Status PluginWebServerRegister(const Json& args, Json* value, void* user);
+  static Status PluginWebServerUnregister(const Json& args, Json* value, void* user);
+
+  /// @returns 某个插件登记的 HTTP 路由的 "kind path" 文本清单（诊断用；
+  ///          供 plugin/endpoints 把 webServer 路由一并投影给客户端/探针）。
+  /// 传空 plugin_id 返回全部。按登记顺序（seq 升序）。
+  std::vector<std::string> PluginWebRoutesText(const std::string& plugin_id);
+
+  // ---- 插件系统提示段落（ctx.systemPrompt 的内核侧登记）----
+  //
+  // 桌面 DSH 的 systemPrompt 服务让插件用 section({name, order, text}) 注册
+  // 具名段落，组装时按 order 升序（同 order 按 name 的 code-unit 序）拼成系统提示。
+  // dsh-custom-sysprompt 正是靠它遮蔽 harness:identity / deployment:persona-prefix /
+  // deployment:persona-suffix 三段。手机内核以前没有这个服务，插件 apply 里
+  //   sub.systemPrompt.section({...})
+  // 直接 TypeError（cannot read property 'section' of undefined）。
+  //
+  // 分工与 ctx.webServer 同形：
+  //   * 内核只记**身份**（name/order/pluginId/providerKey）+ 独立的
+  //     system_prompt_mu_，不碰 plugin_mu_；
+  //   * 段落文本（可能是 JS 函数，每次组装求值）留在插件 context 的
+  //     global.__dshSysPromptProviders 里；组装时由宿主在插件 context 里调
+  //     PluginHost::EvalSystemPromptProvider。
+  //
+  // 端点（ArgsShape::kFlat，插件侧专用）：
+  //   plugin/systemPrompt/section     {pluginId, name, order, providerKey}
+  //                                   -> {name, order}
+  //   plugin/systemPrompt/unregister  {name} -> {name, removed}
+  //   plugin/systemPrompt/orders      {}     -> {SECTION_ORDERS}
+  static Status PluginSystemPromptSection(const Json& args, Json* value, void* user);
+  static Status PluginSystemPromptUnregister(const Json& args, Json* value, void* user);
+  static Status PluginSystemPromptOrders(const Json& args, Json* value, void* user);
+
+  /// 逐条求值已登记的插件段落，返回 [{name, order, text}]（text 已求值成字符串）。
+  ///
+  /// 线程约定：由 AgentLoop 的模型线程调用（不持 plugin_mu_）；内部对每条段落
+  /// 各拿一次 plugin_mu_ 再调 JS，与 Engine::TryPluginHttp 同一套锁序。
+  /// 插件已卸载（宿主 context 不在）的段落在这里**自愈摘除**，与 webServer
+  /// 路由「下一次请求自然摘掉」同一口径（卸载路径不额外回内核删表）。
+  std::vector<Json> PluginSystemPromptSections();
+
+ private:
+
+  /// 尝试用插件的 webServer 路由处理一个已认证的请求。
+  ///
+  /// 匹配顺序：先 kind=="exact" 的全等匹配，再 kind=="prefix" 的最长前缀匹配
+  /// （同一前缀长度时取先登记的那条）。命中返回 true 并写好 response_bytes；
+  /// 未命中返回 false，调用方继续走既有的 404 分支。绝不在这里放开鉴权：
+  /// 调用点已经在 HandleHttp 的「认证」之后。
+  /// @param headers 已解析的请求头（头名小写）；null 表示传输层没给（合成最小集）。
+  bool TryPluginHttp(const std::string& method, const std::string& target,
+                     const std::string& path, const std::string& query,
+                     const std::string& cookie_header, const std::string& body,
+                     const std::map<std::string, std::string>* headers,
+                     std::string* response_bytes);
+
+  /// 插件热更新相关端点。
+  static Status PluginReload(const Json& args, Json* value, void* user);
+  /// React 元素树渲染（实现在 src/pluginhost/render_rpc.cc）。
+  static Status PluginRender(const Json& args, Json* value, void* user);
+  /// 触发插件元素上的函数 prop（回调），实现在 src/pluginhost/render_rpc.cc。
+  static Status PluginInvoke(const Json& args, Json* value, void* user);
+  static Status PluginSetMeta(const Json& args, Json* value, void* user);
+
+  /// 读 / 写 plugins.json。
+  Status LoadPluginState();
+  Status SavePluginState();
+  /// 重新安装 Router 门禁（开关变化后调用）。
+  void RefreshPluginGate();
+
+  /// 读当前生效的模型参数（EngineConfig 默认值 + settings 覆盖）。
+  LlmRuntime CurrentLlm() const;
+
+  // ---- 插件工具（ctx.tools 在内核侧的合并与分发）----
+  //
+  // 桌面 DSH 的 @deepseek-ai/dsh-tools 把插件工具登记进 ToolsService 并与原生
+  // 工具合进同一份模型工具表。手机内核的原生工具是硬写在 RunPrompt 的
+  // list_tools / call_tool 里的，所以这里补两件事：
+  //   1) AppendPluginToolDeclarations：把插件宿主里已注册的工具追加到模型工具表
+  //      （原生在前、插件在后；同名时**原生优先**，插件那条被遮蔽并记日志）；
+  //   2) RunPluginTool：分发链末尾的兜底，命中的名字交给 PluginHost 执行。
+  // 两者都必须在 plugin_mu_ 保护下碰宿主；plugin_host_ 为空（未装配/已 Stop）
+  // 时分别退化成「空列表」与「未命中」，绝不抛。
+
+  /// 把已注册的插件工具追加进 tools；与原生同名的被跳过并记一条日志。
+  void AppendPluginToolDeclarations(std::vector<Json>* tools);
+
+  /// 分发链兜底：name 命中插件注册表时执行它并写 result。
+  /// @returns true 表示已处理（status 是执行结果）；false 表示不是插件工具。
+  bool RunPluginTool(const std::string& name, const Json& args, Json* result,
+                     Status* status);
+
+  /// 给插件 apply 组装的配置（JSON 对象文本，见 PluginHost::Options::apply_config）。
+  ///
+  /// 现在只服务于原版 dsh-image-gen：settings.image 的六个字段要按**插件认识的
+  /// 键名**（baseURL / model / apiKey / size / outDir / timeoutMs，注意大小写）
+  /// 传给 `apply(ctx, config)`，否则插件退回自己写死的 DEFAULTS 端点，
+  /// 设置页改的 base_url 就成了「改了不生效」。
+  ///
+  /// 空值一律**不写进**这个对象：插件那边是 `String(cfg.baseURL || DEFAULTS.baseURL)`，
+  /// 传空串会让它拿到 '' 而不是兜底（再拼出来就是 "/images/generations" 这种坏 URL）。
+  /// 拿不到设置（settings_ 为空）或没有可传的值时返回空串（宿主按 {} 处理）。
+  /// @param plugin_id   插件目录 id（<plugins>/<id>）
+  /// @param plugin_name manifest 里的包名（package.json 的 name）
+  std::string BuildPluginApplyConfig(const std::string& plugin_id,
+                                     const std::string& plugin_name);
+
+  // ---- 插件 HTTP 路由表（ctx.webServer）----
+  //
+  // 为什么路由表在 Engine 而不是 PluginHost：登记发生在 apply(ctx) 期间，调用方
+  // 已经持 plugin_mu_；路由表如果也归宿主管，就变成「同一把锁在 JS 调用栈里
+  // 重入」的问题。这里用独立的 web_mu_，登记/摘除都不碰 plugin_mu_。
+  //
+  // 表项只存身份（kind/path/pluginId/handle），handler 本体留在插件 context 的
+  // JS 注册表里（ctx-compat.js 的 global.__dshWebRoutes）—— 所以这里没有 JSValue，
+  // 也就不存在跨 context 的生命周期问题。插件卸载后，分发时发现
+  // PluginContext(id)==nullptr 就把这条路由摘掉（见 TryPluginHttp）。
+  struct WebRouteRecord {
+    std::string handle_id;  ///< JS 注册表里的键（由 ctx-compat 生成）
+    std::string kind;       ///< "exact" | "prefix"
+    std::string path;       ///< 请求路径（含前导 '/'）
+    std::string plugin_id;  ///< 注册它的插件
+    std::uint64_t seq = 0;  ///< 登记序号：前缀同长度时先登记者优先
+  };
+  /// 当前路由快照（按 seq 升序）。持 web_mu_。
+  std::vector<WebRouteRecord> WebRouteSnapshot();
+
+  /// 摘掉某个插件登记过的全部 HTTP 路由（插件卸载 / 热重载时调用）。
+  /// 幂等：没有登记过就什么都不做。不持 plugin_mu_，所以可以在任何时机调用。
+  void DropPluginWebRoutes(const std::string& plugin_id);
+
+  std::mutex web_mu_;
+  std::map<std::string, WebRouteRecord> web_routes_;              ///< handle -> 路由
+  std::map<std::string, std::vector<std::string>> web_routes_by_plugin_;  ///< 插件 -> handle
+  std::uint64_t web_route_seq_ = 0;
+
+  // ---- 插件系统提示段落表（ctx.systemPrompt）----
+  //
+  // 为什么表在 Engine 而不是 PluginHost：登记发生在 apply(ctx) 期间，调用方
+  // 已经持 plugin_mu_；表若也归宿主管，就变成「同一把锁在 JS 调用栈里重入」。
+  // 这里用独立的 system_prompt_mu_，登记/摘除都不碰 plugin_mu_。
+  //
+  // 表项只存身份（name/order/pluginId/providerKey），文本（可能是 JS 函数）
+  // 留在插件 context 的 global.__dshSysPromptProviders —— 所以这里没有 JSValue，
+  // 也就不存在跨 context 的生命周期问题。
+  struct SystemSectionRecord {
+    std::string name;         ///< 段落名（跨插件全局唯一；重名报错）
+    double order = 0;         ///< 升序拼接；同 order 按 name 的 code-unit 序
+    std::string plugin_id;    ///< 注册它的插件
+    std::string provider_key; ///< JS 注册表（__dshSysPromptProviders）里的键
+    bool complete = false;    ///< 当成唯一系统提示（最多一个生效）
+  };
+  /// 取当前段落快照（按 order 升序、同 order 按 name 升序）。持 system_prompt_mu_。
+  std::vector<SystemSectionRecord> SystemSectionSnapshot();
+  /// 摘掉某个插件登记过的全部系统提示段落（插件卸载 / 热重载时调用；幂等）。
+  /// 不持 plugin_mu_，所以可以在任何时机调用。
+  void DropPluginSystemPromptSections(const std::string& plugin_id);
+  /// 摘掉一条已失效的段落（provider 的插件 context 已不在时由求值路径自愈调用）。
+  void DropSystemPromptSection(const std::string& name);
+
+  std::mutex system_prompt_mu_;
+  std::map<std::string, SystemSectionRecord> system_sections_;  ///< name -> 段落
+
+  // ---- 插件自己的 node:http 服务器表 ----
+  //
+  // 为什么表住在 Engine 而不是插件宿主：listen 发生在插件的 apply 期间（调用方
+  // 已持 plugin_mu_），而 accept 线程每来一个请求都要拿 plugin_mu_ 进插件 context；
+  // 表如果也由宿主管，就会出现「同一把锁在 JS 调用栈里重入」的问题。这里用独立
+  // 的 http_server_mu_，只在登记/摘除时短暂持有，**绝不**在持有它的时候跑 JS。
+  //
+  // 与 web_routes_ 的差别：这里每个条目还持有一条 accept 线程与一个 listener，
+  // 所以 Stop() 必须先把所有 listener Close 掉并 join 线程（见 engine.cc 的
+  // StopPluginHttpServers）。线程用 shared_ptr 持有条目，Engine 侧摘表不会让
+  // 正在收尾的线程踩到已释放的内存。
+  std::mutex http_server_mu_;
+  std::map<std::string, std::shared_ptr<PluginHttpServer>> http_servers_;
+  /// 已停但线程可能还没退出的条目：**不能**在 plugin_mu_ 持有处 join 它们。
+  ///
+  /// 为什么（死锁）：listen / close / unload 这些动作本身就发生在插件 JS 调用栈里
+  /// （apply(ctx) 或某个请求 handler 中），调用方正持着 plugin_mu_；而 accept 线程
+  /// 处理请求时也要拿 plugin_mu_。若在 close 里直接 join，就是在「持锁等一个等锁
+  /// 的线程」—— 立刻死锁。所以这里只置 closing + Close listener，把条目挪到这张
+  /// 表；线程自己会退出，标记 finished 后由下一次 reap 或 Engine::Stop 回收。
+  std::vector<std::shared_ptr<PluginHttpServer>> http_servers_retired_;
+
+  /// 停掉并 join 全部插件 HTTP 服务器（Engine::Stop 与析构共用；幂等）。
+  void StopPluginHttpServers();
+
+  /// 回收已经跑完的 retired 条目（只 join 已 finished 的线程；永不阻塞）。
+  void ReapPluginHttpServers();
+
+  /// 停掉并 retire 某一个 id 的服务器（幂等；不 join，见 ReapPluginHttpServers）。
+  ///
+  /// 与 DropPluginHttpServers 的区别：后者按**插件**批量停（卸载时用），本函数只停
+  /// 一个 id（listen 重入时用）。按插件停会把同一插件别的端口一起带走。
+  void ClosePluginHttpServer(const std::string& id);
+
+  /// 本线程内联地把一次请求交给某个插件的 node:http handler（不走 socket）。
+  ///
+  /// 只用于「插件正在自己的 JS 调用里 fetch 自己的监听端口」这一种情形（见
+  /// engine.cc 里 g_inline_http_depth 的说明）：那条链路会「持 plugin_mu_ 等
+  /// accept 线程拿 plugin_mu_」，必然死锁。
+  /// @param server 目标服务器条目（读 plugin_id / id / host / port）。
+  /// @param headers 请求头表（Host 缺失时补一条）。
+  /// @returns 成功写入 plugin/http 的成功信封；失败返回 false 并写 error_out。
+  bool InlinePluginHttpRequest(const std::shared_ptr<PluginHttpServer>& server,
+                               const std::string& method, const std::string& url,
+                               const std::vector<std::pair<std::string, std::string>>& headers,
+                               const std::string& body, Json* out,
+                               std::string* error_out);
+
+  /// 摘掉某插件的全部 HTTP 服务器（插件卸载时用；幂等）。
+  ///
+  /// 注意调用时机：本函数会 join accept 线程，所以**不能**在持有 plugin_mu_ 的
+  /// 地方调用（线程可能正在等那把锁）。卸载路径上它排在 Unload 之后，那里
+  /// 已经不持锁。
+  void DropPluginHttpServers(const std::string& plugin_id);
+
+  /// 已被原生同名工具遮蔽的插件工具（name -> pluginId）。
+  ///
+  /// 为什么要有它：list_tools 每个 step 都会被调一次（system prompt 一次 +
+  /// 请求一次），遮蔽日志如果每次都打，logcat 会被同一句话刷满。这里记住
+  /// 「已经记过的」，只在第一次（或换了插件）时打一条。受 mu_ 保护。
+  std::map<std::string, std::string> plugin_tool_shadow_logged_;
+  std::unique_ptr<WorkspaceStore> workspaces_;
+  std::unique_ptr<questions::WaterfallBroker> waterfall_;
+  std::unique_ptr<tools::FsTools> fs_tools_;
+  std::unique_ptr<ShellTool> shell_;
+  /// 内置 pwsh（<home>/pwsh）。未解压/架构不符时 Available() 会给原因，
+  /// pwsh 工具退化成「不可用」纯文本，绝不影响 /bin/sh 那条路径。
+  std::unique_ptr<tools::PwshHosted> pwsh_;
+  Router router_;
+};
+
+}  // namespace dsh

@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    SPDX-License-Identifier: Apache-2.0
+    tools/pwsh-android/host/_pwsh_host.csproj —— 打进 Android App 的 PowerShell 宿主。
+
+    为什么 RID 是 linux-bionic-*：普通 linux-x64/linux-arm64 的产物链接 glibc，
+    在 bionic（Android）上缺 libc.so.6/libm.so.6 的符号，一加载就崩。
+    .NET 的 linux-bionic-* RID 专门为 Android 的 bionic libc 编，实测能跑。
+
+    为什么不用 apphost（那个本机可执行文件）作为启动入口：Android targetSdk 36
+    的 untrusted_app 域禁止 execve App 私有目录里的 ELF（avc: denied
+    { execute_no_trans }）。所以内核走 dlopen(libhostfxr.so) + 原生 hosting，
+    argv[0] 由调用方显式给出，apphost 完全用不上；这里保留它只是为了让
+    tools/pwsh-android 能在 adb shell（shell 域）下直接验证托管宿主本身。
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>_pwsh_host</AssemblyName>
+    <RootNamespace>DshPwshHost</RootNamespace>
+    <SelfContained>true</SelfContained>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <UseAppHost>true</UseAppHost>
+    <!-- 不生成 pdb/xml：产物本来就要裁掉，直接别生成。 -->
+    <DebugType>none</DebugType>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <!-- 宿主是给手机跑的单文件流程，不需要任何额外分析器。 -->
+    <EnableNETAnalyzers>false</EnableNETAnalyzers>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- 7.4.6 是实测能在 linux-bionic 上跑通的版本，不要随手升级：
+         上游 7.5+ 把 System.Security.Cryptography.Native.OpenSsl 的依赖与
+         OpenSSL 3 的符号表都动过，需要重新验证。 -->
+    <PackageReference Include="Microsoft.PowerShell.SDK" Version="7.4.6" />
+  </ItemGroup>
+</Project>

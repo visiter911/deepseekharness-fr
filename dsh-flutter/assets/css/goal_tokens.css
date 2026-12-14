@@ -1,0 +1,56 @@
+/* 宿主侧的布局度量：ui-theme 不提供、但插件 CSS 会引用的那几个变量。
+ *
+ * 为什么只剩这些：设计令牌（--dsw-*）以前是手工摘录的浅色子集，暗色主题下
+ * 目标条一直是浅色。现在内核 plugin/slots 会把 ui-theme 的 lib/styles/*.css
+ * 一并透出，Flutter 侧按当前主题求值（见 lib/css/cascade.dart 的
+ * computeScopeRootStyle），令牌不再需要在这里复制一份。
+ *
+ * 这里保留的只有两类：
+ *   * 宿主布局度量 —— composer 宽度轴（Web 端由 ui-conversation 的
+ *     ConversationRoot.module.css 在对话根上声明）与 --dsh-content-font-size
+ *     / -delta（正文字号与偏移）。宿主渲染插件 dock 时没有那棵对话树，
+ *     只能自己给出同名的值。
+ *   * 与主题无关的结构令牌（字体栈、圆角、动效曲线）—— ui-theme 的 base.css
+ *     里也只在 `:root` 声明一次、暗色不覆盖。留着它们是为了让**不经过内核**
+ *     的路径（fixture 渲染、截图用例，见 loadPluginFrame）仍有字体与圆角；
+ *     正常路径由内核透出的 base.css 覆盖为同一批值。
+ *
+ * 语义别名（颜色）**一条都不在这里**：它们全部来自内核透出的 ui-theme 令牌，
+ * 亮暗两套由 plugin_slot_host.dart 的 _kTokenFallbacks 兜底（成对写、跟主题走）。
+ * 颜色抄在本文件里只会让暗色主题又退回浅色。
+ */
+/* 为什么是 html, body 而不是 :root：
+ * 插件树是脱离浏览器的合成文档，computeScopeRootStyle() 只对 html 与 body
+ * 两个元素求值，再把 body 的自定义属性当作整棵树继承的基座。而这套选择器
+ * 求值器把 :root 实现成「没有父元素」，在生产路径里对每个渲染根元素都成立，
+ * 于是 :root 声明会跟着每一棵子树走。写成 html, body 才是 Web 上的原义
+ * （:root 就是 html），且目标元素确实存在于合成文档里。 */
+html, body {
+  /* 结构令牌（亮暗同值） */
+  --dsh-font-family-text-default: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
+    'Hiragino Sans GB', 'Microsoft YaHei', 'Helvetica Neue', Helvetica, Arial, sans-serif;
+  --dsw-font-family: var(--dsh-font-family-text-default);
+  --dsw-radius-xs: 4px;
+  --dsw-radius-sm: 8px;
+  --dsw-radius-md: 12px;
+  --dsw-radius-lg: 16px;
+  --dsw-radius-xl: 20px;
+  --dsw-radius-panel: 28px;
+
+  /* composer 宽度轴（ui-conversation 的 ConversationRoot.module.css 声明） */
+  --dsh-chat-content-width: 748px;
+  --dsh-composer-card-max-width: calc(var(--dsh-chat-content-width) + 32px);
+  --dsh-composer-side-clearance: 16px;
+  --dsh-composer-dock-inset: 8px;
+
+  --dsh-content-font-size: 14px;
+  --dsh-content-font-delta: 0px;
+}
+
+/* 宿主根：原版 body 的字体与前景色，保证 span 继承到同样的默认值。
+ * 前景色不能写死：目标条在暗色下是浅字压深底，写死深色就成了深字压深底。 */
+.dsh-host-root {
+  font-family: var(--dsw-font-family);
+  font-size: 14px;
+  color: var(--dsw-alias-label-primary, rgb(15, 17, 21));
+}

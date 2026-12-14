@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+# tools/pwsh-android/.gitignore —— 只保留源码与脚本，产物一律不入库。
+#
+# build/           publish 目录、裁剪后的运行时、zip（每个约 28 MB）
+# host/bin         dotnet 的中间产物（含 _pwsh_host 与 dll）
+# host/obj         MSBuild 缓存（project.assets.json 之类）
+#
+# 为什么不用根 .gitignore：根里只有 **/build/，dotnet 的 bin/obj 在别处
+# 也常见（不该全局禁掉），所以在这一层把范围写死。
+build/
+host/bin/
+host/obj/
+*.o

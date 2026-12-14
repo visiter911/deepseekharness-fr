@@ -1,0 +1,20 @@
+# dsh-download-page — bundle patch
+#
+# 一个 Host 行：插件在桌面起一个**隔离的**第二个 WebServer（独立 host/port，
+# 不共用 GUI listener 的 cookie 面），并在 8899 上只挂下载页的三条路由；
+# 同时在 GUI listener 上挂 /download-page 作为手机端降级形态。
+#
+# config（都可省略，下面是默认值）：
+#   host:       ""            # 空 = 自动选第一块非回环 IPv4；WebServer 拒绝 0.0.0.0
+#   port:       8899          # 沿用已有防火墙规则 "DSH APK share 8899"
+#   shareDir:   ""            # 空 = <插件根>/../_share（仓库里现成的发布目录）
+#   catalogPath:""            # 空 = <shareDir>/downloads.json
+#   root:       ""            # 空 = index.js 所在目录
+#
+# 停用：把这里的 disabled 改成 true，或从 profile 的 bundles 里移除本 bundle。
+- insert:
+    - id: download-page
+      name: dsh-download-page
+      inject: [webServer, tools]
+      config:
+        port: 8899

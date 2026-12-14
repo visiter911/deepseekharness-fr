@@ -1,0 +1,982 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:material_ui/material_ui.dart';
+
+import '../dsh/icons.dart';
+import '../dsh/theme.dart';
+import 'menu.dart';
+import 'motion.dart';
+
+/// 插件市场的「发现」页。
+///
+/// 原版：@deepseek-ai/dsh-client-ui-plugin-market
+///   src/client/DiscoverSection.tsx         （644 行，本文件逐段对照移植）
+///   src/client/DiscoverSection.module.css   （451 行，所有 px 值照抄）
+///   src/client/market-store.ts              （415 行，状态机与分页循环）
+///   src/client/presentation.ts              （115 行，纯函数）
+///   src/client/PluginDetailSection.tsx      （47 行，详细介绍，依赖宿主读文件）
+/// 条目形状：dsh-plugin-market-index/src/types.ts 与 dsh-plugin-market/src/types.ts。
+///
+/// 形态说明：原版「发现」是 Plugins 页里的一个 tab（plugins.tab 槽，id='discover'），
+/// 页头在 PluginManagerPage 里。所以本组件只画 tab 内容（原版 .section 那一棵），
+/// 没有页头、没有 Scaffold；纵向滚动由外层页面提供（原版由 Plugins 页的滚动容器提供）。
+///
+/// 数据面：原版条目来自 Host 的 remote.pluginMarket（索引由 dsh-plugin-market-index
+/// 服务抓取 + 校验 + 排序）。本机内核没有该服务，因此这里把数据源做成可注入接口
+/// [PluginMarketSource]，由调用方传；本文件不发网络请求、不自编索引 URL。
+/// 详细介绍（PluginDetailSection）依赖宿主读 npm/Git 文件，缺省不注入即整块不画
+/// （对应原版 CSS .detailDocument:empty { display: none }）。
+class PluginMarketPage extends StatefulWidget {
+  const PluginMarketPage({
+    super.key,
+    required this.source,
+    required this.onInstall,
+    required this.onUpdate,
+    required this.onOpenInstalled,
+    this.readDetail,
+  });
+
+  /// 市场数据源（索引读取 / 索引源保存）。原版是 remote.pluginMarket。
+  final PluginMarketSource source;
+
+  /// 安装一个版本。原版 props.install({...version.install, title, version})。
+  final Future<MarketInstallResult> Function(MarketInstallRequest request)
+      onInstall;
+
+  /// 更新一个 Git 版本。原版 update({packageName, version, spec})。
+  final void Function(MarketUpdateRequest request) onUpdate;
+
+  /// 打开「已安装」页并定位到这个包。原版 openPackage(name)。
+  final void Function(String packageName) onOpenInstalled;
+
+  /// 读某个版本的详细介绍（Markdown）。宿主没有该能力时传 null，整块不画。
+  /// 原版 remote.pluginMarket.readEntryDetail。
+  final Future<MarketEntryDetail?> Function(MarketDetailRequest request)?
+      readDetail;
+
+  @override
+  State<PluginMarketPage> createState() => _PluginMarketPageState();
+}
+
+// ---------------------------------------------------------------------------
+// 原版常量
+// ---------------------------------------------------------------------------
+
+/// 打字停顿后才把查询文本发出去（DiscoverSection.tsx:26）。
+const int kMarketTextDelayMs = 250;
+
+/// 图标框 48px 里整形的尺寸（DiscoverSection.tsx:28，与「已安装」tab 一致）。
+const double kMarketIconArtworkSize = 36;
+
+/// 每页插件数（market-store.ts:20 的 PAGE_SIZE）。
+const int kMarketPageSize = 50;
+
+/// 宿主一页最多返回多少条（market-store.ts:130 的 MAX_PAGE，即 search 的 limit 上限）。
+const int kMarketMaxPage = 100;
+
+/// 初始查询（presentation.ts:15 的 INITIAL_QUERY）。
+const DiscoverQuery kMarketInitialQuery = DiscoverQuery(
+  text: '',
+  category: null,
+  labels: <String>[],
+  sort: MarketSort.index(),
+);
+
+// ---------------------------------------------------------------------------
+// 文案（逐个照抄 dsh-client-ui-plugin-market/src/client/locales.ts:4-94 的 zh 字典）
+// ---------------------------------------------------------------------------
+
+/// 「发现」tab 的文案字典，键与原文一一对应。
+class MarketLocale {
+  const MarketLocale._();
+
+  static const Map<String, String> zh = <String, String>{
+    'title': '发现',
+    'refresh': '刷新',
+    'loading': '正在读取索引',
+    'retry': '重试',
+    'close': '关闭',
+    'cancel': '取消',
+    'emptyTitle': '还没有插件索引',
+    'emptyDescription': '添加一个插件索引，即可在这里浏览和安装其中的插件',
+    'addFirstSource': '添加索引源',
+    'sourcesFailed': '无法读取索引源',
+    'manageSources': '管理索引源…',
+    'marketMenu': '切换插件索引，当前为 {market}',
+    'sourcesTitle': '索引源',
+    'sourcesDescription':
+        '插件索引以一个索引文件的 URL 提供，「发现」从这里列出的索引浏览插件',
+    'sourcesLabel': '已添加的索引源',
+    'sourceUrl': '索引 URL',
+    'sourcePlaceholder': 'https://example.com/index.json',
+    'addSource': '添加',
+    'removeSource': '移除',
+    'removeSourceNamed': '移除 {url}',
+    'sourcesTrust':
+        '索引由第三方提供。只添加你信任的来源：其中的插件安装后以你的权限运行',
+    'sourceInvalid': '请使用 http 或 https 地址，且不要包含用户名、密码或 # 片段',
+    'sourceDuplicate': '已添加过这个索引源',
+    'sourceUnavailable': '当前环境无法保存索引源',
+    'sourceFailed': '无法保存索引源',
+    'readFailed': '无法读取此索引',
+    'readInvalid': '此索引的格式无效',
+    'readChanged': '此索引在加载过程中发生了变化',
+    'search': '搜索插件',
+    'filter': '标签',
+    'filterCount': '标签 · {count}',
+    'sortBy': '排序：{sort}',
+    'sortRelevance': '最佳匹配',
+    'sortDefault': '默认顺序',
+    'sortPublished': '发布时间',
+    'switchToAscending': '改为升序',
+    'switchToDescending': '改为降序',
+    'categoriesLabel': '分类',
+    'allCategories': '全部',
+    'emptyIndex': '此索引没有插件',
+    'noMatches': '没有符合条件的插件',
+    'showMore': '显示更多',
+    'entryMeta': '{version} · {date}',
+    'entryMetaAuthor': '{version} · {author} · {date}',
+    'openEntry': '查看 {name}',
+    'install': '安装',
+    'installTitle': '安装 {name}',
+    'installVersionTitle': '安装 {name} {version}',
+    'update': '更新',
+    'updateTitle': '将 {name} 更新到 {version}',
+    'openInstalled': '在已安装中查看 {name}',
+    'statusInstalled': '已安装',
+    'statusUpdate': '有新版本',
+    'statusProvided': '随 DSH 提供',
+    'incompatible': '此版本与当前的 DSH {runtime} 不兼容，它要求 DSH {range}',
+    'noCompatibleVersion': '没有与当前 DSH {runtime} 兼容的版本',
+    'exempted': '此版本与当前 DSH 不兼容，但你已为它设置了兼容性豁免',
+    'backToList': '发现',
+    'factSource': '来源',
+    'factPackage': '软件包',
+    'factRegistry': '注册表',
+    'factRepository': '仓库',
+    'factCommit': '提交',
+    'factDirectory': '目录',
+    'factPublished': '发布时间',
+    'factAuthor': '作者',
+    'factHomepage': '主页',
+    'factSourceCode': '源代码',
+    'factCategory': '分类',
+    'factLabels': '标签',
+    'factMarket': '插件索引',
+    'versionsTitle': '版本',
+    'versionsLabel': '{name} 的版本',
+    'versionDefault': '推荐',
+    'versionInstalled': '当前已安装',
+    'versionIncompatible': '不兼容',
+    'versionExempted': '已豁免',
+    'versionPrerelease': '预发布',
+    'confirmTitle': '安装「{name}」？',
+    'installTrust': '插件在本机以你的权限运行。请确认你信任它的来源',
+    'detailTitle': '详细介绍',
+    'detailLoading': '正在读取详细介绍',
+    'detailTooLarge': '详细介绍或它所在的仓库超过大小限制，未加载',
+    'detailNetwork': '无法连接到详细介绍的来源',
+    'detailDenied': '无法访问详细介绍所在的仓库，请检查 Git 凭据',
+    'detailGitUnavailable':
+        '详细介绍所在的仓库需要用 Git 读取，但无法运行 Git。请安装 Git 后重试',
+    'detailInvalid': '插件声明的详细介绍文件无效',
+    'detailFailed': '无法读取详细介绍',
+    'footnotes': '脚注',
+  };
+
+  /// 取一条文案，替换 {name} 形式的占位符（原版 t(key, args)）。
+  static String t(String key, [Map<String, String>? args]) {
+    final raw = zh[key] ?? key;
+    if (args == null || args.isEmpty) return raw;
+    return raw.replaceAllMapped(
+      RegExp(r'{(\w+)}'),
+      (Match match) => args[match.group(1)] ?? match[0] ?? '',
+    );
+  }
+}
+
+/// 安装失败的分类文案。
+///
+/// 原版把安装失败画在 PluginManager 的安装向导里（PluginManagerPage.tsx:893-975、
+/// locales.ts:185/230-242）；本页承担安装回调，所以只画那一行「为什么失败」的句子，
+/// 键与句子逐字照抄，不自造措辞。
+class MarketInstallLocale {
+  const MarketInstallLocale._();
+
+  /// locales.ts:185 的 installFailedTitle。
+  static const String failedTitle = '插件安装失败';
+
+  /// PluginManagerPage.tsx:894-905 的 FAILURE_KIND_KEYS + locales.ts:230-242。
+  static const Map<String, String> failureKinds = <String, String>{
+    'pnpm-missing': '没有找到 pnpm，无法安装',
+    'timeout': '安装超时',
+    'not-found': '未找到相关插件',
+    'no-matching-version': '没有匹配的版本',
+    'network': '网络连接失败',
+    'disk-full': '磁盘空间不足，安装已停止',
+    'permission': '没有写入权限，无法安装',
+    'build-blocked': '有依赖的安装脚本需要你允许后才能继续',
+    'integrity': '下载的安装包校验失败',
+    'unknown': '安装命令失败，原因见安装详情',
+  };
+
+  static String failureText(MarketInstallFailure failure) {
+    final kind = failureKinds[failure.kind] ?? failureKinds['unknown']!;
+    return failure.detail.isEmpty ? kind : kind + '：' + failure.detail;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 数据形状
+// ---------------------------------------------------------------------------
+
+/// LocalizedText（dsh-package-manifest）：纯字符串，或「语言 → 文案」映射。
+class LocText {
+  const LocText(this._text) : _map = const <String, String>{};
+
+  const LocText.map(Map<String, String> values)
+      : _text = null,
+        _map = values;
+
+  final String? _text;
+  final Map<String, String> _map;
+
+  /// 从 JSON 解出；既不是字符串也不是映射时返回 null（原版 zod 会整条拒绝，
+  /// 这里只影响显示，不能因为一个标题让整页崩）。
+  static LocText? fromJson(Object? value) {
+    if (value is String) return LocText(value);
+    if (value is Map) {
+      final out = <String, String>{};
+      for (final entry in value.entries) {
+        final item = entry.value;
+        if (item is String) out[entry.key.toString()] = item;
+      }
+      return out.isEmpty ? null : LocText.map(out);
+    }
+    return null;
+  }
+
+  /// 当前界面语言下的文本。本客户端只有中文界面，取 zh / zh-* 再退 en
+  /// （与 plugins_page.dart 的 _localized 同口径）；原版按 active locale 决议。
+  String resolve() {
+    final direct = _text;
+    if (direct != null) return direct;
+    for (final key in const <String>['zh', 'zh-CN', 'zh-cn', 'zh-Hans', 'en']) {
+      final value = _map[key];
+      if (value != null && value.isNotEmpty) return value;
+    }
+    return _map.isEmpty ? '' : _map.values.first;
+  }
+
+  /// 每种语言变体（原版 search.ts:34-37 的 variants，用于跨语言检索）。
+  List<String> variants() {
+    final direct = _text;
+    return direct != null ? <String>[direct] : _map.values.toList();
+  }
+}
+
+/// 市场声明的分类或标签：一个不透明 id 的显示标题（market-index/types.ts:9-12）。
+class MarketDeclaration {
+  const MarketDeclaration(this.title);
+
+  final LocText title;
+
+  static MarketDeclaration? fromJson(Object? value) {
+    final map = asStringMap(value);
+    final title = LocText.fromJson(map['title']);
+    return title == null ? null : MarketDeclaration(title);
+  }
+}
+
+/// 市场声明的排序键：标题与初始方向（market-index/types.ts:14-17）。
+class MarketSortKeyDeclaration {
+  const MarketSortKeyDeclaration({required this.title, required this.order});
+
+  final LocText title;
+
+  /// 'asc' | 'desc'。
+  final String order;
+
+  static MarketSortKeyDeclaration? fromJson(Object? value) {
+    final map = asStringMap(value);
+    final title = LocText.fromJson(map['title']);
+    if (title == null) return null;
+    return MarketSortKeyDeclaration(
+      title: title,
+      order: map['order'] == 'asc' ? 'asc' : 'desc',
+    );
+  }
+}
+
+/// 市场声明组（market-index/types.ts:20-24）；缺省组是空记录。
+class MarketIndexMetadata {
+  const MarketIndexMetadata({
+    required this.categories,
+    required this.labels,
+    required this.sortKeys,
+  });
+
+  static const MarketIndexMetadata empty = MarketIndexMetadata(
+    categories: <String, MarketDeclaration>{},
+    labels: <String, MarketDeclaration>{},
+    sortKeys: <String, MarketSortKeyDeclaration>{},
+  );
+
+  final Map<String, MarketDeclaration> categories;
+  final Map<String, MarketDeclaration> labels;
+  final Map<String, MarketSortKeyDeclaration> sortKeys;
+
+  factory MarketIndexMetadata.fromJson(Object? value) {
+    final map = asStringMap(value);
+    Map<String, T> group<T>(String key, T? Function(Object?) parse) {
+      final raw = map[key];
+      if (raw is! Map) return <String, T>{};
+      final out = <String, T>{};
+      for (final entry in raw.entries) {
+        final parsed = parse(entry.value);
+        if (parsed != null) out[entry.key.toString()] = parsed;
+      }
+      return out;
+    }
+
+    return MarketIndexMetadata(
+      categories:
+          group<MarketDeclaration>('categories', MarketDeclaration.fromJson),
+      labels: group<MarketDeclaration>('labels', MarketDeclaration.fromJson),
+      sortKeys: group<MarketSortKeyDeclaration>(
+        'sortKeys',
+        MarketSortKeyDeclaration.fromJson,
+      ),
+    );
+  }
+}
+
+/// 一个插件的市场元数据（market-index/types.ts:27-34）。
+class MarketPluginMetadata {
+  const MarketPluginMetadata({
+    this.category,
+    this.keywords = const <String>[],
+    this.labels = const <String>[],
+    this.sortKeys = const <String, double>{},
+  });
+
+  final String? category;
+  final List<String> keywords;
+  final List<String> labels;
+  final Map<String, double> sortKeys;
+
+  factory MarketPluginMetadata.fromJson(Object? value) {
+    final map = asStringMap(value);
+    final category = map['category'];
+    final sortKeys = <String, double>{};
+    final rawSort = map['sortKeys'];
+    if (rawSort is Map) {
+      for (final entry in rawSort.entries) {
+        final item = entry.value;
+        if (item is num) sortKeys[entry.key.toString()] = item.toDouble();
+      }
+    }
+    return MarketPluginMetadata(
+      category: category is String && category.isNotEmpty ? category : null,
+      keywords: stringList(map['keywords']),
+      labels: stringList(map['labels']),
+      sortKeys: sortKeys,
+    );
+  }
+}
+
+/// 插件源码的发布位置（只用于显示，永远不是安装来源）：market-index/types.ts:37-42。
+class MarketRepository {
+  const MarketRepository({required this.url, this.directory});
+
+  final String url;
+  final String? directory;
+}
+
+/// 一个确切版本的安装来源（market-index/types.ts:45-59）。
+class MarketSource {
+  const MarketSource.npm({this.registry})
+      : type = 'npm',
+        url = '',
+        commit = '',
+        path = null;
+
+  const MarketSource.git({required this.url, required this.commit, this.path})
+      : type = 'git',
+        registry = null;
+
+  /// 'npm' | 'git'。
+  final String type;
+  final String? registry;
+  final String url;
+  final String commit;
+  final String? path;
+
+  static MarketSource? fromJson(Object? value) {
+    final map = asStringMap(value);
+    if (map['type'] == 'npm') {
+      final registry = map['registry'];
+      return MarketSource.npm(
+        registry: registry is String && registry.isNotEmpty ? registry : null,
+      );
+    }
+    if (map['type'] == 'git') {
+      final url = map['url'];
+      final commit = map['commit'];
+      if (url is! String || commit is! String) return null;
+      final path = map['path'];
+      return MarketSource.git(
+        url: url,
+        commit: commit,
+        path: path is String && path.isNotEmpty ? path : null,
+      );
+    }
+    return null;
+  }
+}
+
+/// 一个版本的运行期要求（market-index/types.ts:62-65）。
+class MarketEngines {
+  const MarketEngines({this.dsh});
+
+  /// DSH 版本的 SemVer 区间；缺省表示任意版本。
+  final String? dsh;
+}
+
+/// 一个可安装的版本（market-index/types.ts:68-75）。
+class MarketVersion {
+  const MarketVersion({
+    required this.version,
+    required this.publishTimestamp,
+    required this.source,
+    required this.engines,
+  });
+
+  final String version;
+
+  /// 发布时间，Unix 秒。
+  final int publishTimestamp;
+  final MarketSource source;
+  final MarketEngines engines;
+
+  static MarketVersion? fromJson(Object? value) {
+    final map = asStringMap(value);
+    final version = map['version'];
+    if (version is! String || version.isEmpty) return null;
+    final source = MarketSource.fromJson(map['source']);
+    if (source == null) return null;
+    final stamp = map['publishTimestamp'];
+    final engines = asStringMap(map['engines']);
+    final dsh = engines['dsh'];
+    return MarketVersion(
+      version: version,
+      publishTimestamp: stamp is num ? stamp.toInt() : 0,
+      source: source,
+      engines: MarketEngines(dsh: dsh is String && dsh.isNotEmpty ? dsh : null),
+    );
+  }
+}
+
+/// 当前 DSH 是否满足版本的 engines.dsh（dsh-plugin-market/types.ts:58-68）。
+class MarketCompatibility {
+  const MarketCompatibility.compatible()
+      : compatible = true,
+        runtimeVersion = '',
+        requirements = const <String, String>{},
+        exempted = false;
+
+  const MarketCompatibility.incompatible({
+    required this.runtimeVersion,
+    required this.requirements,
+    required this.exempted,
+  }) : compatible = false;
+
+  final bool compatible;
+  final String runtimeVersion;
+
+  /// 未满足的要求，键是 engines.dsh。
+  final Map<String, String> requirements;
+
+  /// 用户是否对该包 + 运行时版本设了兼容性豁免。
+  final bool exempted;
+
+  static MarketCompatibility fromJson(Object? value) {
+    final map = asStringMap(value);
+    if (map['compatible'] == true) return const MarketCompatibility.compatible();
+    final runtime = map['runtimeVersion'];
+    final requirements = <String, String>{};
+    final raw = map['requirements'];
+    if (raw is Map) {
+      for (final entry in raw.entries) {
+        requirements[entry.key.toString()] = entry.value?.toString() ?? '';
+      }
+    }
+    return MarketCompatibility.incompatible(
+      runtimeVersion: runtime?.toString() ?? '',
+      requirements: requirements,
+      exempted: map['exempted'] == true,
+    );
+  }
+
+  /// 未满足要求拼成的 DSH 区间（原版 Object.values(requirements).join(' ')）。
+  String get requirementRange => requirements.values.join(' ');
+}
+
+/// 安装状态（dsh-plugin-market/types.ts:50）。
+class MarketInstallationStatus {
+  const MarketInstallationStatus._();
+
+  static const String notInstalled = 'not-installed';
+  static const String installed = 'installed';
+  static const String updateAvailable = 'update-available';
+  static const String differentVersion = 'different-version';
+  static const String provided = 'provided';
+}
+
+/// 一个插件的安装状态与已装版本（dsh-plugin-market/types.ts:53-56）。
+class MarketInstallation {
+  const MarketInstallation({
+    this.status = MarketInstallationStatus.notInstalled,
+    this.installedVersion,
+  });
+
+  final String status;
+  final String? installedVersion;
+
+  static MarketInstallation fromJson(Object? value) {
+    final map = asStringMap(value);
+    final status = map['status'];
+    final installed = map['installedVersion'];
+    return MarketInstallation(
+      status: status is String && status.isNotEmpty
+          ? status
+          : MarketInstallationStatus.notInstalled,
+      installedVersion:
+          installed is String && installed.isNotEmpty ? installed : null,
+    );
+  }
+}
+
+/// 安装一个确切版本所需要的参数（market-index/types.ts:106-111）；
+/// 原版再加 title 与 version 一起交给 Plugins 页。
+class MarketInstallTarget {
+  const MarketInstallTarget({required this.spec, this.registry});
+
+  /// pnpm add 接受的 spec。
+  final String spec;
+
+  /// 优先询问的注册表；缺省表示安装客户端自己配置的。
+  final String? registry;
+
+  static MarketInstallTarget fromJson(Object? value) {
+    final map = asStringMap(value);
+    final spec = map['spec'];
+    final registry = map['registry'];
+    return MarketInstallTarget(
+      spec: spec is String ? spec : '',
+      registry: registry is String && registry.isNotEmpty ? registry : null,
+    );
+  }
+}
+
+/// 一个已列出的版本 + 兼容性判定 + 安装参数（dsh-plugin-market/types.ts:71-80）。
+class MarketListingVersion extends MarketVersion {
+  const MarketListingVersion({
+    required super.version,
+    required super.publishTimestamp,
+    required super.source,
+    required super.engines,
+    required this.install,
+    required this.compatibility,
+    required this.update,
+  });
+
+  final MarketInstallTarget install;
+  final MarketCompatibility compatibility;
+
+  /// pluginManager.updateBundle 是否接受这个版本（Git 来源同仓库同目录且更新）。
+  final bool update;
+
+  static MarketListingVersion? fromJson(Object? value) {
+    final base = MarketVersion.fromJson(value);
+    if (base == null) return null;
+    final map = asStringMap(value);
+    return MarketListingVersion(
+      version: base.version,
+      publishTimestamp: base.publishTimestamp,
+      source: base.source,
+      engines: base.engines,
+      install: MarketInstallTarget.fromJson(map['install']),
+      compatibility: MarketCompatibility.fromJson(map['compatibility']),
+      update: map['update'] == true,
+    );
+  }
+}
+
+/// 一个索引插件 + 档案相关的展示事实（dsh-plugin-market/types.ts:82-92）。
+class MarketListingEntry {
+  const MarketListingEntry({
+    required this.name,
+    this.title,
+    this.description,
+    this.icon,
+    this.author,
+    this.homepage,
+    this.repository,
+    this.metadata = const MarketPluginMetadata(),
+    required this.versions,
+    this.defaultVersion,
+    this.installation = const MarketInstallation(),
+  });
+
+  /// npm 包名，索引内唯一。
+  final String name;
+  final LocText? title;
+  final LocText? description;
+
+  /// Base64 data URL 或绝对 URL。
+  final String? icon;
+  final String? author;
+  final String? homepage;
+  final MarketRepository? repository;
+  final MarketPluginMetadata metadata;
+
+  /// 非空，按 SemVer 优先级从高到低。
+  final List<MarketListingVersion> versions;
+
+  /// 默认安装的版本：最高的兼容稳定版，无稳定版时取最高的兼容预发布版。
+  final String? defaultVersion;
+  final MarketInstallation installation;
+
+  static MarketListingEntry? fromJson(Object? value) {
+    final map = asStringMap(value);
+    final name = map['name'];
+    if (name is! String || name.isEmpty) return null;
+    final versions = <MarketListingVersion>[];
+    final rawVersions = map['versions'];
+    if (rawVersions is List) {
+      for (final item in rawVersions) {
+        final parsed = MarketListingVersion.fromJson(item);
+        if (parsed != null) versions.add(parsed);
+      }
+    }
+    final repository = asStringMap(map['repository']);
+    final repoUrl = repository['url'];
+    final directory = repository['directory'];
+    final homepage = map['homepage'];
+    final author = map['author'];
+    final icon = map['icon'];
+    final defaultVersion = map['defaultVersion'];
+    return MarketListingEntry(
+      name: name,
+      title: LocText.fromJson(map['title']),
+      description: LocText.fromJson(map['description']),
+      icon: icon is String && icon.isNotEmpty ? icon : null,
+      author: author is String && author.isNotEmpty ? author : null,
+      homepage: homepage is String && homepage.isNotEmpty ? homepage : null,
+      repository: repoUrl is String && repoUrl.isNotEmpty
+          ? MarketRepository(
+              url: repoUrl,
+              directory:
+                  directory is String && directory.isNotEmpty ? directory : null,
+            )
+          : null,
+      metadata: MarketPluginMetadata.fromJson(map['metadata']),
+      versions: versions,
+      defaultVersion:
+          defaultVersion is String && defaultVersion.isNotEmpty
+              ? defaultVersion
+              : null,
+      installation: MarketInstallation.fromJson(map['installation']),
+    );
+  }
+}
+
+/// 结果顺序（dsh-plugin-market/types.ts:99-103）。
+class MarketSort {
+  const MarketSort.index()
+      : kind = 'index',
+        id = null,
+        direction = null;
+
+  const MarketSort.relevance()
+      : kind = 'relevance',
+        id = null,
+        direction = null;
+
+  const MarketSort.published(this.direction)
+      : kind = 'published',
+        id = null;
+
+  const MarketSort.key(this.id, this.direction) : kind = 'key';
+
+  /// 'index' | 'relevance' | 'published' | 'key'。
+  final String kind;
+  final String? id;
+
+  /// 'asc' | 'desc'，只对 published 与 key 有意义。
+  final String? direction;
+
+  /// 菜单里的 id（DiscoverSection.tsx:418-420 的 sortMenuId）。
+  String get menuId => kind == 'key' ? 'key:' + (id ?? '') : kind;
+
+  /// 只有 published 与 key 能换方向（DiscoverSection.tsx:473 的 directed）。
+  bool get directed => kind == 'published' || kind == 'key';
+
+  @override
+  bool operator ==(Object other) =>
+      other is MarketSort &&
+      other.kind == kind &&
+      other.id == id &&
+      other.direction == direction;
+
+  @override
+  int get hashCode => Object.hash(kind, id, direction);
+
+  @override
+  String toString() => 'MarketSort(' + kind + ')';
+}
+
+/// 一页查询（dsh-plugin-market/types.ts:105-129）。
+class MarketQuery {
+  const MarketQuery({
+    required this.text,
+    required this.category,
+    required this.labels,
+    required this.sort,
+    required this.offset,
+    required this.limit,
+    this.fetchedAt,
+    this.refresh = false,
+  });
+
+  final String text;
+  final String? category;
+  final List<String> labels;
+  final MarketSort sort;
+  final int offset;
+  final int limit;
+
+  /// 之前某页的 fetchedAt：同一份文档还在缓存里时继续用它。
+  final int? fetchedAt;
+  final bool refresh;
+}
+
+/// 一页匹配结果 + 展示用的索引事实（dsh-plugin-market/types.ts:132-144）。
+class MarketSearchResult {
+  const MarketSearchResult({
+    required this.url,
+    required this.title,
+    this.description,
+    required this.metadata,
+    required this.fetchedAt,
+    required this.entries,
+    required this.total,
+    required this.nextOffset,
+  });
+
+  final String url;
+  final LocText title;
+  final LocText? description;
+  final MarketIndexMetadata metadata;
+
+  /// 回答这一页的文档抓取时间（Unix 毫秒）；不同值代表不同文档。
+  final int fetchedAt;
+  final List<MarketListingEntry> entries;
+
+  /// 所有页的匹配总数。
+  final int total;
+
+  /// 下一页的 offset，最后一页为 null。
+  final int? nextOffset;
+
+  /// 合并页结果（原版 market-store.ts:339 的 entries 拼接）。
+  MarketSearchResult withEntries(List<MarketListingEntry> merged) =>
+      MarketSearchResult(
+        url: url,
+        title: title,
+        description: description,
+        metadata: metadata,
+        fetchedAt: fetchedAt,
+        entries: merged,
+        total: total,
+        nextOffset: nextOffset,
+      );
+
+  static MarketSearchResult? fromJson(Object? value) {
+    final map = asStringMap(value);
+    final url = map['url'];
+    if (url is! String || url.isEmpty) return null;
+    final entries = <MarketListingEntry>[];
+    final raw = map['entries'];
+    if (raw is List) {
+      for (final item in raw) {
+        final parsed = MarketListingEntry.fromJson(item);
+        if (parsed != null) entries.add(parsed);
+      }
+    }
+    final next = map['nextOffset'];
+    final total = map['total'];
+    final fetchedAt = map['fetchedAt'];
+    return MarketSearchResult(
+      url: url,
+      title: LocText.fromJson(map['title']) ?? const LocText(''),
+      description: LocText.fromJson(map['description']),
+      metadata: MarketIndexMetadata.fromJson(map['metadata']),
+      fetchedAt: fetchedAt is num ? fetchedAt.toInt() : 0,
+      entries: entries,
+      total: total is num ? total.toInt() : entries.length,
+      nextOffset: next is num ? next.toInt() : null,
+    );
+  }
+}
+
+/// 一个已配置的索引源与上次读取的结论（dsh-plugin-market/types.ts:35-42）。
+class MarketIndexSummary {
+  const MarketIndexSummary({
+    required this.url,
+    this.title,
+    this.description,
+    this.error,
+  });
+
+  final String url;
+
+  /// 上次成功读取时拿到的市场标题。
+  final LocText? title;
+  final LocText? description;
+
+  /// 上次读取失败时的失败信息。
+  final String? error;
+
+  static MarketIndexSummary? fromJson(Object? value) {
+    final map = asStringMap(value);
+    final url = map['url'];
+    if (url is! String || url.isEmpty) return null;
+    final error = map['error'];
+    return MarketIndexSummary(
+      url: url,
+      title: LocText.fromJson(map['title']),
+      description: LocText.fromJson(map['description']),
+      error: error is String && error.isNotEmpty ? error : null,
+    );
+  }
+}
+
+/// 一次远程调用的失败形状（原版 RemoteFailure：code + details + message）。
+class MarketRemoteFailure {
+  const MarketRemoteFailure({
+    required this.code,
+    this.details = const <String, Object?>{},
+    this.message = '',
+  });
+
+  /// plugin-market/invalid-index-url、plugin-market/invalid-index 这类。
+  final String code;
+  final Map<String, Object?> details;
+  final String message;
+}
+
+/// 数据源抛出的失败（原版 Remote 调用失败）。
+class MarketSourceException implements Exception {
+  const MarketSourceException(this.failure);
+
+  final MarketRemoteFailure failure;
+
+  @override
+  String toString() => 'MarketSourceException(' + failure.code + ')';
+}
+
+/// 详细介绍（原版 PluginDetail，dsh-plugin-market/types.ts:157-166）。
+class MarketEntryDetail {
+  const MarketEntryDetail({required this.markdown, this.origin = 'locale'});
+
+  final String markdown;
+
+  /// 'locale' | 'readme' | 'repository'。
+  final String origin;
+}
+
+/// 一次详细介绍读取请求（原版 DetailRequest，market-store.ts:52-59）。
+class MarketDetailRequest {
+  const MarketDetailRequest({
+    required this.url,
+    required this.name,
+    required this.version,
+    required this.npm,
+  });
+
+  final String url;
+  final String name;
+  final String version;
+
+  /// 是否 npm 版本（宿主从 npm 文件 CDN 读；Git 版本按提交读）。
+  final bool npm;
+}
+
+/// 安装请求（原版 install({...version.install, title, version})）。
+class MarketInstallRequest {
+  const MarketInstallRequest({
+    required this.target,
+    required this.title,
+    required this.version,
+  });
+
+  final MarketInstallTarget target;
+  final String title;
+  final String version;
+}
+
+/// 更新请求（原版 update({packageName, version, spec})）。
+class MarketUpdateRequest {
+  const MarketUpdateRequest({
+    required this.packageName,
+    required this.version,
+    required this.spec,
+  });
+
+  final String packageName;
+  final String version;
+  final String spec;
+}
+
+/// 安装失败分类（原版 PluginInstallFailureKind，PluginManagerPage.tsx:894-905）。
+class MarketInstallFailure {
+  const MarketInstallFailure(this.kind, [this.detail = '']);
+
+  /// pnpm-missing / timeout / not-found / no-matching-version / network /
+  /// disk-full / permission / build-blocked / integrity / unknown。
+  final String kind;
+  final String detail;
+}
+
+/// 安装结果。原版的 install 走安装向导并自己画失败；本页只拿到结果。
+class MarketInstallResult {
+  const MarketInstallResult.ok() : failure = null;
+
+  const MarketInstallResult.failed(MarketInstallFailure this.failure);
+
+  final MarketInstallFailure? failure;
+
+  bool get ok => failure == null;
+}
+
+/// 市场数据源接口。
+///
+/// 原版这三件事都由 Host 的 remote.pluginMarket 提供（读索引源列表、读一页索引、
+/// 保存索引源），索引的抓取/校验/排序在 dsh-plugin-market-index 服务里。
+/// 本机内核没有该服务，所以这里只声明接口，由调用方注入实现：
+/// 实现里发不发网络请求、走什么地址由调用方决定（本文件不碰网络、不自编 URL）。
+abstract class PluginMarketSource {
+  /// 已配置的索引源（原版 pluginMarket.listIndexes）。
+  Future<List<MarketIndexSummary>> listIndexes();
+
+  /// 读一页索引（原版 pluginMarket.search(url, query)）。
+  Future<MarketSearchResult> fetchIndex(String url, MarketQuery query);
+
+  /// 保存索引源并返回保存后的列表（原版 pluginMarket.setIndexes(urls)，
+  /// controller 随后会再读一次，这里合并成一次往返）。
+  Future<List<MarketIndexSummary>> setIndexes(List<String> urls);
+}

@@ -1,0 +1,31 @@
+{
+  "name": "dsh-download-page",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "description": "LAN download page as a DSH plugin: an isolated listener on port 8899 plus download_add / download_list / download_remove tools so any agent can submit a downloadable file.",
+  "license": "Apache-2.0",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./catalog": "./src/catalog.js",
+    "./page": "./src/page.js",
+    "./http": "./src/http.js",
+    "./cli": "./src/cli.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-host-webserver": ">=0.2.2-rc.5 <0.3.0"
+  },
+  "devDependencies": {
+    "@deepseek-ai/dsh-host-webserver": "^0.2.2-rc.5"
+  }
+}

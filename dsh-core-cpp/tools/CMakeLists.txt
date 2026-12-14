@@ -1,0 +1,60 @@
+add_executable(dsh_smoke smoke.cc)
+target_include_directories(dsh_smoke PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/core/include
+)
+target_compile_features(dsh_smoke PRIVATE cxx_std_20)
+target_link_libraries(dsh_smoke PRIVATE dsh_core_engine)
+target_link_libraries(dsh_smoke PRIVATE ws2_32 bcrypt)
+
+# render_probe：验证 React 元素树序列化 + 记录型 hooks + 回调表。
+#
+# 只在非 MSVC 的桌面工具链上声明目标：quickjs 是 C99 + GNU 扩展（复合字面量、
+# __attribute__((packed))、sys/time.h），MSVC 既编不过也不需要编（Windows 上
+# 真正的产物来自 NDK）。MSVC 下用下面的手工命令交叉编译到安卓跑：
+#
+#   clang++ --target=x86_64-linux-android24 #     --sysroot=<ndk>/toolchains/llvm/prebuilt/windows-x86_64/sysroot #     -O2 -fPIE -pie -static-libstdc++ -w #     -I include -I src/pluginhost/include -I third_party/quickjs #     tools/render_probe.cc src/pluginhost/serialize.cc src/foundation/json.cc #     third_party/quickjs/{quickjs,libregexp,libunicode,cutils,dtoa}.c #     -lm -o render_probe
+#
+# 实测（NDK 27.2.12479018 / x86_64 模拟器）：输出见 tools/render_probe.cc 顶部。
+if(NOT MSVC)
+  add_executable(dsh_render_probe render_probe.cc)
+  target_include_directories(dsh_render_probe PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/pluginhost/include
+  )
+  target_compile_features(dsh_render_probe PRIVATE cxx_std_20)
+  target_link_libraries(dsh_render_probe PRIVATE dsh_pluginhost quickjs)
+endif()
+# install_rpc_probe：plugin/install、plugin/list、plugin/uninstall 的端到端探针。
+# 链接 dsh_core_engine（三个 handler 是 Engine 的静态成员），因此也把
+# quickjs 拖进来；Android 上没有问题，桌面 MSVC 上目标可能因 quickjs.h 的
+# C99 复合字面量编不过——探针只在 Android 构建里定义。
+# 注意：根 CMakeLists 只在非 ANDROID 构建里 add_subdirectory(tools)，所以本文件
+# 里的探针目标只在桌面构建里生成；Android 上跑探针沿用仓库既有做法（dns_probe /
+# tls_probe 同款）：用 NDK clang 手工编，命令行写在 tools/fetch_probe.cc 顶部。
+add_executable(dsh_install_rpc_probe install_rpc_probe.cc)
+target_include_directories(dsh_install_rpc_probe PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/core/include
+)
+target_compile_features(dsh_install_rpc_probe PRIVATE cxx_std_20)
+target_link_libraries(dsh_install_rpc_probe PRIVATE dsh_core_engine)
+if(WIN32)
+  target_link_libraries(dsh_install_rpc_probe PRIVATE ws2_32 bcrypt)
+endif()
+
+# idle_timeout_probe：LLM 流式读空闲超时 + 错误码分类的真跑探针
+# （tools/idle_timeout_probe.cc）。只链 dsh_llm + dsh_foundation，不需要 Engine。
+# 四个用例：分片间隔 8s vs 上限 5s 必判 TIMEOUT、健康流不误报、静默半开必判
+# TIMEOUT、429 必报 RATE_LIMIT。
+add_executable(dsh_idle_timeout_probe idle_timeout_probe.cc)
+target_include_directories(dsh_idle_timeout_probe PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/llm/include
+)
+target_compile_features(dsh_idle_timeout_probe PRIVATE cxx_std_20)
+target_link_libraries(dsh_idle_timeout_probe PRIVATE dsh_llm)
+if(WIN32)
+  target_link_libraries(dsh_idle_timeout_probe PRIVATE ws2_32 bcrypt)
+endif()
+

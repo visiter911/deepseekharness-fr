@@ -1,0 +1,430 @@
+
+// ---------------------------------------------------------------------------
+// 纯函数（逐条照抄 presentation.ts）
+// ---------------------------------------------------------------------------
+
+/// 查询文本与顺序的联动（presentation.ts:24-30 withText）：
+/// 空文本加上词时 index → relevance，文本变空时 relevance → index。
+DiscoverQuery withText(DiscoverQuery query, String text) {
+  final was = query.text.trim().isEmpty;
+  final blank = text.trim().isEmpty;
+  final MarketSort sort = was && !blank && query.sort.kind == 'index'
+      ? const MarketSort.relevance()
+      : blank && query.sort.kind == 'relevance'
+          ? const MarketSort.index()
+          : query.sort;
+  return DiscoverQuery(
+    text: text,
+    category: query.category,
+    labels: query.labels,
+    sort: sort,
+  );
+}
+
+/// 丢掉索引不再声明的过滤项与排序键（presentation.ts:38-44 declaredQuery），
+/// 这样工具栏上每个生效的选择都看得见。
+DiscoverQuery declaredQuery(DiscoverQuery query, MarketIndexMetadata metadata) {
+  final category =
+      query.category != null && !metadata.categories.containsKey(query.category)
+          ? null
+          : query.category;
+  final labels =
+      query.labels.where(metadata.labels.containsKey).toList(growable: false);
+  final MarketSort sort = query.sort.kind == 'key' &&
+          !metadata.sortKeys.containsKey(query.sort.id)
+      ? const MarketSort.index()
+      : query.sort;
+  final unchanged = category == query.category &&
+      labels.length == query.labels.length &&
+      sort == query.sort;
+  return unchanged
+      ? query
+      : DiscoverQuery(
+          text: query.text,
+          category: category,
+          labels: labels,
+          sort: sort,
+        );
+}
+
+/// 一个声明 + 它在当前语言下的标题（presentation.ts:47-51）。
+class DisplayDeclaration<T> {
+  const DisplayDeclaration({
+    required this.id,
+    required this.title,
+    required this.declaration,
+  });
+
+  final String id;
+  final String title;
+  final T declaration;
+}
+
+/// 按标题再按 id 排序（presentation.ts:60-67）。
+///
+/// 原版用 Intl.Collator(language) 做语言相关排序；本客户端只有中文界面，
+/// 这里用码位比较（对原版这些短标签，ICU 默认规则与码位序在中文上一致）。
+List<DisplayDeclaration<T>> displayDeclarations<T extends Object>(
+  Map<String, T> declarations,
+  String Function(LocText) resolveText,
+  LocText Function(T) titleOf,
+) {
+  final out = <DisplayDeclaration<T>>[
+    for (final entry in declarations.entries)
+      DisplayDeclaration<T>(
+        id: entry.key,
+        title: resolveText(titleOf(entry.value)),
+        declaration: entry.value,
+      ),
+  ];
+  out.sort((a, b) {
+    final byTitle = a.title.compareTo(b.title);
+    return byTitle != 0 ? byTitle : (a.id.compareTo(b.id) < 0 ? -1 : 1);
+  });
+  return out;
+}
+
+/// 条目默认展示、默认安装的版本（presentation.ts:74-77）：
+/// 有条目声明的默认版本就用它，否则用第一个（列表里版本从高到低）。
+MarketListingVersion presentedVersion(MarketListingEntry entry) =>
+    entry.versions.firstWhere(
+      (version) => version.version == entry.defaultVersion,
+      orElse: () => entry.versions.first,
+    );
+
+/// 一个「从哪装」的事实（presentation.ts:79-83）。
+class SourceFact {
+  const SourceFact({required this.kind, required this.value});
+
+  /// package / registry / repository / commit / directory。
+  final String kind;
+  final String value;
+}
+
+/// 安装来源清单（presentation.ts:91-104）。
+List<SourceFact> sourceFacts(String name, MarketListingVersion version) {
+  final source = version.source;
+  if (source.type == 'npm') {
+    return <SourceFact>[
+      SourceFact(kind: 'package', value: name + '@' + version.version),
+      if (source.registry != null)
+        SourceFact(kind: 'registry', value: source.registry!),
+    ];
+  }
+  return <SourceFact>[
+    SourceFact(kind: 'repository', value: source.url),
+    SourceFact(kind: 'commit', value: source.commit),
+    if (source.path != null) SourceFact(kind: 'directory', value: source.path!),
+  ];
+}
+
+/// 索引源的显示名（presentation.ts:112-115）：读过就用市场标题，否则用主机名。
+String indexLabel(
+  MarketIndexSummary index,
+  String Function(LocText) resolveText,
+) {
+  final title = index.title;
+  if (title != null) return resolveText(title);
+  final uri = Uri.tryParse(index.url);
+  if (uri != null && uri.host.isNotEmpty) return uri.host;
+  return index.url;
+}
+
+/// 版本是否带 SemVer 预发布后缀（DiscoverSection.tsx:79-81）。
+bool isPrerelease(String version) => version.split('+').first.contains('-');
+
+/// 安装是否接受该版本：兼容，或被豁免（DiscoverSection.tsx:74-76）。
+bool isInstallable(MarketCompatibility compatibility) =>
+    compatibility.compatible || compatibility.exempted;
+
+/// Update 按钮的目标版本（DiscoverSection.tsx:84-88）：
+/// 展示版本能更新就用它，否则取最新的稳定可更新版本。
+MarketListingVersion? updateTarget(MarketListingEntry entry) {
+  bool updates(MarketListingVersion version) =>
+      version.update && isInstallable(version.compatibility);
+  final presented = presentedVersion(entry);
+  if (updates(presented)) return presented;
+  for (final version in entry.versions) {
+    if (updates(version) && !isPrerelease(version.version)) return version;
+  }
+  return null;
+}
+
+/// 查询是否选中了整个索引（DiscoverSection.tsx:423-425 unfiltered）。
+bool unfiltered(DiscoverQuery query) =>
+    query.text.trim().isEmpty &&
+    query.category == null &&
+    query.labels.isEmpty;
+
+/// 发布时间的显示（DiscoverSection.tsx:90-92）。
+///
+/// 原版是 Intl.DateTimeFormat(language, {dateStyle})，列表用 medium、详情用 long；
+/// 中文的 medium 与 long 都是「Y年M月D日」，所以这里一个格式同时服务两处，
+/// 调用点各自保留语义注释。
+String marketDate(int publishTimestamp) {
+  final date = DateTime.fromMillisecondsSinceEpoch(publishTimestamp * 1000);
+  return date.year.toString() +
+      '年' +
+      date.month.toString() +
+      '月' +
+      date.day.toString() +
+      '日';
+}
+
+/// 事实行的标题键（DiscoverSection.tsx:36-42 的 FACT_KEYS）。
+String sourceFactKey(String kind) {
+  const keys = <String, String>{
+    'package': 'factPackage',
+    'registry': 'factRegistry',
+    'repository': 'factRepository',
+    'commit': 'factCommit',
+    'directory': 'factDirectory',
+  };
+  return keys[kind] ?? 'factSource';
+}
+
+// ---------------------------------------------------------------------------
+// 状态（照抄 market-store.ts 的形状）
+// ---------------------------------------------------------------------------
+
+/// 列表读取失败的原因（market-store.ts:12）：取不到 / 不是合法索引 / 加载中被换掉。
+class ListingFailure {
+  const ListingFailure._(this.key);
+
+  static const ListingFailure fetch = ListingFailure._('readFailed');
+  static const ListingFailure invalid = ListingFailure._('readInvalid');
+  static const ListingFailure changed = ListingFailure._('readChanged');
+
+  /// 对应的文案键（DiscoverSection.tsx:30-34 的 FAILURE_KEYS）。
+  final String key;
+}
+
+/// 索引源改动被拒的原因（market-store.ts:15-17）。
+class SourceFailure {
+  const SourceFailure(this.kind, [this.reason = '']);
+
+  /// invalid / duplicate / unavailable / other。
+  final String kind;
+  final String reason;
+}
+
+/// 读一页时的状态（market-store.ts:26-27）。
+class ListingStatus {
+  const ListingStatus._(this.name);
+
+  /// 首屏查询或刷新在跑。
+  static const ListingStatus loading = ListingStatus._('loading');
+
+  /// 下一页在跑。
+  static const ListingStatus more = ListingStatus._('more');
+  static const ListingStatus ready = ListingStatus._('ready');
+  static const ListingStatus error = ListingStatus._('error');
+
+  final String name;
+}
+
+/// 选中索引的查询与结果（market-store.ts:23-36）。
+class ListingState {
+  const ListingState({
+    required this.url,
+    required this.query,
+    required this.status,
+    required this.value,
+    required this.answered,
+    required this.failure,
+  });
+
+  final String url;
+  final DiscoverQuery query;
+  final ListingStatus status;
+
+  /// 这个 URL 的结果：最后一页的索引事实 + 已加载各页的条目。
+  /// 新查询、刷新或失败期间保留旧结果。
+  final MarketSearchResult? value;
+
+  /// value 回答的是哪个查询；新查询在跑或失败后与 query 不同。
+  final DiscoverQuery? answered;
+  final ListingFailure? failure;
+}
+
+/// 「发现」的共享状态（market-store.ts:39-50）。
+class DiscoverState {
+  const DiscoverState({
+    this.status = 'idle',
+    this.indexes = const <MarketIndexSummary>[],
+    this.selected,
+    this.listing,
+    this.editing = false,
+    this.draft = '',
+    this.saving = false,
+    this.sourceFailure,
+  });
+
+  /// idle / loading / ready / error。
+  final String status;
+  final List<MarketIndexSummary> indexes;
+  final String? selected;
+  final ListingState? listing;
+
+  /// 索引源编辑弹窗是否打开。
+  final bool editing;
+  final String draft;
+  final bool saving;
+  final SourceFailure? sourceFailure;
+
+  DiscoverState copyWith({
+    String? status,
+    List<MarketIndexSummary>? indexes,
+    String? selected,
+    ListingState? listing,
+    bool? editing,
+    String? draft,
+    bool? saving,
+    SourceFailure? sourceFailure,
+    bool clearListing = false,
+  }) =>
+      DiscoverState(
+        status: status ?? this.status,
+        indexes: indexes ?? this.indexes,
+        selected: selected ?? this.selected,
+        listing: clearListing ? null : (listing ?? this.listing),
+        editing: editing ?? this.editing,
+        draft: draft ?? this.draft,
+        saving: saving ?? this.saving,
+        sourceFailure: sourceFailure ?? this.sourceFailure,
+      );
+}
+
+/// 一次查询（不带分页）：文本、过滤与顺序（presentation.ts:7-12）。
+class DiscoverQuery {
+  const DiscoverQuery({
+    required this.text,
+    required this.category,
+    required this.labels,
+    required this.sort,
+  });
+
+  final String text;
+  final String? category;
+  final List<String> labels;
+  final MarketSort sort;
+
+  @override
+  bool operator ==(Object other) =>
+      other is DiscoverQuery &&
+      other.text == text &&
+      other.category == category &&
+      _sameLabels(other.labels, labels) &&
+      other.sort == sort;
+
+  @override
+  int get hashCode => Object.hash(text, category, labels.length, sort);
+
+  static bool _sameLabels(List<String> a, List<String> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+}
+
+/// 索引源改动失败 → 失败分类（market-store.ts:136-140），代码字面量照抄。
+SourceFailure sourceFailureOf(MarketRemoteFailure failure) {
+  if (failure.code == 'plugin-market/invalid-index-url') {
+    return SourceFailure(
+      failure.details['reason'] == 'duplicate' ? 'duplicate' : 'invalid',
+    );
+  }
+  if (failure.code == 'plugin-market/settings-unavailable') {
+    return const SourceFailure('unavailable');
+  }
+  return SourceFailure('other', failure.message);
+}
+
+/// 列表失败 → 失败分类（market-store.ts:149-151）。
+ListingFailure listingFailureOf(MarketRemoteFailure failure) =>
+    failure.code == 'plugin-market/invalid-index'
+        ? ListingFailure.invalid
+        : ListingFailure.fetch;
+
+/// 数据源抛出的任意错误 → 远程失败形状。不是 [MarketSourceException] 的当取不到索引。
+MarketRemoteFailure remoteFailureOf(Object error) =>
+    error is MarketSourceException
+        ? error.failure
+        : MarketRemoteFailure(
+            code: 'plugin-market/fetch-failed',
+            message: error.toString(),
+          );
+
+// ---------------------------------------------------------------------------
+// 取色：DshPalette 里有的直接用，没有的按 design-platform.css 的原值写常量
+// ---------------------------------------------------------------------------
+
+/// 本页用到的语义色。
+///
+/// 来源：packages/client/ui-theme/src/styles/design-platform.css 的
+/// body 与 body[data-ds-dark-theme] 两块；DshPalette 里已有的一律走 palette，
+/// 剩下的按原值落地（注释给出 token 名与行号）。
+class _Tones {
+  const _Tones(this.palette);
+
+  factory _Tones.of(BuildContext context) => _Tones(DshPalette.of(context));
+
+  final DshPalette palette;
+
+  /// --dsw-alias-bg-skeleton：亮 rgba(0,0,0,0.04) / 暗 rgba(255,255,255,0.08)
+  /// （design-platform.css:192 / :344）。
+  Color get skeleton =>
+      palette.dark ? const Color(0x14FFFFFF) : const Color(0x0A000000);
+
+  /// --dsw-alias-bg-layer-1：亮 nb00 / 暗 nb875 rgb(35,35,36)（:181 / :333）。
+  Color get bgLayer1 => palette.dark ? const Color(0xFF232324) : DshColors.nb00;
+
+  /// --dsw-alias-state-error-primary：亮 red-600 rgb(236,19,19) /
+  /// 暗 red-400 rgb(242,90,90)（:288 / :440，静态值见 :83 / :79）。
+  Color get error =>
+      palette.dark ? const Color(0xFFF25A5A) : const Color(0xFFEC1313);
+
+  /// --dsw-alias-state-warn-primary = amber-500 rgb(245,158,11)（:295 / :447）。
+  Color get warnPrimary => const Color(0xFFF59E0B);
+
+  /// --dsw-alias-state-warn-tertiary：亮 amber-100 rgb(254,245,231) /
+  /// 暗 amber-900 rgb(39,36,31)（:297 / :449）。
+  Color get warnTertiary =>
+      palette.dark ? const Color(0xFF27241F) : const Color(0xFFFEF5E7);
+
+  /// --dsw-alias-state-success-primary = green-500 rgb(34,197,94)（:291 / :443）。
+  Color get success => const Color(0xFF22C55E);
+
+  /// --dsw-alias-state-idle-primary：亮 neutral-300 rgb(212,212,212) /
+  /// 暗 neutral-600 rgb(84,85,87)（:290 / :442）。
+  Color get idle =>
+      palette.dark ? const Color(0xFF545557) : const Color(0xFFD4D4D4);
+
+  /// --dsw-alias-link（:264 / :416）= deepseek-500 / deepseek-400，
+  /// 与 state-business-primary 同值，直接复用 palette.businessPrimary。
+  Color get link => palette.businessPrimary;
+
+  /// --dsw-alias-brand-primary：亮 nb1000 rgb(15,17,21) / 暗 nb50 rgb(249,250,251)
+  /// （:203 / :355）。主按钮底色就是它（:215 / :367 的 button-primary-fill）。
+  Color get brandPrimary => palette.dark ? DshColors.nb50 : DshColors.nb1000;
+
+  /// --dsw-alias-label-primary-foreground：亮 nb00 / 暗 nb1000（:257 / :409）。
+  Color get labelOnBrand => palette.dark ? DshColors.nb1000 : DshColors.nb00;
+
+  /// --dsw-alias-button-ghost-active-fill：亮 nb100 / 暗 nb750（:210 / :362），
+  /// 与 palette.navItemActive 同值。
+  Color get ghostActiveFill => palette.navItemActive;
+
+  /// --dsw-alias-button-ghost-active-border：亮 nb500 / 暗 nb600（:209 / :361）。
+  Color get ghostActiveBorder =>
+      palette.dark ? DshColors.nb600 : DshColors.nb500;
+
+  /// --dsw-alias-bg-mask-1：亮 rgba(0,0,0,0.24) / 暗 rgba(0,0,0,0.5)（:184 / :336）。
+  Color get mask =>
+      palette.dark ? const Color(0x80000000) : const Color(0x3D000000);
+
+  /// 10% / 12% 的染色（原版 Tag 的 color-mix，Tag.module.css:39-56）。
+  Color tint(Color color, double alpha) => color.withValues(alpha: alpha);
+}

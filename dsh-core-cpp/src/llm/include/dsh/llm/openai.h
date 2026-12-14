@@ -1,0 +1,520 @@
+// SPDX-License-Identifier: Apache-2.0
+// src/llm/include/dsh/llm/openai.h —— OpenAI 兼容的流式 chat/completions 客户端。
+//
+// 设计约束：
+//   * 只依赖 foundation（Json/Status）与 net.h 的出站连接，不引 libcurl；
+//   * 回调返回非空 Status 立即中止，错误不跨模块抛异常；
+//   * 思考（reasoning）与正文用同一个 delta 结构区分，避免上层拼接时混淆。
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "dsh/core/json.h"
+#include "dsh/core/status.h"
+
+namespace dsh {
+
+/// 一次工具调用的完整形态（流式增量已按 index 累积完毕）。
+///
+/// 必须定义在 LlmMessage 之前：assistant 消息要带 `tool_calls` 数组。
+struct LlmToolCall {
+  std::string id;
+  std::string name;
+  /// 参数的原始 JSON 字符串（服务端分片给，这里已拼好）。
+  std::string arguments;
+};
+
+/// 一条对话消息。role 原样透传给服务端（system/user/assistant/tool）。
+///
+/// 工具调用要求**成对**出现：assistant 消息带 `tool_calls`，紧跟的 tool 消息
+/// 带 `tool_call_id`。少任一半，服务端会以 400/502 拒绝整个请求
+/// （实测：只发 tool 结果、assistant 侧丢了 tool_calls，网关回 502）。
+struct LlmMessage {
+  std::string role;
+  std::string content;
+  /// 本消息发起的工具调用（仅 assistant 用）。
+  std::vector<LlmToolCall> tool_calls;
+  /// 本消息回应的工具调用 id（仅 tool 用）。
+  std::string tool_call_id;
+
+  // ---- 三个「原版有、本内核原先没有」的通道 ----
+  //
+  // 通道名对照（原版 -> 本结构体）：
+  //   * ToolResultMessage.isError           -> is_error
+  //     （dsh-llm/src/message.ts:173-180 "Whether the tool invocation failed."；
+  //      构造处 :288-306 createToolResultMessage 的 isError 是必填布尔）
+  //   * pi-ai 的 thinking content block 的 thinking      -> reasoning
+  //   * pi-ai 的 thinking content block 的 thinkingSignature -> reasoning_signature
+  //     （pi-ai/dist/api/anthropic-messages.js:523-543 建块
+  //       {type:"thinking", thinking, thinkingSignature}；签名增量 :599-606；
+  //       dsh-llm-pi-ai/src/replay.ts:17-20 把这两个字段持久化成
+  //       {type:'reasoning', thinkingSignature?, redacted?}）
+  //
+  // 为什么单列成通道而不是塞进 content：content 在协议层是**正文**
+  // （openai-chat 的 content 字符串 / anthropic 的 text 块），思考既不能混进正文
+  // （会被当成可见回复），也不能丢（anthropic 开思考后必须把上一轮的 thinking 块
+  // 连同签名原样回传，否则服务端 400；见 A2-llm-protocols D4/J1-J3）。
+
+  /// 本次工具调用是否失败（仅 tool 消息用）。
+  ///
+  /// anthropic 的 wire 字段就是 `is_error`：原版
+  /// pi-ai/dist/api/anthropic-messages.js:1036-1043 的 convertToolResult
+  /// 逐字发 {type:"tool_result", tool_use_id, content, is_error: msg.isError}。
+  /// 缺这个通道时，工具失败对模型表现为「成功但输出是错误文本」——
+  /// 模型会继续基于那段文本推理，而不是换一条路重试。
+  bool is_error = false;
+
+  /// 思考内容（assistant 专用，来自 reasoning 内容块）。
+  ///
+  /// 载体是 pi-ai 的 thinking 块正文（anthropic-messages.js:526 的
+  /// `thinking: event.content_block.thinking`）。本内核的会话事件里对应
+  /// 块类型 "reasoning"（agent_loop.cc 的 MakeBlock("reasoning", ...)）。
+  std::string reasoning;
+
+  /// 思考块的签名（assistant 专用，与 reasoning 配对）。
+  ///
+  /// 对应 pi-ai 的 thinkingSignature（anthropic-messages.js:1143-1167）：
+  /// anthropic 把每块思考绑定在生成它时的请求前缀上，回传时必须原样带上
+  /// signature；缺失时原版降级成普通 text 块（:1150-1160，allowEmptySignature
+  /// 默认 false，:148）。空串＝没有签名，回传侧按原版降级处理。
+  std::string reasoning_signature;
+};
+
+/// 一个可调用工具的声明（OpenAI tools[] 的形状）。
+///
+/// 原版把工具能力装配在 Host 侧，模型请求里带 `tools`；本内核早期版本
+/// **没有发这个字段**，所以模型永远不知道能读写文件，也从不发 tool_calls
+/// —— 表现为「模型说自己没有文件访问能力」。这里补齐。
+struct LlmToolSpec {
+  /// 工具名，与 `LoopCallbacks::call_tool` 的第一个参数一致。
+  std::string name;
+  std::string description;
+  /// JSON Schema 对象（`{"type":"object","properties":{...},"required":[...]}`）。
+  Json parameters;
+};
+
+/// 一次补全请求。
+struct LlmRequest {
+  /// 形如 http://127.0.0.1:18080 或 https://api.example.com/v1 前缀均可。
+  std::string base_url;
+  /// 可为空（本地免 key 网关），非空时以 Bearer 形式发送。
+  std::string api_key;
+  std::string model;
+  std::vector<LlmMessage> messages;
+  /// false 时走一次性 JSON 响应（无 SSE）。
+  bool stream = true;
+  /// <=0 表示不发送该字段，交给服务端默认值。
+  int max_tokens = 8192;
+  /// 最大输出 token 的**字段名**：原版按 provider 二选一
+  /// （pi-ai/dist/api/openai-completions.js:594-602，字段名来自
+  /// compat.maxTokensField；判定在 detectCompat L1261-1268、L1278：
+  /// DeepSeek/Moonshot/chutes 等非标准网关用 "max_tokens"，
+  /// 标准 OpenAI 用 "max_completion_tokens"）。
+  /// 本内核**保守**取 "max_tokens"（老行为、也是 detectCompat 对
+  /// DeepSeek 这类网关的取值）；上游确知是标准 OpenAI 时再显式传
+  /// "max_completion_tokens"。空串按 "max_tokens" 处理。
+  std::string max_tokens_field = "max_tokens";
+
+  // ---- pi-ai compat 三态开关（openai-completions.js:1272-1354） ----
+  //
+  // 原版把「provider 兼容差异」收在一个 compat 对象里：显式 model.compat
+  // 优先，没有时由 detectCompat(provider, baseUrl) 自动判定（getCompat
+  // L1320-1354）。本内核还没有这一层，所以在这份请求结构上留三态：
+  //   -1 = 未配置 -> 按 detectCompat 的规则自动判定（见 openai.cc ResolveCompat）
+  //    0 = 明确关闭
+  //    1 = 明确开启
+  // 将来设置层接上 models.providers[*].compat 时，直接把 0/1 填进来即可，
+  // openai.cc 的请求体代码不用再动。
+
+  /// compat.requiresReasoningContentOnAssistantMessages
+  /// （L1057-1061）：为真时每条 assistant 都必须带 reasoning_content 字段，
+  /// 哪怕是空串。detectCompat 里它等价于 isDeepSeek（L1282），
+  /// DeepSeek V4 两个模型的元数据也显式开了（providers/data/deepseek.json）。
+  /// 不发会让服务端收不到思考链，多轮推理质量直接崩。
+  int compat_requires_reasoning_content = -1;
+
+  /// compat.requiresAssistantAfterToolResult（L911-915 合成 assistant
+  /// "I have processed the tool results."；L969 让空正文用 "" 而不是 null）。
+  /// detectCompat 默认 false（L1280），providers/data 里无模型开启。
+  int compat_requires_assistant_after_tool_result = -1;
+
+  /// compat.supportsStrictMode（convertTools L1160-1169：
+  /// `...(compat.supportsStrictMode !== false && { strict: strict ?? false })`）。
+  /// detectCompat 默认 false（L1302「OpenAI 兼容不等于支持 strict」），
+  /// 只有内置模型元数据显式开（deepseek/azure/openai/openrouter 等 24 个
+  /// provider 数据文件里有 supportsStrictMode:true）。
+  /// 开启时本内核恒发 `"strict": false`：原版 strict 为 true 的前提是工具带
+  /// constrainedSampling.type=="json_schema"（constrained-sampling.js:174-195），
+  /// 而本内核 LlmToolSpec 没有该字段，strict 恒为 undefined -> `?? false`。
+  int compat_supports_strict_mode = -1;
+  /// 可调用工具；为空时不发 `tools` 字段（但历史里有工具往来时原版会发
+  /// 空数组，见 openai.cc 的注释与 openai-completions.js:606-615）。
+  std::vector<LlmToolSpec> tools;
+  /// 思考等级：none / low / medium / high（已按模型能力上限裁剪）。
+  ///
+  /// 各协议的下发口径不同，逐条写清楚，避免日后靠猜字段名：
+  ///   * openai-chat      -> 顶层 `reasoning_effort: "low"|"medium"|"high"`；
+  ///                          none 时**不发**该字段（服务端默认即不思考）。
+  ///                          [推测] 这是 OpenAI 官方的命名，兼容网关多数认；
+  ///                          不认的网关会忽略未知字段，不会因此 400。
+  ///   * openai-responses -> 同 `reasoning_effort`，另按官方形状给
+  ///                          `reasoning: {effort: ...}`；[推测] 未实测端点。
+  ///   * anthropic        -> `thinking: {type:"enabled", budget_tokens:N}`，
+  ///                          N 由等级映射（low 1024 / medium 4096 / high 8192），
+  ///                          none 时不发；要求 max_tokens > budget_tokens，
+  ///                          发送处会把 max_tokens 顶上去。
+  std::string reasoning_effort = "none";
+  /// 关闭思考时用什么写法（设 `thinking_format == "deepseek"` 才生效）。
+  ///
+  /// 为什么需要这个：OpenAI 兼容网关后面挂 DeepSeek V4 这类模型时，
+  /// **不显式关它就会一直思考**（"按请求才思考"不成立），而 openai-chat 协议
+  /// 本身没有"关思考"的标准字段。桌面版用 compat.thinkingFormat:deepseek 表达
+  /// 这件事：off 发 `thinking:{type:"disabled"}`，其余档发 `{type:"enabled"}`。
+  /// 不设（空串）时保持原行为：none 不发任何字段，交给服务端默认。
+  std::string thinking_format;
+  /// 流式读的空闲上限：相邻两次收到数据之间的最大间隔（毫秒）。
+  ///
+  /// 原版口径：
+  ///   * 默认值 300000ms —— dsh-llm-pi-ai/src/config.ts:47
+  ///     DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000；
+  ///   * 逐 provider 可覆盖 —— 同文件 config.ts:373（schema 默认值）、
+  ///     :460-466（校验：必须是正有限数，**没有** 0=关闭 的哨兵；
+  ///     "zero is not a public disable-timeout sentinel" 另见
+  ///     dsh-timeout/src/index.ts:33-36 的 clampTimeout 注释）；
+  ///   * 语义是**空闲**而不是总时长 —— dsh-timeout/src/index.ts:123-128
+  ///     "The timer exists only while next() is outstanding"；
+  ///   * 到点映射成 LLM 失败码 TIMEOUT —— dsh-llm-pi-ai/src/adapter.ts:504-506，
+  ///     dsh-llm/src/error.ts:63。
+  ///
+  /// <=0 在本内核按「用上面默认 300000ms」处理（不提供关闭语义，与原版一致）。
+  /// 实现见 dsh/llm/stream_idle_timeout.h。
+  int idle_timeout_ms = 300000;
+
+  /// 用户自定义的额外请求头（来自设置 models.providers[*].headers 的多行文本）。
+  ///
+  /// 只增不覆盖：拼装请求时逐条追加到请求头块里，与内核自有头同名（大小写
+  /// 不敏感）的条目会被跳过；头名/头值里的 CR、LF 会被过滤掉（防头注入）。
+  /// 走 llm namespace 单网关（没有 models providers）时这里是空列表。
+  std::vector<std::pair<std::string, std::string>> extra_headers;
+};
+
+/// 一次模型调用的终止原因（原版 FinishReason 的三类成功取值）。
+///
+/// 原版依据（逐条实读）：
+///   * pi-ai 层先按 provider 的 finish_reason / stop_reason 归一成
+///     `stopReason`，取值只有四个："stop" / "length" / "toolUse" /
+///     "error"（另有 pending / aborted 两个中间态）：
+///       - openai-completions.js:1203-1225 mapStopReason：
+///           "stop"|"end"                      -> "stop"
+///           "length"                           -> "length"
+///           "function_call"|"tool_calls"      -> "toolUse"
+///           "content_filter"/"network_error"/未知 -> "error" + errorMessage
+///       - anthropic-messages.js:1331-1353 mapStopReason：
+///           "end_turn"/"pause_turn"/"stop_sequence" -> "stop"
+///           "max_tokens"                        -> "length"
+///           "tool_use"                          -> "toolUse"
+///           "refusal"/"sensitive"/未知         -> "error"
+///       - openai-responses-shared.js:687-714 mapStopReason（status 版）：
+///           "completed"/"in_progress"/"queued" -> "stop"
+///           "incomplete" + incomplete_details.reason=="max_output_tokens"
+///                                               -> "length"
+///           "incomplete" 其它原因 / "failed" / "cancelled" -> "error"
+///   * dsh-llm-pi-ai/src/stream.ts:103-135 再把 pi-ai 的 stopReason 翻成 harness 的
+///     FinishReason（dsh-llm/src/types.ts:163-172 FinishReasonMap）：
+///           "stop"    -> {kind:'stop'}
+///           "length"  -> {kind:'max-tokens'}
+///           "toolUse" -> {kind:'tool-calls'}
+///           "error"   -> {kind:'error', failure}（会被抛成 LlmError）
+///
+/// 也就是说：**"被 token 上限截断"在整条链上只有一个终态叫 max-tokens**，
+/// 它既不是成功也不是失败，必须由调用方显式处置。本内核此前把 finish_reason
+/// 只用来 flush 工具调用、取值直接丢弃（审计 A2 的 B7/D13），于是「截断但非空」
+/// 的模型输出与「正常结束」在链路里不可区分 —— 摘要被截断也照样当完整摘要写进
+/// 不可删的日志。这个枚举就是补上的那个通道。
+///
+/// 取值口径与本内核 Status 的分工：**错误态不进这个枚举**。
+/// 原版把 "error" 终态翻成 LlmError 抛出，本内核对应「Stream() 返回非 ok 的
+/// Status」，所以这里只保留三种成功态。
+enum class LlmFinishReason {
+  /// 没有收到终止原因（少数网关只发 [DONE]、或流被中途切断）。
+  /// 与 "stop" 严格区分：未知不等于正常结束。
+  kUnknown = 0,
+  /// 正常结束（原版 stop）。
+  kStop,
+  /// 命中 max_tokens / max_output_tokens 被截断（原版 max-tokens）。
+  kMaxTokens,
+  /// 模型要求调用工具（原版 tool-calls）。
+  kToolCalls,
+};
+
+/// 终止原因的稳定小写名（诊断/探针/日志用）："unknown" / "stop" /
+/// "max-tokens" / "tool-calls"，与原版 FinishReasonMap 的键逐字一致。
+const char* LlmFinishReasonName(LlmFinishReason reason);
+
+/// 一个增量片段。is_reasoning=true 表示这是思考，不得并入正文。
+///
+/// 本结构承载两类东西：
+///   1. **内容片段**：正文（is_reasoning=false 的 text）、思考（is_reasoning=true）、
+///      或一次性给全的工具调用；
+///   2. **终止帧**：`finish_reason != kUnknown`，且 text / tool_calls / signature
+///      全空。它总在同一路流的最后一个内容片段之后到达，给出这次调用「为什么停」。
+///      终止帧不产生任何内容 —— 消费方必须容忍它（按 text 为空、tool_calls 为空
+///      提前返回即可）。
+struct LlmDelta {
+  bool is_reasoning = false;
+  std::string text;
+  /// 本片携带的完整工具调用（累积完成后才填，非增量）。
+  std::vector<LlmToolCall> tool_calls;
+
+  /// 本片携带的思考块签名（仅 is_reasoning 时有意义）。
+  ///
+  /// 原版依据 pi-ai/dist/api/anthropic-messages.js：
+  ///   * 建块 :523-543 —— content_block_start 的 thinking 块带
+  ///     `thinkingSignature: event.content_block.signature ?? ""`；
+  ///   * 签名增量 :599-606 —— content_block_delta 的 signature_delta 事件把
+  ///     `event.delta.signature` **累加**进 block.thinkingSignature（无 text 输出，
+  ///     原版也只在这里更新块状态、不推 stream 事件）；
+  ///   * 回传 :1162-1167 —— 有签名发 {type:"thinking", thinking, signature}，
+  ///     无签名才降级成 text 块（:1150-1160）。
+  ///
+  /// 因此签名是**块级状态**而不是「一段正文」：本内核的 LlmDelta 是「一段文本 +
+  /// 元信息」的形状，所以这里把它当作「本片带的签名片段」——适配层原样传，
+  /// 上层按到达顺序**追加**（与 :603-604 的 += 同语义）。空串＝本片没有签名。
+  ///
+  /// 为什么不能让上层按 text 里找：签名与思考正文是两个独立 delta 类型，
+  /// 交错到达，且签名本身是 base64 文本，混进正文就是把它当可见回复回放。
+  ///
+  /// 注意**不要**把这个字段当 OpenAI 的 reasoning_content / Gemini 的
+  /// thought_signature 用：前者是明文推理正文（无签名语义），后者按原版
+  /// openai-completions.js:1040-1050 落在 **tool-call 块**的
+  /// `extra_content.google.thought_signature` 上，与 thinking 块无关。
+  std::string signature;
+
+  /// 本片是否为**终止帧**：非 kUnknown 时表示这一片不带内容，只带
+  /// 「这次调用为何停下」。它在一路流的最后一个内容片段之后到达。
+  ///
+  /// 为什么用一个额外的片段而不是改 Stream() 的函数签名：
+  ///   * 三条协议（openai-chat / openai-responses / anthropic）的完成事件形状完全不同
+  ///     （finish_reason / response.incomplete+incomplete_details / message_delta.stop_reason），
+  ///     改签名要同时改三个实现与所有调用方；而片段是三路已有的共同语言；
+  ///   * 本实现不拒绝不支持该字段的接线层（返回空 Status、不读它），
+  ///     所以新增片段是**向后兼容**的靠边变更；
+  ///   * 正文与工具调用都闭口的语义不变：终止帧不改变任何已发送内容。
+  LlmFinishReason finish_reason = LlmFinishReason::kUnknown;
+};
+
+/// usage 的归一化视图；缺失字段保持 0。
+struct LlmUsage {
+  std::int64_t prompt_tokens = 0;
+  std::int64_t completion_tokens = 0;
+  std::int64_t total_tokens = 0;
+  /// prompt_tokens_details.cached_tokens 是否存在。
+  bool has_cached_tokens = false;
+  std::int64_t cached_tokens = 0;
+};
+
+/// 从原始 usage JSON 取出各计数字段（不存在时返回全 0）。
+LlmUsage ParseUsage(const Json& usage);
+
+class OpenAiClient final {
+ public:
+  /// 正文/思考增量回调；返回非空 Status 立即中止流并把它原样返回。
+  using DeltaCallback = std::function<Status(const LlmDelta&)>;
+  /// usage 回调（原始 JSON，字段名见 WIRE 约定）；可为空。
+  using UsageCallback = std::function<Status(const Json&)>;
+
+  /// 发起一次请求并消费响应。
+  /// @returns 成功表示流正常结束；失败时 code 见 .cc 注释（kTransport 可重试）。
+  Status Stream(const LlmRequest& req, DeltaCallback on_delta,
+                UsageCallback on_usage = nullptr);
+
+  /// OpenAI Responses API（POST {base_url}/v1/responses）。
+  ///
+  /// 与 Stream 的差别只在报文形状与流式事件：
+  ///   * 请求体用 `input` 而不是 `messages`，system 提到顶层 `instructions`；
+  ///   * tools 是扁平形状 `{type:"function", name, description, parameters}`；
+  ///   * 流式事件是 `response.output_text.delta` / `response.output_text.done` /
+  ///     `response.output_item.added`（item.type=="function_call"）/
+  ///     `response.completed`，出现 `{"type":"error"}` 即报错。
+  ///
+  /// 未对真实 Responses 端点验证：字段名取自公开规范，但本仓库没有可用的
+  /// Responses 端点做端到端对拍。tool 消息/工具调用回传那一小段（function_call、
+  /// function_call_output）尤其属于“按规范写、未实测”的部分。
+  Status StreamResponses(const LlmRequest& req, DeltaCallback on_delta,
+                         UsageCallback on_usage = nullptr);
+};
+
+/// 用户自定义请求头：解析设置里的多行 "Name: Value" 文本，并把它拼进请求头块。
+///
+/// 为什么放在头文件、用 inline 纯函数实现：openai.cc 与 anthropic.cc 各有一套
+/// 独立的请求头拼装（一个 BuildRequestHead、一个内联 wire 串），两处必须严格
+/// 同口径；复制两份实现迟早在某一条规则上漂移（例如一处过滤 CR、一处不过滤），
+/// 那正好是安全边界。这里只依赖标准库，任何调用方都能直接用，也便于单测。
+namespace llm_headers {
+
+/// 去掉两侧的空格与制表符（不处理换行：换行属于切行阶段的活）。
+inline std::string_view TrimSpaces(std::string_view s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+  return s;
+}
+
+/// 过滤 CR / LF / NUL：在第一个出现处截断，后面的字节整体丢弃。
+///
+/// 只截断、不保留残余是刻意的：一个值只要能跨过换行，它就能凭空多出一行
+/// 请求头（头注入）；而那半截残余通常也不是用户真正想要的值。
+inline std::string SanitizeHeaderToken(std::string_view text) {
+  std::size_t cut = text.size();
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    const char c = text[i];
+    if (c == '\r' || c == '\n' || c == '\0') {
+      cut = i;
+      break;
+    }
+  }
+  return std::string(text.substr(0, cut));
+}
+
+/// 头名必须是 RFC 9110 的 token：出现空格、冒号或其他控制字符的行整行丢弃。
+///
+/// 为什么不做「尽力修正」：名字非法时各网关的解析口径会分叉，与其猜，不如
+/// 让它明确失效 —— 用户还能在设置页看到自己写的原文并改掉。
+inline bool IsValidHeaderName(std::string_view name) {
+  if (name.empty()) return false;
+  for (const char raw : name) {
+    const unsigned char c = static_cast<unsigned char>(raw);
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) continue;
+    if (c >= '0' && c <= '9') continue;
+    switch (c) {
+      case '!':
+      case '#':
+      case '$':
+      case '%':
+      case '&':
+      case '\'':
+      case '*':
+      case '+':
+      case '-':
+      case '.':
+      case '^':
+      case '_':
+      case '`':
+      case '|':
+      case '~':
+        continue;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
+/// 头名大小写不敏感比较（HTTP 头名本来就不区分大小写）。
+inline bool SameHeaderName(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    char x = a[i];
+    char y = b[i];
+    if (x >= 'A' && x <= 'Z') x = static_cast<char>(x - 'A' + 'a');
+    if (y >= 'A' && y <= 'Z') y = static_cast<char>(y - 'A' + 'a');
+    if (x != y) return false;
+  }
+  return true;
+}
+
+/// 把多行 "Name: Value" 文本解析成 (name, value) 列表。
+///
+/// 规则（与设置页 description 里的说明必须逐条一致）：
+///   * 按 CR / LF 切行（\r\n、单个 \n、单个 \r 都认）；
+///   * 跳过空行，以及 trim 后以 '#' 开头的注释行；
+///   * 每行在**第一个** ':' 处一分为二（值里可以再出现冒号，例如 URL）；
+///   * 名字与值两侧的空白（空格/制表符）都 trim；
+///   * 名字为空或不是合法 token（含空格/冒号/控制字符）的行整行丢弃；
+///   * 名字/值里出现 CR、LF、NUL 时在第一个出现处截断（防头注入）。
+inline std::vector<std::pair<std::string, std::string>> ParseHeaderLines(
+    std::string_view text) {
+  std::vector<std::pair<std::string, std::string>> out;
+  std::string_view rest = text;
+  while (!rest.empty()) {
+    const std::size_t nl = rest.find_first_of("\r\n");
+    const std::string_view line =
+        nl == std::string_view::npos ? rest : rest.substr(0, nl);
+    if (nl == std::string_view::npos) {
+      rest = std::string_view();
+    } else {
+      rest.remove_prefix(nl + 1);
+      // "\r\n" 是两个字节：吃掉第二个字节，别把一条换行算成两条。
+      if (!rest.empty() && (rest.front() == '\n' || rest.front() == '\r')) {
+        rest.remove_prefix(1);
+      }
+    }
+    const std::string_view trimmed = TrimSpaces(line);
+    if (trimmed.empty() || trimmed.front() == '#') continue;
+    const std::size_t colon = trimmed.find(':');
+    if (colon == std::string_view::npos) continue;  // 没有冒号的行不是头，忽略
+    const std::string name =
+        SanitizeHeaderToken(TrimSpaces(trimmed.substr(0, colon)));
+    if (!IsValidHeaderName(name)) continue;
+    const std::string value =
+        SanitizeHeaderToken(TrimSpaces(trimmed.substr(colon + 1)));
+    out.emplace_back(name, value);
+  }
+  return out;
+}
+
+/// 内核在所有协议下都会自己发的头：用户条目与它们同名（大小写不敏感）一律跳过。
+///
+/// Host/Content-Length 被改会让请求直接坏掉；Authorization 被覆盖等于丢凭据；
+/// Connection/Accept/Content-Type/User-Agent 由内核按协议自己决定。
+inline const std::vector<std::string_view>& CommonReservedHeaderNames() {
+  static const std::vector<std::string_view> kReserved = {
+      "Host", "Content-Type", "Content-Length", "Connection", "User-Agent",
+      "Authorization", "Accept",
+  };
+  return kReserved;
+}
+
+/// 把 extra_headers 逐条追加进请求头块（头块尚未收尾，末尾还没加空行）。
+///
+/// @param head     已有请求头文本（内核自有头，行尾带 CRLF）。
+/// @param extra    解析好的 (name, value) 列表。
+/// @param reserved 内核自己会发的头名；命中的（大小写不敏感）直接跳过 ——
+///                 用户可以补头，但不能改内核的 Host/Content-Length 这类
+///                 一旦被覆盖就直接坏请求的头。
+/// @returns 实际追加的行数（诊断/单测用）。
+inline std::size_t AppendExtraHeaders(
+    std::string* head,
+    const std::vector<std::pair<std::string, std::string>>& extra,
+    const std::vector<std::string_view>& reserved) {
+  if (head == nullptr) return 0;
+  std::size_t appended = 0;
+  for (const auto& item : extra) {
+    const std::string name = SanitizeHeaderToken(TrimSpaces(item.first));
+    if (!IsValidHeaderName(name)) continue;
+    bool blocked = false;
+    for (const std::string_view reserved_name : reserved) {
+      if (SameHeaderName(name, reserved_name)) {
+        blocked = true;
+        break;
+      }
+    }
+    if (blocked) continue;
+    const std::string value = SanitizeHeaderToken(TrimSpaces(item.second));
+    *head += name;
+    *head += ": ";
+    *head += value;
+    *head += "\r\n";
+    ++appended;
+  }
+  return appended;
+}
+
+}  // namespace llm_headers
+
+}  // namespace dsh

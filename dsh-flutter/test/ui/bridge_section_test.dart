@@ -1,0 +1,685 @@
+import 'package:dsh_flutter/dsh/client.dart';
+import 'package:dsh_flutter/dsh/theme.dart';
+import 'package:dsh_flutter/ui/settings/bridge_section.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+
+/// 「电脑连接」section 的 widget 证据。
+///
+/// 为什么用假 DshClient：bridge/status 与 bridge/probe 是内核端点，
+/// widget test 里没有真内核；这里按 `Engine::BridgeStatus` /
+/// `Engine::BridgeProbe`（dsh-core-cpp/src/core/engine.cc）的输出形状造 JSON，
+/// 覆盖「三条状态文案 + 自检的 ok:false 带 code + ok:true」这几种真实分支。
+///
+/// 关键语义（必须在界面上看得见）：
+/// - paired 由内核按 host+device_id+ticket 判定，界面只渲染，不自己算；
+/// - bridge/probe 的业务失败是 200 + ok:false（不抛异常），
+///   所以 `unauthenticated` 这种 code 必须出现在屏幕上，而不是只写「失败」。
+class _FakeClient extends DshClient {
+  _FakeClient(this.responses) : super(baseUrl: 'http://127.0.0.1:1');
+
+  /// endpoint -> 返回的 result.value。
+  final Map<String, Map<String, dynamic>> responses;
+
+  /// 调用记录：断言端点与 patch 用。
+  final List<(String, Map<String, dynamic>)> calls =
+      <(String, Map<String, dynamic>)>[];
+
+  @override
+  Future<Map<String, dynamic>> rpc(
+    String endpoint,
+    Map<String, dynamic> args,
+  ) async {
+    calls.add((endpoint, args));
+    final Map<String, dynamic>? v = responses[endpoint];
+    if (v == null) throw StateError('mock 里没有安排 $endpoint');
+    return v;
+  }
+
+  /// 某个端点被调用了几次。
+  int countOf(String endpoint) =>
+      calls.where((c) => c.$1 == endpoint).length;
+}
+
+/// bridge namespace 的 describe 视图：schema 里带 description（界面优先读它），
+/// value 是「已配好 host/port，但没 ticket」的中间态。
+Map<String, dynamic> _describe() => <String, dynamic>{
+  'namespaces': <Object?>[
+    <String, dynamic>{
+      'ns': 'bridge',
+      'revision': 7,
+      'writable': true,
+      'schema': <String, dynamic>{
+        'type': 'object',
+        'dict': <String, dynamic>{
+          'host': <String, dynamic>{
+            'type': 'string',
+            'description': '电脑侧局域网 IP（schema 文案）',
+          },
+          'port': <String, dynamic>{
+            'type': 'string',
+            'description': '桥接端口（schema 文案）',
+          },
+          'device_id': <String, dynamic>{
+            'type': 'string',
+            'description': '配对设备 id（schema 文案）',
+          },
+          'ticket': <String, dynamic>{
+            'type': 'string',
+            'description': '桥接 ticket（schema 文案）',
+          },
+          // 故意不给 ca_file / server_name 的 description：
+          // 这两行必须回落到本文件的兜底文案（读 schema 失败不是空白）。
+        },
+      },
+      'value': <String, dynamic>{
+        'host': '192.168.1.114',
+        'port': '',
+        'device_id': 'phone-a1',
+        'ticket': '',
+        'ca_file': '',
+        'server_name': '',
+      },
+      'user': <String, dynamic>{'host': '192.168.1.114'},
+    },
+  ],
+};
+
+/// settings/update 成功后的命名空间视图（SettingsData 会拿它替换本地视图）。
+/// revision 从 7 涨到 8，正好证明「写回真的带 expectedRevision」。
+Map<String, dynamic> _updated() => <String, dynamic>{
+  'ns': 'bridge',
+  'revision': 8,
+  'writable': true,
+  'schema': <String, dynamic>{
+    'type': 'object',
+    'dict': <String, dynamic>{
+      'host': <String, dynamic>{'type': 'string', 'description': '电脑侧局域网 IP'},
+    },
+  },
+  'value': <String, dynamic>{'host': '10.0.0.2'},
+  'user': <String, dynamic>{'host': '10.0.0.2'},
+};
+
+/// settings/update 写回 ticket 后的命名空间视图。
+///
+/// 单独造一份而不是复用 [_updated]：写回 ticket 的断言要看 value.ticket，
+/// 复用那份 host 视图会让「票真的落到设置层了吗」这个断言变得可疑。
+Map<String, dynamic> _updatedTicket(String ticket) => <String, dynamic>{
+  'ns': 'bridge',
+  'revision': 8,
+  'writable': true,
+  'schema': <String, dynamic>{
+    'type': 'object',
+    'dict': <String, dynamic>{
+      'ticket': <String, dynamic>{'type': 'string', 'description': '桥接 ticket'},
+    },
+  },
+  'value': <String, dynamic>{
+    'host': '192.168.1.114',
+    'port': '',
+    'device_id': 'phone-a1',
+    'ticket': ticket,
+    'ca_file': '',
+    'server_name': '',
+  },
+  'user': <String, dynamic>{'host': '192.168.1.114'},
+};
+
+Map<String, dynamic> _status({
+  required bool connected,
+  required bool paired,
+  String lastError = '',
+  int port = 53900,
+}) =>
+    <String, dynamic>{
+      'connected': connected,
+      'host': '192.168.1.114',
+      'port': port,
+      'deviceId': paired ? 'phone-a1' : '',
+      'paired': paired,
+      'lastError': lastError,
+    };
+
+/// 把异步回调（rpc -> setState -> SnackBar）推到稳定：
+/// 假 rpc 是同步完成，但 SnackBar 有入场动画，多推几次即可。
+Future<void> _settle(WidgetTester tester) async {
+  for (var i = 0; i < 6; i++) {
+    await tester.pump(const Duration(milliseconds: 50));
+  }
+}
+
+/// 第 index 个输入框的当前内容（字段顺序与 _fields 一致：
+/// 0 host / 1 port / 2 device_id / 3 ticket / 4 ca_file / 5 server_name）。
+String _fieldValue(WidgetTester tester, int index) {
+  final EditableText w = tester.widgetList<EditableText>(
+    find.byType(EditableText),
+  ).elementAt(index);
+  return w.controller.text;
+}
+
+/// 页面上可读文本（Text + 输入框里已有的内容）。
+String _texts(WidgetTester tester) {
+  final parts = <String>[
+    for (final Text w in tester.widgetList<Text>(find.byType(Text)))
+      w.data ?? w.textSpan?.toPlainText() ?? '',
+    for (final EditableText w in tester.widgetList<EditableText>(
+      find.byType(EditableText),
+    ))
+      w.controller.text,
+  ];
+  return parts.join('\n');
+}
+
+Future<_FakeClient> _pump(
+  WidgetTester tester, {
+  required Map<String, Map<String, dynamic>> responses,
+}) async {
+  // 六个输入行 + 状态 + 端口 + 凭据 + 配对/换票/自检/重新配对 是竖排长列表；
+  // 默认 800×600 会让底部的行不被 ListView 构建，断言就找不到它们。
+  // 新增四行后总高约 1600，这里给到 2400 一次留够。
+  tester.view.physicalSize = const Size(900, 2400);
+  tester.view.devicePixelRatio = 1.0;
+  addTearDown(tester.view.resetPhysicalSize);
+  addTearDown(tester.view.resetDevicePixelRatio);
+
+  final fake = _FakeClient(<String, Map<String, dynamic>>{
+    'settings/describe': _describe(),
+    ...responses,
+  });
+  // Scaffold 提供 Material 祖先：SettingsTextField 里是真 TextField，
+  // 没有 Material 会直接断言失败（真机上由 App 的 Scaffold 承担）。
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        body: Builder(
+          builder: (BuildContext ctx) => BridgeSection(
+            pal: DshPalette.of(ctx),
+            client: fake,
+          ),
+        ),
+      ),
+    ),
+  );
+  // initState 里两条异步：settings/describe 与 bridge/status。
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 16));
+  return fake;
+}
+
+void main() {
+  testWidgets('六个桥接字段都渲染（标题 + schema 描述/兜底描述）', (
+    WidgetTester tester,
+  ) async {
+    await _pump(tester, responses: <String, Map<String, dynamic>>{
+      'bridge/status': _status(connected: false, paired: false),
+    });
+
+    expect(find.byType(TextField), findsNWidgets(6));
+
+    final String text = _texts(tester);
+    for (final String title in <String>[
+      '电脑 IP',
+      '端口',
+      '设备 id',
+      'ticket',
+      '钉住的 CA 文件',
+      'TLS 主机名校验名',
+    ]) {
+      expect(text.contains(title), isTrue, reason: '缺少字段行：$title');
+    }
+
+    // schema 里有 description 的行优先用 schema 文案。
+    expect(text.contains('电脑侧局域网 IP（schema 文案）'), isTrue);
+    // schema 里没给的两行回落到兜底文案（不是空白，也不是原样 key）。
+    expect(text.contains('钉住的自签 CA 文件（PEM 路径）'), isTrue);
+    expect(text.contains('TLS 主机名校验名：host 填 IP 时必须填'), isTrue);
+
+    // 初始值来自 settings/describe（读 controller 而不是 find.text：
+    // 输入框里的文字同时会被 hint 渲染层命中，按文本找会数出两个）。
+    final List<String> values = <String>[
+      for (final EditableText w in tester.widgetList<EditableText>(
+        find.byType(EditableText),
+      ))
+        w.controller.text,
+    ];
+    expect(values.contains('192.168.1.114'), isTrue);
+    expect(values.contains('phone-a1'), isTrue);
+
+    // ticket 不隐藏：能直接读到 controller 的明文（要能核对）。
+    final Finder ticketField = find.byWidgetPredicate(
+      (Widget w) => w is EditableText && w.obscureText == false,
+    );
+    expect(ticketField, findsWidgets);
+  });
+
+  testWidgets('status 未连接未配对时显示未连接类文案', (
+    WidgetTester tester,
+  ) async {
+    await _pump(tester, responses: <String, Map<String, dynamic>>{
+      'bridge/status': _status(connected: false, paired: false),
+      'bridge/probe': <String, dynamic>{'ok': false, 'error': '还没有配置'},
+    });
+
+    final String text = _texts(tester);
+    expect(text.contains('连接：未连接'), isTrue);
+    expect(text.contains('配对：未配对'), isTrue);
+    expect(text.contains('最近错误：无'), isTrue);
+    // 端口行显示内核给的默认端口。
+    expect(find.text('53900'), findsOneWidget);
+  });
+
+  testWidgets('status 已连接已配对时显示已连接', (WidgetTester tester) async {
+    await _pump(tester, responses: <String, Map<String, dynamic>>{
+      'bridge/status': _status(connected: true, paired: true, port: 5555),
+    });
+
+    final String text = _texts(tester);
+    expect(text.contains('连接：已连接'), isTrue);
+    expect(text.contains('配对：已配对'), isTrue);
+    // 端口行随状况变：不是写死的 53900。
+    expect(find.text('5555'), findsOneWidget);
+  });
+
+  testWidgets('probe 返回 ok:false / code=unauthenticated 时把 code 显示出来', (
+    WidgetTester tester,
+  ) async {
+    await _pump(tester, responses: <String, Map<String, dynamic>>{
+      'bridge/status': _status(connected: false, paired: false),
+      // 业务失败：200 + ok:false，不抛异常。形状取自 Engine::BridgeProbe。
+      'bridge/probe': <String, dynamic>{
+        'ok': false,
+        'error': <String, dynamic>{
+          'code': 'unauthenticated',
+          'message': 'bridge: 对端拒绝：ticket 无效或已过期',
+        },
+      },
+    });
+
+    expect(find.text('开始自检'), findsOneWidget);
+    await tester.tap(find.text('开始自检'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
+
+    final String text = _texts(tester);
+    expect(text.contains('自检未通过'), isTrue);
+    // 关键断言：不是只显示「失败」，而是把 code 原文摊开。
+    expect(text.contains('unauthenticated'), isTrue);
+    expect(text.contains('ticket 无效或已过期'), isTrue);
+  });
+
+  testWidgets('probe 返回 ok:true / endpoints 时显示自检成功', (
+    WidgetTester tester,
+  ) async {
+    await _pump(tester, responses: <String, Map<String, dynamic>>{
+      'bridge/status': _status(connected: true, paired: true),
+      'bridge/probe': <String, dynamic>{
+        'ok': true,
+        'endpoints': <String, dynamic>{
+          'sessions': <Object?>[
+            <String, dynamic>{'id': 's-1', 'title': '手机上的会话'},
+          ],
+        },
+      },
+    });
+
+    await tester.tap(find.text('开始自检'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
+
+    final String text = _texts(tester);
+    expect(text.contains('自检通过'), isTrue);
+    // endpoints 原样展示（JSON），不是只报一句「成功」。
+    expect(text.contains('sessions'), isTrue);
+    expect(text.contains('s-1'), isTrue);
+    // 请求完成后按钮恢复可点。
+    expect(find.text('开始自检'), findsOneWidget);
+  });
+
+  testWidgets('输入只在提交时写回一次（不逐字发 settings/update）', (
+    WidgetTester tester,
+  ) async {
+    final fake = await _pump(tester, responses: <String, Map<String, dynamic>>{
+      'bridge/status': _status(connected: false, paired: false),
+      'settings/update': _updated(),
+    });
+
+    // 每敲一个字都不该触发 CAS 写。
+    await tester.enterText(find.byType(TextField).first, '10.0.0.2');
+    await tester.pump();
+    expect(fake.countOf('settings/update'), 0);
+
+    // 回车/失焦才写回。
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
+
+    expect(fake.countOf('settings/update'), 1);
+    final (String endpoint, Map<String, dynamic> args) =
+        fake.calls.firstWhere((c) => c.$1 == 'settings/update');
+    expect(endpoint, 'settings/update');
+    expect(args['ns'], 'bridge');
+    expect((args['patch'] as Map)['host'], '10.0.0.2');
+    expect(args['expectedRevision'], 7);
+  });
+
+  testWidgets('失焦也会写回（不丢编辑），且重复提交不重复写', (
+    WidgetTester tester,
+  ) async {
+    final fake = await _pump(tester, responses: <String, Map<String, dynamic>>{
+      'bridge/status': _status(connected: false, paired: false),
+      'settings/update': _updated(),
+    });
+
+    await tester.enterText(find.byType(TextField).first, '10.0.0.2');
+    await tester.pump();
+
+    // 把焦点移到第二个输入框（ticket/端口之类的另一行）：
+    // 第一个框失焦，这次编辑必须落盘。
+    await tester.tap(find.byType(TextField).at(1));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
+
+    expect(fake.countOf('settings/update'), 1);
+
+    // 再点回去、不改内容、再失焦：值没变，不该再写一次 CAS。
+    await tester.tap(find.byType(TextField).first);
+    await tester.pump();
+    await tester.tap(find.byType(TextField).at(1));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(fake.countOf('settings/update'), 1);
+  });
+
+  // ---------------------------------------------------- 配对 / 换票 / 重新配对
+  //
+  // 三个端点都是「200 + ok:false 不抛」的形态，所以成功与失败两条路都得走一遍：
+  // 界面上的最低要求是 code 能看见、票能看见、危险动作取消时不发请求。
+
+  testWidgets('配对 / 换票 / 重新配对 三个入口都渲染', (
+    WidgetTester tester,
+  ) async {
+    await _pump(tester, responses: <String, Map<String, dynamic>>{
+      'bridge/status': _status(connected: false, paired: false),
+    });
+
+    expect(
+      find.byKey(const ValueKey<String>('bridge-pair-button')),
+      findsOneWidget,
+      reason: '缺少「配对」按钮',
+    );
+    expect(
+      find.byKey(const ValueKey<String>('bridge-ticket-button')),
+      findsOneWidget,
+      reason: '缺少「换票」按钮',
+    );
+    expect(
+      find.byKey(const ValueKey<String>('bridge-rekey-button')),
+      findsOneWidget,
+      reason: '缺少「重新配对」按钮',
+    );
+
+    // 行标题也在：三行各自说明了它调哪个端点。
+    final String text = _texts(tester);
+    expect(text.contains('调用 bridge/pair'), isTrue);
+    expect(text.contains('调用 bridge/ticket'), isTrue);
+    expect(text.contains('调用 bridge/rekey'), isTrue);
+  });
+
+  testWidgets('配对 ok:true：SnackBar 带 deviceId，ticket 输入框被更新', (
+    WidgetTester tester,
+  ) async {
+    final _FakeClient fake = await _pump(
+      tester,
+      responses: <String, Map<String, dynamic>>{
+        'bridge/status': _status(connected: false, paired: false),
+        'bridge/pair': <String, dynamic>{
+          'ok': true,
+          'deviceId': 'phone-abc',
+          'publicKey': 'cHVi',
+          'ticket': 'tk-new-1',
+          'expiresAt': DateTime.now().millisecondsSinceEpoch + 15 * 60 * 1000,
+          'generatedKey': true,
+        },
+        'settings/update': _updatedTicket('tk-new-1'),
+      },
+    );
+
+    await tester.tap(
+      find.byKey(const ValueKey<String>('bridge-pair-button')),
+    );
+    await _settle(tester);
+
+    expect(fake.countOf('bridge/pair'), 1);
+    // SnackBar 里是真实 deviceId，不是「配对成功」这种空话。
+    expect(_texts(tester).contains('phone-abc'), isTrue);
+    // 票必须摊到用户能看见的地方：ticket 输入框（第 4 个字段，索引 3）。
+    expect(_fieldValue(tester, 3), 'tk-new-1');
+    // 新票也写回了设置层（写回的是给人看的镜像，不是内核权威源）。
+    final (String, Map<String, dynamic>) save =
+        fake.calls.firstWhere((c) => c.$1 == 'settings/update');
+    expect((save.$2['patch'] as Map)['ticket'], 'tk-new-1');
+  });
+
+  testWidgets('配对 ok:false / pairing-disabled：SnackBar 摊出 code 原文', (
+    WidgetTester tester,
+  ) async {
+    await _pump(tester, responses: <String, Map<String, dynamic>>{
+      'bridge/status': _status(connected: false, paired: false),
+      'bridge/pair': <String, dynamic>{
+        'ok': false,
+        'error': <String, dynamic>{
+          'code': 'pairing-disabled',
+          'message': '电脑侧关闭了配对',
+        },
+      },
+    });
+
+    await tester.tap(
+      find.byKey(const ValueKey<String>('bridge-pair-button')),
+    );
+    await _settle(tester);
+
+    final String text = _texts(tester);
+    // 关键断言：不是只写「失败」，pairing-disabled 必须在屏幕上。
+    expect(text.contains('pairing-disabled'), isTrue);
+    expect(text.contains('电脑侧关闭了配对'), isTrue);
+    // 失败时不该改 ticket 输入框（没有新票可填）。
+    expect(_fieldValue(tester, 3), isEmpty);
+  });
+
+  testWidgets('换票 reused:true：文案含「仍有效」与剩余分钟', (
+    WidgetTester tester,
+  ) async {
+    final int expiresAt =
+        DateTime.now().millisecondsSinceEpoch + 10 * 60 * 1000;
+    final _FakeClient fake = await _pump(
+      tester,
+      responses: <String, Map<String, dynamic>>{
+        'bridge/status': _status(connected: true, paired: true),
+        'bridge/ticket': <String, dynamic>{
+          'ok': true,
+          'ticket': 'tk-keep',
+          'expiresAt': expiresAt,
+          'deviceId': 'phone-a1',
+          'reused': true,
+        },
+        'settings/update': _updatedTicket('tk-keep'),
+      },
+    );
+
+    await tester.tap(
+      find.byKey(const ValueKey<String>('bridge-ticket-button')),
+    );
+    await _settle(tester);
+
+    expect(fake.countOf('bridge/ticket'), 1);
+    final String text = _texts(tester);
+    expect(text.contains('仍有效'), isTrue);
+    // 剩余分钟按 expiresAt - now 向上取整：10 分钟的票就是 10。
+    expect(text.contains('还剩 10 分钟'), isTrue);
+    expect(_fieldValue(tester, 3), 'tk-keep');
+  });
+
+  testWidgets('换票 reused:false：文案是「已换新票」', (
+    WidgetTester tester,
+  ) async {
+    await _pump(tester, responses: <String, Map<String, dynamic>>{
+      'bridge/status': _status(connected: true, paired: true),
+      'bridge/ticket': <String, dynamic>{
+        'ok': true,
+        'ticket': 'tk-fresh',
+        'expiresAt': DateTime.now().millisecondsSinceEpoch + 15 * 60 * 1000,
+        'deviceId': 'phone-a1',
+        'reused': false,
+      },
+      'settings/update': _updatedTicket('tk-fresh'),
+    });
+
+    await tester.tap(
+      find.byKey(const ValueKey<String>('bridge-ticket-button')),
+    );
+    await _settle(tester);
+
+    expect(_texts(tester).contains('已换新票'), isTrue);
+    expect(_fieldValue(tester, 3), 'tk-fresh');
+  });
+
+  testWidgets('换票 ok:false / not-paired：提示先点「配对」', (
+    WidgetTester tester,
+  ) async {
+    await _pump(tester, responses: <String, Map<String, dynamic>>{
+      'bridge/status': _status(connected: false, paired: false),
+      'bridge/ticket': <String, dynamic>{
+        'ok': false,
+        'error': <String, dynamic>{
+          'code': 'not-paired',
+          'message': '本机还没有设备身份：先调 bridge/pair 完成配对',
+        },
+      },
+    });
+
+    await tester.tap(
+      find.byKey(const ValueKey<String>('bridge-ticket-button')),
+    );
+    await _settle(tester);
+
+    // 内核的原始 message 教用户去调 RPC；界面必须把它翻译成点哪个按钮。
+    expect(_texts(tester).contains('还没配对'), isTrue);
+    expect(_texts(tester).contains('先点「配对」'), isTrue);
+  });
+
+  testWidgets('重新配对：先弹确认框，取消时一次 bridge/rekey 都不发', (
+    WidgetTester tester,
+  ) async {
+    final _FakeClient fake = await _pump(
+      tester,
+      responses: <String, Map<String, dynamic>>{
+        'bridge/status': _status(connected: true, paired: true),
+        'bridge/rekey': <String, dynamic>{'ok': true, 'cleared': true},
+      },
+    );
+
+    await tester.tap(
+      find.byKey(const ValueKey<String>('bridge-rekey-button')),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    // 确认框必须出现，且说明后果（清本地身份 / 要用「配对」重新登记）。
+    expect(find.byType(AlertDialog), findsOneWidget);
+    final String dialog = _texts(tester);
+    expect(dialog.contains('设备身份'), isTrue);
+    expect(dialog.contains('重新登记'), isTrue);
+
+    // 取消：不发请求。
+    await tester.tap(find.text('取消'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(fake.countOf('bridge/rekey'), 0);
+    expect(find.byType(AlertDialog), findsNothing);
+  });
+
+  testWidgets('「凭据」行未配对时显示未配对，且进页面不发 bridge/ticket', (
+    WidgetTester tester,
+  ) async {
+    final _FakeClient fake = await _pump(
+      tester,
+      responses: <String, Map<String, dynamic>>{
+        'bridge/status': _status(connected: false, paired: false),
+      },
+    );
+
+    final String text = _texts(tester);
+    expect(text.contains('凭据'), isTrue);
+    expect(text.contains('未配对'), isTrue);
+    // 关键：这一行是只读展示，进页面不该自动换票（那会替用户悄悄续期凭据）。
+    expect(fake.countOf('bridge/ticket'), 0);
+  });
+
+  testWidgets('「凭据」行在换票成功后显示「票有效至」与剩余分钟', (
+    WidgetTester tester,
+  ) async {
+    final int expiresAt =
+        DateTime.now().millisecondsSinceEpoch + 10 * 60 * 1000;
+    await _pump(tester, responses: <String, Map<String, dynamic>>{
+      'bridge/status': _status(connected: true, paired: true),
+      'bridge/ticket': <String, dynamic>{
+        'ok': true,
+        'ticket': 'tk-view',
+        'expiresAt': expiresAt,
+        'deviceId': 'phone-a1',
+        'reused': true,
+      },
+      'settings/update': _updatedTicket('tk-view'),
+    });
+
+    await tester.tap(
+      find.byKey(const ValueKey<String>('bridge-ticket-button')),
+    );
+    await _settle(tester);
+
+    final String text = _texts(tester);
+    expect(text.contains('票有效至'), isTrue);
+    expect(text.contains('还剩 10 分钟'), isTrue);
+  });
+
+  testWidgets('重新配对：确认后调用一次，并清空 ticket 输入框', (
+    WidgetTester tester,
+  ) async {
+    final _FakeClient fake = await _pump(
+      tester,
+      responses: <String, Map<String, dynamic>>{
+        'bridge/status': _status(connected: true, paired: true),
+        'bridge/rekey': <String, dynamic>{'ok': true, 'cleared': true},
+        'settings/update': _updatedTicket(''),
+      },
+    );
+
+    // 先让 ticket 框里有一张旧票，才能证明确认后被清空。
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
+    final TextEditingController ctl =
+        tester.widget<EditableText>(
+          find.byType(EditableText).at(3),
+        ).controller;
+    ctl.text = 'tk-old';
+    await tester.pump();
+
+    await tester.tap(
+      find.byKey(const ValueKey<String>('bridge-rekey-button')),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byType(AlertDialog), findsOneWidget);
+
+    await tester.tap(find.text('确认清除'));
+    await tester.pump();
+    await _settle(tester);
+
+    expect(fake.countOf('bridge/rekey'), 1);
+    expect(_texts(tester).contains('已清除设备身份'), isTrue);
+    // 身份没了，界面上那张票必须一起消失。
+    expect(_fieldValue(tester, 3), isEmpty);
+  });
+}
