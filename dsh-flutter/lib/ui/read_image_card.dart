@@ -12,7 +12,7 @@
 ///   5. 文案 —— dsh-client-ui-conversation/src/client/locales.ts:330-331
 ///      （row.imageSize / row.imageSizeDownscaled）与 :48-52（image.*）。
 ///
-/// 内核侧**没有** read_image 工具（G:\deepseekharness_promote\dsh-core-cpp 全树
+/// 内核侧**没有** read_image 工具（`dsh-core-cpp/` 全树（相对仓库根）
 /// grep read_image = 0），所以图片块的 attachment 引用永远到不了客户端。
 /// 本文件按原版把「解析 + 卡模型 + 尺寸文案」全部写实；渲染侧在数据缺席时
 /// 一字不差地退回原版声明的 fallback（信封文本），不伪造图片。
