@@ -1,6 +1,6 @@
 /// 输入卡控件行「左右各自贴边」的几何回归（fix/composer-row）。
 ///
-/// 原版依据（路径相对 `G:\deepseekharness_promote\deepseek-harness`）：
+/// 原版依据（路径相对 `deepseek-harness/`（仓库根））：
 ///   * `packages/client/ui-conversation/src/client/skeleton/InputBar.module.css:273-286`
 ///     —— `.row`：`display:flex; flex-wrap:wrap; align-items:center;
 ///     justify-content:space-between; gap:12px; padding:4px 8px 8px; min-width:0;
