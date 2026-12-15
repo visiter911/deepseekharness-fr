@@ -103,16 +103,20 @@ class SessionInfo {
     return id.substring(id.length > 8 ? id.length - 8 : 0);
   }
 
-  /// 只替换标题的拷贝。
+  /// 只替换标题 / blank 位的拷贝。
   ///
-  /// `session/title` 事件只带标题，`session/list` 要到下次刷新才更新，
-  /// 所以收到事件时用它就地更新列表项，避免抽屉与顶栏标题滞后。
-  SessionInfo copyWith({String? title}) {
+  /// 两个就地更新的场景：
+  ///   * `session/title` 事件只带标题，`session/list` 要到下次刷新才更新，
+  ///     所以收到事件时用它就地更新列表项，避免抽屉与顶栏标题滞后；
+  ///   * 当前会话一开跑就不再是空白会话（原版 blank = 「没有用户消息」），
+  ///     客户端在 `turn/start` 时就清位，否则切走后该会话会被显隐规则藏掉
+  ///     （见 DshClient._markSessionStarted 的注释）。
+  SessionInfo copyWith({String? title, bool? blank}) {
     return SessionInfo(
       id: id,
       updatedAt: updatedAt,
       running: running,
-      blank: blank,
+      blank: blank ?? this.blank,
       title: title ?? this.title,
       cwd: cwd,
       parentSessionId: parentSessionId,

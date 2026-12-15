@@ -479,6 +479,14 @@ void Engine::RegisterEndpoints() {
   router_.Register("session/attachment", &attachment::SessionAttachment, &g_attachment_ctx,
                    ArgsShape::kRequest);
 
+  // 附件上传（本内核新增；桌面版是客户端直连 Host 的 file-upload 服务，手机端没有
+  // 那条链路）。kRequest 与 session/attachment 同形：{request:{sessionId,name?,data,mediaType?}}。
+  // 客户端拿回 {file:{...}} / {image:{...}} 后原样放进 session/prompt 的 content 块。
+  router_.Register("fileUploads/uploadFile", &attachment::UploadFile, &g_attachment_ctx,
+                   ArgsShape::kRequest);
+  router_.Register("fileUploads/uploadImage", &attachment::UploadImage, &g_attachment_ctx,
+                   ArgsShape::kRequest);
+
   // 操作卡片：actionCards/act（原版 dsh-action-cards/src/index.ts:341-353 的 @Remote act）。
   //
   // args 形状是 **kFlat** —— 依据是原版描述符本身：四个形参里 agent 走 lookup
@@ -844,14 +852,47 @@ Status Engine::SessionMessages(const Json& args, Json* value, void* user) {
 Status Engine::SessionPrompt(const Json& args, Json* value, void* user) {
   Engine* e = Eng(user);
   const std::string session_id = args.get_string("sessionId");
+  // ---- 内容块收集：text 拼正文，image/file 留作附件块原样下发 ----
+  //
+  // 附件块的形状就是上传端点回的引用（{type:'image'|'file', attachment:{...}}），
+  // 与原版 resolvePromptFileReceipts 之后的 AttachmentAdmissionPart 一致：客户端
+  // 只把已保存的引用回贴，本内核不在 prompt 入口再解析字节。
+  // **纯文本路径不变**：没有任何 image/file 块时，下面仍然只走 text。
   std::string text;
+  JsonArray kept_blocks;  // 原样保留的块（text + 已校验的 image/file）
+  bool has_attachment = false;
   const Json* content = args.find("content");
   if (content != nullptr && content->is_array()) {
     for (const auto& block : content->array()) {
-      if (block.get_string("type") == "text") text += block.get_string("text");
+      const std::string type = block.get_string("type");
+      if (type == "text") {
+        text += block.get_string("text");
+        kept_blocks.push_back(block);
+        continue;
+      }
+      if (type != "image" && type != "file") continue;
+      const Json* attachment = block.find("attachment");
+      if (attachment == nullptr || !attachment->is_object()) continue;
+      // 只接受**已经保存**的引用：attachmentId / mediaType 等必填键缺一即拒。
+      const std::string attachment_id = attachment->get_string("attachmentId");
+      if (attachment_id.empty()) continue;
+      // 引用必须能被解析成已保存的附件：解析不过的块直接丢（不把坏引用写进日志）。
+      bool valid = false;
+      if (type == "image") {
+        attachment::ImageAttachmentRef ref;
+        std::string reason;
+        valid = attachment::ImageRefFromJson(*attachment, &ref, &reason);
+      } else {
+        attachment::FileAttachmentRef ref;
+        std::string reason;
+        valid = attachment::FileRefFromJson(*attachment, &ref, &reason);
+      }
+      if (!valid) continue;
+      kept_blocks.push_back(block);
+      has_attachment = true;
     }
   }
-  if (text.empty()) {
+  if (text.empty() && !has_attachment) {
     return Status::Error(ErrorCode::kArgumentsInvalid, "content has no text block");
   }
   SessionRuntime* session = nullptr;
@@ -878,8 +919,15 @@ Status Engine::SessionPrompt(const Json& args, Json* value, void* user) {
     // 原版由 Host 的 title 生成器做（走 session/title 事件）；
     // 本实现没有那个插件，就地取首条消息的前 N 个字符当标题，
     // 否则侧栏只能显示 session-xxxx 这种 id，用户没法区分会话。
-    if (!session->folder.has_title()) {
-      std::string title = text;
+    //
+    // 子代理会话（origin == 'subagent'）**跳过**：它的首条 user 消息是模型写给
+    // 子会话的委派书，拿它当标题既不进侧栏（SessionList 会滤掉 subagent），又会
+    // 白占一条 session/title 事件。原版的标题由独立 title 服务生成，本内核没有
+    // 那层，所以这里按 origin 直接跳过（与 notes/subagent-mvp-plan.md §5 风险 3 一致）。
+    const std::string session_origin = session->folder.header().origin;
+    if (!session->folder.has_title() && session_origin != "subagent") {
+      // 标题用正文；纯附件（没有 text）时给一个固定词，别让侧栏只剩 session-id。
+      std::string title = text.empty() ? std::string("附件") : text;
       // 换行/多余空白折成单空格，避免侧栏行高被撑开。
       std::string flat;
       flat.reserve(title.size());
@@ -924,13 +972,37 @@ Status Engine::SessionPrompt(const Json& args, Json* value, void* user) {
   // 本内核原先没有任何这种可观测点（EventFolder::running() 是折叠结果，turn/start
   // 落盘前恒为 false，来不及挡并发），所以由这条线程在**起跑前**显式登记。
   // 计数而非布尔：并发多条 prompt 是既有可见行为，本任务不改它。
-  std::thread([e, session, session_id, text]() {
+  // 带附件时把**完整块数组**（text + image/file）作为 user message 本体交给
+  // RunPrompt：与目标续跑同一条路 —— 本线程先设 t_pending_user_message，再同线程
+  // 调 RunPrompt，由 AgentLoop 在首个 step 的 system/message 之后落盘 user/message
+  // （原版 system -> user 时序不变）。
+  Json pending_message;
+  if (has_attachment) {
+    JsonObject message;
+    message.emplace_back("id", Json(std::string("user-") + RandomUuidV4()));
+    message.emplace_back("role", Json(std::string("user")));
+    message.emplace_back("content", Json(std::move(kept_blocks)));
+    message.emplace_back("source", Json(JsonObject{{std::string("kind"),
+                                                Json(std::string("user"))}}));
+    pending_message = Json(JsonObject(std::move(message)));
+  }
+  // 正文为空（纯附件）时给 RunPrompt 一个占位串：它只用于
+  // 「pending 为空时拼最小形状」的分支，带附件时 pending 恒非空，占位不会被写进日志。
+  const std::string prompt_text = text.empty() ? std::string("附件") : text;
+  std::thread([e, session, session_id, prompt_text, pending_message]() {
     struct GateRelease {
       std::string session_id;
       ~GateRelease() { questions::SessionRunGate::Instance().Release(session_id); }
     } release{session_id};
     questions::SessionRunGate::Instance().Acquire(session_id);
-    e->RunPrompt(session, text);
+    if (pending_message.is_object()) {
+      // 消息本体与纯文本必须交给**同一个**线程上的 RunPrompt（t_pending_user_message
+      // 是 engine.cc 的 thread_local），所以走 Engine::RunPromptWithMessage ——
+      // 与自动续跑同一条入口，避免在 endpoints.cc 里够不到那个 thread_local。
+      (void)e->RunPromptWithMessage(session, pending_message, prompt_text);
+    } else {
+      e->RunPrompt(session, prompt_text);
+    }
   }).detach();
 
   Json out(JsonObject{});

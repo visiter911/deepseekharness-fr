@@ -87,3 +87,38 @@ target_include_directories(dsh_r2s_session_list_probe PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/core/include)
 target_compile_features(dsh_r2s_session_list_probe PRIVATE cxx_std_20)
 target_link_libraries(dsh_r2s_session_list_probe PRIVATE dsh_core_engine)
+
+# r3x_forcekill_probe：1.9.15 强杀回归复现（真 Engine + 预置强杀现场）。
+# 与 t77_engine_probe 同款：只在非 MSVC 的桌面/Android 构建里声明（Engine 依赖 quickjs）。
+if(NOT MSVC)
+  add_executable(dsh_r3x_forcekill_probe r3x_forcekill_probe.cc)
+  target_include_directories(dsh_r3x_forcekill_probe PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/core/include
+  )
+  target_compile_features(dsh_r3x_forcekill_probe PRIVATE cxx_std_20)
+  target_link_libraries(dsh_r3x_forcekill_probe PRIVATE dsh_core_engine ws2_32 bcrypt)
+endif()
+
+# r3y_attachment_probe：附件上传 + prompt 带块 + 读回的端到端（真 Engine，非 MSVC）。
+if(NOT MSVC)
+  add_executable(dsh_r3y_attachment_probe r3y_attachment_probe.cc)
+  target_include_directories(dsh_r3y_attachment_probe PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/core/include
+  )
+  target_compile_features(dsh_r3y_attachment_probe PRIVATE cxx_std_20)
+  target_link_libraries(dsh_r3y_attachment_probe PRIVATE dsh_core_engine ws2_32 bcrypt)
+endif()
+
+# r5s_subagent_probe：子代理 S1-a 的无模型依赖部分（血缘重载 / header 落盘 /
+# list 过滤 / Stop 收尾）。需要真 Engine，所以同样只在非 MSVC 上声明。
+if(NOT MSVC)
+  add_executable(dsh_r5s_subagent_probe r5s_subagent_probe.cc)
+  target_include_directories(dsh_r5s_subagent_probe PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/core/include
+  )
+  target_compile_features(dsh_r5s_subagent_probe PRIVATE cxx_std_20)
+  target_link_libraries(dsh_r5s_subagent_probe PRIVATE dsh_core_engine ws2_32 bcrypt)
+endif()

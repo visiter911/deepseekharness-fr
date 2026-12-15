@@ -106,7 +106,7 @@ Test-Path "$b\pwsh_hosted_probe"
 
 # ---- 第八个探针：原版插件 dsh-image-gen 的 generate_image 顶掉原生那条 ----
 # 真机上先把原版插件目录推上去（必须保持原版，不许改）：
-#   adb push "G:\deepseek harness\dsh-image-gen" /data/local/tmp/dsh-image-gen
+#   adb push "<repo-root>\dsh-image-gen" /data/local/tmp/dsh-image-gen
 # 假模型网关与两个假生图端点都在探针进程里（127.0.0.1 随机端口），不需要外部对端。
 # 链接参数与前面几个探针同列：它要真起 Engine、走完整 /api 路由、真装插件。
 #
@@ -145,8 +145,8 @@ Test-Path "$b\cancel_thinking_probe"
 
 # ---- 第十个探针：7 个原版 DSH 插件的兼容性矩阵（安装/编译/载入/apply/工具/槽位/卸载）----
 # 真机上先把 7 个插件目录推上去（每个都保持原样，不许改）：
-#   adb push "G:\deepseek harness\dsh-chat-preset"                     /data/local/tmp/dsh-chat-preset
-#   adb push "G:\deepseek harness\dsh-custom-sysprompt"                /data/local/tmp/dsh-custom-sysprompt
+#   adb push "<repo-root>\dsh-chat-preset"                     /data/local/tmp/dsh-chat-preset
+#   adb push "<repo-root>\dsh-custom-sysprompt"                /data/local/tmp/dsh-custom-sysprompt
 #   adb push "%USERPROFILE%\.dsh\plugins-src\dsh-agenthub"          /data/local/tmp/dsh-agenthub
 #   adb push "%USERPROFILE%\.dsh\plugins-src\dsh-lceda"             /data/local/tmp/dsh-lceda
 #   adb push "%USERPROFILE%\.dsh\plugins-src\dsh-live-tps"          /data/local/tmp/dsh-live-tps
@@ -264,7 +264,7 @@ Test-Path "$b\lceda_bridge_probe"
 #   (i) complete:true -> 唯一系统提示（兜底也丢）
 #   (j) 真插件 dsh-custom-sysprompt（role=preset）install+compile+load+apply 全过
 #       （设备上有 /data/local/tmp/dsh-custom-sysprompt 时才跑）
-# 前置：adb push "G:\deepseek harness\dsh-custom-sysprompt" /data/local/tmp/dsh-custom-sysprompt
+# 前置：adb push "<repo-root>\dsh-custom-sysprompt" /data/local/tmp/dsh-custom-sysprompt
 & '%USERPROFILE%\AppData\Local\Android\Sdk\cmake\3.22.1\bin\cmake.exe' --build $b --target dsh_core_engine 2>&1 | Out-Null
 if ($LASTEXITCODE -ne 0) { Write-Output "LIB16 BUILD FAILED $LASTEXITCODE"; exit 1 }
 & $ndk --target=x86_64-linux-android24 --sysroot=$sysroot -O2 -std=c++20 -fPIE -pie -static-libstdc++ -w @inc2 -c "$proj\tools\sysprompt_probe.cc" -o "$b\sysprompt_probe.o"

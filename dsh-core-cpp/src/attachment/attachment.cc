@@ -883,5 +883,112 @@ Status SessionAttachment(const Json& args, Json* value, void* user) {
   return Status();
 }
 
+
+// ---------------------------------------------------------------- 上传端点
+
+namespace {
+
+/// 上传端点通用：base64 解码 + 大小上限（先按编码长度粗筛，避免为超大包真的解码）。
+Status DecodeUpload(const Json& args, std::int64_t max_bytes, std::string* out) {
+  const Json* data = args.find("data");
+  if (data == nullptr || !data->is_string()) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "missing data (base64 string)");
+  }
+  const std::string encoded = data->as_string();
+  if (encoded.empty()) return Status::Error(ErrorCode::kArgumentsInvalid, "data is empty");
+  const std::int64_t encoded_limit = (max_bytes / 3) * 4 + 4;  // base64 膨胀 4/3
+  if (static_cast<std::int64_t>(encoded.size()) > encoded_limit) {
+    return Status::Error(ErrorCode::kUnsupported,
+                         "upload exceeds the size limit (" + std::to_string(max_bytes) +
+                             " bytes after decoding)");
+  }
+  std::string decoded;
+  if (!Base64Decode(encoded, &decoded)) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "data is not valid base64");
+  }
+  if (static_cast<std::int64_t>(decoded.size()) > max_bytes) {
+    return Status::Error(ErrorCode::kUnsupported,
+                         "upload exceeds the size limit (" + std::to_string(max_bytes) +
+                             " bytes after decoding)");
+  }
+  *out = std::move(decoded);
+  return Status();
+}
+
+/// 可选显示名：缺席或不是字符串都当「没有名字」。
+const std::string* OptionalName(const Json& args, std::string* holder) {
+  const Json* name = args.find("name");
+  if (name == nullptr || !name->is_string()) return nullptr;
+  holder->assign(name->as_string());
+  return holder;
+}
+
+}  // namespace
+
+Status UploadFile(const Json& args, Json* value, void* user) {
+  auto* ctx = static_cast<EndpointContext*>(user);
+  if (value == nullptr) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "fileUploads/uploadFile needs a value");
+  }
+  if (ctx == nullptr || ctx->home_dir.empty()) {
+    return Status::Error(ErrorCode::kGatewayInternal, "attachment store has no home_dir");
+  }
+  std::string bytes;
+  const Status decoded = DecodeUpload(args, kMaxUploadFileBytes, &bytes);
+  if (!decoded.ok()) return decoded;
+  std::string name_holder;
+  LocalAttachmentStore store(ctx->home_dir);
+  FileAttachmentRef ref;
+  std::string reason;
+  const Status saved = store.SaveFile(bytes, OptionalName(args, &name_holder), &ref, &reason);
+  if (!saved.ok()) {
+    Json details(JsonObject{});
+    details["reason"] = Json(reason.empty() ? std::string("ATTACHMENT_WRITE_FAILED") : reason);
+    return Status::Error(ErrorCode::kIo, "cannot store the uploaded file", details.dump());
+  }
+  Json out(JsonObject{});
+  out["file"] = FileRefToJson(ref);
+  *value = std::move(out);
+  return Status();
+}
+
+Status UploadImage(const Json& args, Json* value, void* user) {
+  auto* ctx = static_cast<EndpointContext*>(user);
+  if (value == nullptr) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "fileUploads/uploadImage needs a value");
+  }
+  if (ctx == nullptr || ctx->home_dir.empty()) {
+    return Status::Error(ErrorCode::kGatewayInternal, "attachment store has no home_dir");
+  }
+  // mediaType 必填且只认四种（store.ts:56-65 的 IMAGE_TYPE_MISMATCH 前提）。
+  const std::string media_type = args.get_string("mediaType");
+  if (media_type.empty()) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "missing mediaType");
+  }
+  if (media_type != "image/png" && media_type != "image/jpeg" &&
+      media_type != "image/webp" && media_type != "image/gif") {
+    return Status::Error(ErrorCode::kUnsupported, "unsupported mediaType " + media_type +
+                                           " (expected image/png, image/jpeg, image/webp, image/gif)");
+  }
+  std::string bytes;
+  const Status decoded = DecodeUpload(args, kDefaultMaxImageBytes, &bytes);
+  if (!decoded.ok()) return decoded;
+  std::string name_holder;
+  LocalAttachmentStore store(ctx->home_dir);
+  ImageAttachmentRef ref;
+  std::string reason;
+  const Status saved =
+      store.SaveImage(bytes, media_type, OptionalName(args, &name_holder), &ref, &reason);
+  if (!saved.ok()) {
+    Json details(JsonObject{});
+    details["reason"] = Json(reason.empty() ? std::string("ATTACHMENT_WRITE_FAILED") : reason);
+    return Status::Error(ErrorCode::kArgumentsInvalid, "cannot accept the uploaded image",
+                         details.dump());
+  }
+  Json out(JsonObject{});
+  out["image"] = ImageRefToJson(ref);
+  *value = std::move(out);
+  return Status();
+}
 }  // namespace attachment
 }  // namespace dsh

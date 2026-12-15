@@ -1,34 +1,60 @@
 package com.deepseek.dsh_flutter
 
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
 import android.os.Environment
+import android.provider.OpenableColumns
+import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 
 /**
- * 给 Dart 侧提供真实可写路径。
+ * 原生半边：路径 / 权限 / 系统文件选择器。
  *
- * 为什么必须走原生：Dart 的 `Directory.systemTemp` 在 Android 上映射到
- * `code_cache`（会被系统清空），而真正适合放用户数据的位置是
- * `getExternalFilesDir()`（/sdcard/Android/data/<pkg>/files，免权限、
- * 文件管理器可见、卸载才删）。这个路径只有 Android API 能拿到，
- * 不引 path_provider 插件的话就必须自己开一个 channel。
+ * 三个 MethodChannel：
+ *   * dsh/paths       —— 目录与 SSL 资产（既有，本轮不动）；
+ *   * dsh/permissions —— 运行时权限（既有 openAllFilesAccessSettings + 本轮新增
+ *                        getPermissionStatus / requestPermissions）；
+ *   * dsh/files       —— 系统文件 / 图片选择（本轮新增）。
+ *
+ * 权限策略（用户 2026-12-16：「应多尽多地申请权限，由用户评判」）：
+ *   启动后（首帧之后，不阻塞界面）把**功能相关的危险权限**一次性交给系统弹窗；
+ *   用户拒绝不崩、不重弹；被系统标为「不再询问」的，交给用户在系统设置里改。
  */
 class MainActivity : FlutterActivity() {
     private val channelName = "dsh/paths"
 
-    /**
-     * 把系统 libssl / libcrypto 与 CA bundle 准备到 `filesDir/dsh/ssl`。
-     *
-     * 为什么必须复制：Android 7+ 的 linker namespace 只允许 app 访问
-     * permitted_paths（/data/data/<pkg> 等），/system/lib64 被拒，dlopen 报
-     * "is not accessible for the namespace"。复制到私有目录后绝对路径可 dlopen。
-     *
-     * 为什么放在 `filesDir/dsh/ssl`：内核拿到的 homeDir 是
-     * `filesDir/dsh`（见 DshPaths.appSupportDir），于是它能用
-     * `<homeDir>/ssl/libssl.so` 自洽定位，不需要环境变量或额外通道。
-     */
+    /** 权限通道（既有方法 + 本轮新增方法）。 */
+    private lateinit var permissionsChannel: MethodChannel
+
+    /** 文件选择通道。 */
+    private lateinit var filesChannel: MethodChannel
+
+    /** 等待权限结果的 Dart 回调；自动申请时为空。 */
+    private var permissionResult: MethodChannel.Result? = null
+
+    /** 等待文件选择结果的 Dart 回调。 */
+    private var pickResult: MethodChannel.Result? = null
+
+    /** 选择模式的 MIME 过滤（null = 任意文件）。 */
+    private var pickMimeTypes: Array<String>? = null
+
+    companion object {
+        private const val PERMISSION_REQUEST_CODE = 4701
+        private const val PICK_REQUEST_CODE = 4702
+        private const val PREFS_NAME = "dsh_permissions"
+        private const val PICKED_DIR = "picked"
+
+        /** 单次选择的总字节上限：防止把缓存写爆。 */
+        private const val MAX_PICK_TOTAL_BYTES = 512L * 1024 * 1024
+    }
     private fun prepareSslAssets() {
         // 注意：内核的 homeDir 是 `appSupportDir()`，它返回
         // `filesDir.parentFile/dsh` = /data/data/<pkg>/dsh（不是 filesDir/dsh）。
@@ -56,20 +82,6 @@ class MainActivity : FlutterActivity() {
         prepareCaBundle(dir)
     }
 
-    /**
-     * 把「系统 + 用户安装」的全部根证书导出成单个 PEM。
-     *
-     * 为什么不用直接读 /system/etc/security/cacerts：
-     *   1) 那是 BoringSSL 的哈希命名布局，OpenSSL 目录加载依赖 hash 匹配，
-     *      两者算法不同，会「加载成功但一个证书都没进信任库」；
-     *   2) **用户安装的 CA（settings → 安全 → 加密与凭据 → 安装证书）
-     *      在 /data/misc/keychain/cacerts-added，app 无权读**，但它正是
-     *      VPN / 企业代理 / 抓包工具的根证书所在位置。
-     *
-     * 正确做法：走 Java 的 AndroidCAStore —— 它把系统 CA 与用户 CA 合成
-     * 一个 KeyStore，app 通过标准 API 即可枚举。这里把每个证书编码成 PEM
-     * 拼进一个文件，C++ 侧按文件加载，绕开 hash 与权限两个问题。
-     */
     private fun prepareCaBundle(dir: File) {
         val out = StringBuilder()
         // 1) 首选 AndroidCAStore（系统 + 用户）。
@@ -123,36 +135,58 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        // 权限只在**首次启动**问一次，且放到首帧之后：不阻塞启动、不挡界面。
+        window.decorView.post { requestUnaskedPermissions(null) }
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        // 权限相关的第二个 channel：UI 点「全访问」时直接跳系统设置页。
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dsh/permissions")
-            .setMethodCallHandler { call, result ->
-                when (call.method) {
-                    "openAllFilesAccessSettings" -> {
-                        openAllFilesAccessSettings()
-                        result.success(true)
-                    }
-                    else -> result.notImplemented()
-                }
-            }
 
-        // 系统 OpenSSL 的拷贝：Android 7+ 的 linker namespace 禁止 app
-        // dlopen /system/lib64/libssl.so，但 permitted_paths 包含
-        // /data/data/<pkg>。所以启动时把 libssl/libcrypto 复制到私有目录，
-        // 内核再从那里 dlopen。这是让 HTTPS 可用的关键一步。
+        permissionsChannel =
+            MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dsh/permissions")
+        permissionsChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "openAllFilesAccessSettings" -> {
+                    openAllFilesAccessSettings()
+                    result.success(true)
+                }
+                // ---- 本轮新增（Dart 侧可随时调用）----
+                "getPermissionStatus" -> result.success(permissionStatus())
+                "requestPermissions" -> {
+                    // 可选参数 {"permissions": ["camera", "photos", ...]}；
+                    // 缺省 = 全部功能相关的危险权限。短名映射见 matchRequest。
+                    val names: List<String> =
+                        call.argument<List<String>>("permissions") ?: emptyList()
+                    requestUnaskedPermissions(if (names.isEmpty()) null else names, result)
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        filesChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dsh/files")
+        filesChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                // 两者都允许多选；pickImages 只给图片 / 视频的 MIME 过滤。
+                "pickImages" -> launchPicker(arrayOf("image/*", "video/*"), result)
+                "pickFiles" -> launchPicker(null, result)
+                else -> result.notImplemented()
+            }
+        }
+
+        // 系统 OpenSSL 的拷贝（让 HTTPS 可用）。既有逻辑，原样保留。
         prepareSslAssets()
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "appSupportDir" -> {
-                        // 内部私有目录：随 App 卸载删除，不受「清理缓存」影响。
                         val dir = File(filesDir.parentFile, "dsh")
                         result.success(ensureDir(dir))
                     }
                     "externalFilesDir" -> {
-                        // 外部私有目录：文件管理器可见，用户可往里放文件。
                         val base = getExternalFilesDir(null)
                         if (base == null) {
                             result.error("no_external", "external files dir unavailable", null)
@@ -161,11 +195,9 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                     "sharedStorageRoot" -> {
-                        // 共享存储根。API 30+ 需要 MANAGE_EXTERNAL_STORAGE 才能真正读写。
                         result.success(Environment.getExternalStorageDirectory().absolutePath)
                     }
                     "sslDebug" -> {
-                        // 诊断：报告 ssl 目录里有啥、多大。用来确认复制是否成功。
                         val dir = File(File(filesDir.parentFile, "dsh"), "ssl")
                         val items = (dir.listFiles() ?: emptyArray()).map {
                             it.name + ":" + it.length()
@@ -173,7 +205,7 @@ class MainActivity : FlutterActivity() {
                         result.success(items.joinToString(",") + " | dir=" + dir.absolutePath)
                     }
                     "hasAllFilesAccess" -> {
-                        val granted = if (android.os.Build.VERSION.SDK_INT >= 30) {
+                        val granted = if (Build.VERSION.SDK_INT >= 30) {
                             Environment.isExternalStorageManager()
                         } else {
                             true
@@ -184,6 +216,283 @@ class MainActivity : FlutterActivity() {
                 }
             }
     }
+
+    // ============================ 需求 1：运行时权限 ============================
+
+    /**
+     * 功能相关的危险权限，按当前 SDK 级别过滤。
+     *
+     * 不申请通讯录 / 短信 / 电话 / 位置 / 日历 / 身体传感器（与功能无关）。
+     * READ_EXTERNAL_STORAGE 在 33+ 无效（系统按媒体类型分流），28 及以下才要
+     * WRITE_EXTERNAL_STORAGE —— 与 Manifest 的 maxSdkVersion 双重把关，
+     * 请求「不适用」的权限只会拿到永久拒绝，属于无意义打扰。
+     */
+    private fun wantedPermissions(): List<String> {
+        val list = mutableListOf<String>()
+        list.add(Manifest.permission.CAMERA)
+        list.add(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= 33) {
+            list.add(Manifest.permission.READ_MEDIA_IMAGES)
+            list.add(Manifest.permission.READ_MEDIA_VIDEO)
+            list.add(Manifest.permission.READ_MEDIA_AUDIO)
+            if (Build.VERSION.SDK_INT >= 34) {
+                list.add("android.permission.READ_MEDIA_VISUAL_USER_SELECTED")
+            }
+            list.add(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            list.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            if (Build.VERSION.SDK_INT <= 28) {
+                list.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            }
+        }
+        return list
+    }
+
+    private fun isGranted(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+
+    /** 是否已经问过一次（避免对「永久拒绝」的权限每次启动都弹）。 */
+    private fun alreadyAsked(permission: String): Boolean =
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(permission, false)
+
+    private fun markAsked(permissions: Collection<String>) {
+        val editor = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+        for (p in permissions) editor.putBoolean(p, true)
+        editor.apply()
+    }
+
+    /**
+     * 请求权限。
+     *
+     * [requested] 为 null = 启动时的自动申请（只问「从未问过且未授予」的）；
+     * 非 null = 手动申请（短名或全名，已授予的直接跳过）。
+     * [result] 为空表示结果没人等（自动申请）。
+     */
+    private fun requestUnaskedPermissions(
+        requested: List<String>?,
+        result: MethodChannel.Result? = null,
+    ) {
+        val wanted: List<String> = if (requested == null) {
+            wantedPermissions()
+        } else {
+            wantedPermissions().filter { perm -> requested.any { r -> matchRequest(r, perm) } }
+        }
+        // 已授予的不问；自动申请时，问过的也不再问。
+        val askable = wanted.filter {
+            !isGranted(it) && (requested != null || !alreadyAsked(it))
+        }
+        if (askable.isEmpty() || permissionResult != null) {
+            result?.success(false)
+            return
+        }
+        permissionResult = result
+        markAsked(askable)
+        try {
+            requestPermissions(askable.toTypedArray(), PERMISSION_REQUEST_CODE)
+        } catch (_: Throwable) {
+            // 极端 ROM 拒绝：不崩，直接按「没授予」回复。
+            permissionResult = null
+            result?.success(false)
+        }
+    }
+
+    /** Dart 侧短名 -> Manifest 权限名。 */
+    private fun matchRequest(request: String, permission: String): Boolean {
+        val short = permission.substringAfterLast('.').lowercase()
+        return when (request.trim().lowercase()) {
+            "camera" -> permission == Manifest.permission.CAMERA
+            "microphone", "record_audio", "audio" ->
+                permission == Manifest.permission.RECORD_AUDIO
+            "photos", "images" ->
+                short == "read_media_images" ||
+                    short == "read_external_storage" ||
+                    short == "read_media_visual_user_selected"
+            "videos", "video" ->
+                short == "read_media_video" || short == "read_external_storage"
+            "music", "audio_files" ->
+                short == "read_media_audio" || short == "read_external_storage"
+            "notifications" -> permission == Manifest.permission.POST_NOTIFICATIONS
+            "storage" ->
+                short == "read_external_storage" || short == "write_external_storage"
+            else -> permission == request
+        }
+    }
+
+    /** {权限短名: 是否已授予}；MANAGE_EXTERNAL_STORAGE 也报（特殊权限）。 */
+    private fun permissionStatus(): Map<String, Boolean> {
+        val out = LinkedHashMap<String, Boolean>()
+        for (perm in wantedPermissions()) out[perm.substringAfterLast('.')] = isGranted(perm)
+        out["MANAGE_EXTERNAL_STORAGE"] =
+            if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager() else true
+        return out
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != PERMISSION_REQUEST_CODE) return
+        // 只在 Dart 侧回「这一次是否全拿到」+ 明细；不重弹、不引导。
+        val allGranted = grantResults.isNotEmpty() &&
+            grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+        val perPermission = LinkedHashMap<String, Boolean>()
+        permissions.forEachIndexed { i, name ->
+            perPermission[name.substringAfterLast('.')] =
+                grantResults.getOrNull(i) == PackageManager.PERMISSION_GRANTED
+        }
+        val pending = permissionResult
+        permissionResult = null
+        pending?.success(mapOf("granted" to allGranted, "results" to perPermission))
+    }
+
+    // ========================= 需求 2：系统文件选择器 ==========================
+
+    /**
+     * 打开系统选择器（允许多选）。
+     *
+     * 用 ACTION_OPEN_DOCUMENT：返回持久可读的 document URI，且支持
+     * EXTRA_ALLOW_MULTIPLE；ACTION_GET_CONTENT 在部分 ROM 上只回一条、授权也只到
+     * 本次会话。minSdk 24 起都可用，这里不按 API 分流，选最稳的一种。
+     */
+    private fun launchPicker(mimeTypes: Array<String>?, result: MethodChannel.Result) {
+        if (pickResult != null) {
+            result.success(emptyList<Map<String, Any>>())
+            return
+        }
+        pickMimeTypes = mimeTypes
+        pickResult = result
+        try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = if (mimeTypes != null && mimeTypes.size == 1) mimeTypes[0] else "*/*"
+                if (mimeTypes != null && mimeTypes.size > 1) {
+                    putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes)
+                }
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+            startActivityForResult(intent, PICK_REQUEST_CODE)
+        } catch (_: Throwable) {
+            pickResult = null
+            result.error("picker_unavailable", "no system file picker available", null)
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != PICK_REQUEST_CODE) return
+        val pending = pickResult ?: return
+        pickResult = null
+        if (resultCode != Activity.RESULT_OK || data == null) {
+            pending.success(emptyList<Map<String, Any>>())  // 取消 = 空列表
+            return
+        }
+        val uris = mutableListOf<Uri>()
+        val clip = data.clipData
+        if (clip != null) {
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i).uri?.let { uris.add(it) }
+            }
+        } else {
+            data.data?.let { uris.add(it) }
+        }
+        if (uris.isEmpty()) {
+            pending.success(emptyList<Map<String, Any>>())
+            return
+        }
+        // 复制到私有缓存：URI 授权会过期，复制后的绝对路径才是内核能读的。
+        val dir = File(cacheDir, PICKED_DIR)
+        try {
+            dir.mkdirs()
+        } catch (_: Throwable) {
+        }
+        val out = mutableListOf<Map<String, Any>>()
+        var total = 0L
+        for (uri in uris) {
+            try {
+                val name = displayName(uri)
+                val declaredSize = sizeOf(uri)
+                if (declaredSize > 0 && total + declaredSize > MAX_PICK_TOTAL_BYTES) {
+                    pending.error(
+                        "too_large",
+                        "selected files exceed " + MAX_PICK_TOTAL_BYTES + " bytes",
+                        null,
+                    )
+                    return
+                }
+                // 同名冲突加序号：同一张图选两次也不会互相覆盖。
+                val target = File(dir, uniqueName(dir, name))
+                val input = contentResolver.openInputStream(uri)
+                if (input == null) continue
+                input.use { src ->
+                    target.outputStream().use { dst -> src.copyTo(dst, 64 * 1024) }
+                }
+                total += target.length()
+                out.add(
+                    linkedMapOf(
+                        "uri" to uri.toString(),
+                        "name" to name,
+                        "size" to target.length(),
+                        "mimeType" to (contentResolver.getType(uri) ?: "application/octet-stream"),
+                        "path" to target.absolutePath,
+                    ),
+                )
+            } catch (_: Throwable) {
+                // 单个失败不影响其余：跳过即可。
+            }
+        }
+        pending.success(out)
+    }
+
+    /** 显示名：先查 OpenableColumns，查不到退回 URI 末段。 */
+    private fun displayName(uri: Uri): String {
+        try {
+            contentResolver.query(uri, null, null, null, null)?.use { c ->
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && c.moveToFirst()) {
+                    val v = c.getString(idx)
+                    if (!v.isNullOrBlank()) return sanitize(v)
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return sanitize(uri.lastPathSegment ?: "file")
+    }
+
+    private fun sizeOf(uri: Uri): Long {
+        try {
+            contentResolver.query(uri, null, null, null, null)?.use { c ->
+                val idx = c.getColumnIndex(OpenableColumns.SIZE)
+                if (idx >= 0 && c.moveToFirst() && !c.isNull(idx)) return c.getLong(idx)
+            }
+        } catch (_: Throwable) {
+        }
+        return -1L
+    }
+
+    /** 只留安全字符：路径穿越与分隔符一律去掉。 */
+    private fun sanitize(name: String): String {
+        val base = name.substringAfterLast('/').substringAfterLast('\\')
+        val cleaned = base.map { ch ->
+            if (ch.isLetterOrDigit() || ch == '.' || ch == '-' || ch == '_') ch else '_'
+        }.joinToString("")
+        return cleaned.ifEmpty { "file" }
+    }
+
+    private fun uniqueName(dir: File, name: String): String {
+        if (!File(dir, name).exists()) return name
+        val dot = name.lastIndexOf('.')
+        val stem = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        for (i in 1..999) {
+            val candidate = stem + "_" + i + ext
+            if (!File(dir, candidate).exists()) return candidate
+        }
+        return System.currentTimeMillis().toString() + "_" + name
+    }
+
+    // ============================ 既有方法（原样保留） ============================
 
     private fun openAllFilesAccessSettings() {
         if (android.os.Build.VERSION.SDK_INT < 30) return

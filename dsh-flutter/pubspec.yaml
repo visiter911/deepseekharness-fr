@@ -37,7 +37,11 @@ publish_to: 'none'
 #   与工作目录上下文、models 目录协议、INVALID_TOOL_ARGUMENTS 等）。
 # 1.9.14+35：热修 1.9.13 的启动回归（session/list 自死锁导致会话不可用）+ 恢复卡 watch 帧补 streamId
 # 1.9.15+36：用量/统计 dock 移出输入卡（与原版 InputBar 结构一致）；统计读数整段只在末尾省略；版本测试去硬编码
-version: 1.9.15+36
+# 1.9.16+37：运行时权限申请 + 原生文件/图片选择器；+ 选附件上传并随消息发送；强杀自动续跑冻结/竞态修复；会话 blank 即时、过程组逐轮、切回滚动恢复
+# 1.9.17+38：修复恢复卡关不掉/碎块/吞点击（Transform 无限约束）；过程组展开为空；用户图片真实 vision 透传；base_url /v1 重复；用量面板窄屏越界；用户图片缩略图
+# 1.9.18+39：修复纯图片用户消息被丢弃/已发送气泡缩略图不显示（attachments 建行 + 两种附件形状）
+# 1.9.19+40：修复跨轮历史图片丢失（empty_message_content）；subagent MVP（subagent 工具 + 结算通知驱动父会话 + list_agents + 深度/并发保护）
+version: 1.9.19+40
 
 environment:
   sdk: ^3.14.0

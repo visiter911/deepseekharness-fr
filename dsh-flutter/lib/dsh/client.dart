@@ -18,6 +18,7 @@ import 'session_info.dart';
 import 'slash_command.dart';
 import 'turn_changes.dart';
 import 'turn_usage.dart';
+import 'user_content.dart' show UserContentParts, splitUserContent;
 import 'trajectory.dart';
 import 'unknown_surface.dart';
 import 'workspace_info.dart';
@@ -465,6 +466,14 @@ class DshClient extends ChangeNotifier {
   /// 测试用 RPC 替身（见 [DshRpcTransport]）；生产路径恒为 null。
   DshRpcTransport? _testRpcTransport;
 
+  /// 测试入口：装上替身并**保持**到测试结束（附件选/传/发整条链都要走它）。
+  ///
+  /// 与 [loadModelsWithTransportForTest] 的区别：那个是「装一次、拉目录、即卸」。
+  // ignore: use_setters_to_change_properties
+  void setRpcTransportForTest(DshRpcTransport? transport) {
+    _testRpcTransport = transport;
+  }
+
   /// 测试入口：装上替身并重拉一次目录，用来驱动主名/回退两条分支。
   Future<void> loadModelsWithTransportForTest(DshRpcTransport transport) async {
     _testRpcTransport = transport;
@@ -907,6 +916,9 @@ class DshClient extends ChangeNotifier {
     String endpoint,
     Map<String, dynamic> args,
   ) async {
+    // 测试替身优先：让单测能在无网络的情况下驱动一元端点（见 r3z 附件测试）。
+    final DshRpcTransport? transport = _testRpcTransport;
+    if (transport != null) return transport(endpoint, args);
     final result = await rpcResult(endpoint, args);
     return asMap(result['value']);
   }
@@ -2372,6 +2384,12 @@ class DshClient extends ChangeNotifier {
         // 的 `turn.start.time`，由 turn-tail 存在 turn 位置数据上）。
         // 本地墙钟与事件时钟不同源，不能混用，所以单存一份。
         _turnStartedAtMs = event.time;
+        // 本会话已经开跑：它不再是空白会话。
+        // 原版判据是「有过用户消息 / 有过回合」（`list.ts:145-178` 的 blank）；
+        // 这里在同一语义下就地清掉缓存里的 blank 位。否则新会话发完消息、
+        // 用户切到老会话后，visibleSessions 的 `!s.blank || s.id == current`
+        // 会把这条**已经发过消息**的新会话藏掉（实机反馈「要退出重进才可见」）。
+        _markSessionStarted();
         // 新一轮必须清掉上一轮的结局，否则「已停止 / 用时 N」会带进下一轮。
         _turnEndedAt = null;
         _turnEndReasonKind = null;
@@ -2470,22 +2488,22 @@ class DshClient extends ChangeNotifier {
         // 附加内容块（原版 `MessageItem.tsx:207-213` 的 `extraBlocks: parts.rest`）：
         // 只取非 text / 非附件块，正文仍走 [messageText]，两者互不影响。
         final extraBlocks = userExtraBlocksOf(eventMessage(event));
-        // 建行判据逐字照原版 `ui-chat/src/client/chat/UserContent.tsx:20` 的
-        // `showBubble = text !== '' || extraBlocks.length > 0`：
-        // 正文为空**且**附加块也为空时才不出行 —— 只有附加块的消息照样要画
-        // （气泡里只有附加块卡，不补任何占位正文）。
-        // 早先这里只看 `text.isEmpty`，纯附加块的消息整条消失（批次 A 补修）。
+        // 附件块（原版 `UserContentParts.attachments`）：用 `splitUserContent`
+        // 的同一套口径拆出 image/file 块，渲染层据此画缩略图/文件名行。
+        final UserContentParts parts =
+            splitUserContent((eventMessage(event)?['content'] as List?) ?? const []);
+        final userAttachments = parts.attachments;
+        // 建行判据：「这一条消息有没有任何可画的内容」。
         //
-        // √ attachments 不进这个判据，原版就是这样：`UserContent.tsx:20` 的 showBubble
-        // 里没有 attachments —— 附件行（:23-46）与气泡（:47-52）在 :22 的 userStack 里
-        // 并列，只有附件而无正文的消息原版画的是「附件行、无气泡」，而不是不画行。
+        // 原版的 `UserContent.tsx:20` 只算 `showBubble = text !== '' || extraBlocks.length > 0`
+        // （不含 attachments），但那是因为附件行（:23-46）与气泡（:47-52）在 :22 的
+        // userStack 里**并列**：只有附件、没有正文的消息，原版画的是「附件行、无气泡」，
+        // **仍旧会建 Node**。所以本端要按「内容」判，而不是按「要不要画气泡」判。
         //
-        // √ 附件数据面已接线：`dsh/user_content.dart:44-77` 的 `splitUserContent()`
-        // （原版 `MessageItem.tsx:20-40` 的 contentParts 逐行移植）已把 image/file 块拆进
-        // `UserContentParts.attachments`（:34）。本处仍走早先的 `userExtraBlocksOf`
-        // （models.dart:479），它只是不返回 attachments 这一路（口径见该函数 :470-478），
-        // 对本判据无影响。故本条**无需**再补 `attachments.isEmpty` 这一项。
-        if (text.isEmpty && extraBlocks.isEmpty) break;
+        // 1.9.17 真机回归：这里早先漏了 attachments —— 纯图片消息（正文为空）在服务端
+        // 回放事件里被整条 break 掉，本地乐观行又没带附件，于是只剩一个空白气泡框，
+        // 轨迹页也没有附件行。
+        if (text.isEmpty && extraBlocks.isEmpty && userAttachments.isEmpty) break;
         // 跳过运行时上下文注入（它不是用户说的话）。
         //
         // 判据必须看 source.kind，不能看正文前缀 —— 之前这里写的是
@@ -2520,11 +2538,19 @@ class DshClient extends ChangeNotifier {
         if (srcKind != 'user') break;
         // 去重：本地已回显过同样的文本，就把那条临时行换成持久 id，
         // 否则消息会显示两遍（本地一条 + 服务端事件一条）。
+        //
+        // 纯附件消息两边正文都是空串：按文本配对会把**任意**一条待定本地用户行
+        // 误当回显。所以正文为空时额外要求「这是一条附件消息」，并取最后一条
+        // 正文为空的本地用户行（它就是刚发出去的那条）。
+        final bool attachmentOnly = text.trim().isEmpty;
         final echoIdx = _rows.lastIndexWhere(
           (r) =>
               r.kind == ChatRowKind.user &&
               r.id.startsWith('local:') &&
-              r.text.trim() == text.trim(),
+              (attachmentOnly
+                  ? r.text.trim().isEmpty
+                  : r.text.trim() == text.trim()) &&
+              (text.trim().isNotEmpty || userAttachments.isNotEmpty),
         );
         if (echoIdx >= 0) {
           _rows[echoIdx] = ChatRow(
@@ -2533,6 +2559,7 @@ class DshClient extends ChangeNotifier {
             text: text,
             turnId: _turnKey,
             userExtraBlocks: extraBlocks,
+            userAttachments: userAttachments,
           );
         } else {
           _rows.add(
@@ -2542,6 +2569,7 @@ class DshClient extends ChangeNotifier {
               text: text,
               turnId: _turnKey,
               userExtraBlocks: extraBlocks,
+              userAttachments: userAttachments,
             ),
           );
         }
@@ -2859,6 +2887,13 @@ class DshClient extends ChangeNotifier {
     _foldEvent(event);
   }
 
+  /// 测试入口：读 / 写当前的聊天行表（验证「纯图片消息是否建行」这类
+  /// 折叠结果，不需要起内核）。
+  List<ChatRow> get rowListForTest => _rows;
+
+  /// 测试入口：把一条「本地乐观行」塞进行表（与 [send] 里那条同形）。
+  void localRowForTest(ChatRow row) => _rows.add(row);
+
   /// 处理 assistant-stream 帧。
   ///
   /// 测试入口：`applyAssistantFrameForTest` 直接把这套折叠逻辑暴露给单测，
@@ -3127,6 +3162,25 @@ class DshClient extends ChangeNotifier {
   }
 
   // ------------------------------------------------------------------ 会话列表
+
+  /// 当前会话已经产生回合：把列表缓存里它的 blank 位清掉（问题 A 的修复点）。
+  ///
+  /// 原版 `session-visible` 判据只看「是否有过用户消息」（`list.ts:145-178`），
+  /// 与本内核 `session/list` 的 `blank` 字段同义。客户端在 `turn/start` 到达时
+  /// 就已经知道这一条不再是空白会话，不必等下一次 `session/list`（切会话时
+  /// 根本不会重新拉列表），所以就地更新缓存。
+  /// 测试入口：驱动 [turn/start] 的 blank 清位分支（见 [_markSessionStarted]）。
+  void markSessionStartedForTest({List<SessionInfo>? rows}) =>
+      _markSessionStarted(rows: rows);
+
+  void _markSessionStarted({List<SessionInfo>? rows}) {
+    final List<SessionInfo> list = rows ?? _sessions;
+    final String sid = sessionId ?? '';
+    if (sid.isEmpty) return;
+    final int idx = list.indexWhere((SessionInfo s) => s.id == sid);
+    if (idx < 0 || !list[idx].blank) return;
+    list[idx] = list[idx].copyWith(blank: false);
+  }
 
   /// 拉取会话列表。
   Future<String?> refreshSessions() async {
@@ -3444,27 +3498,138 @@ class DshClient extends ChangeNotifier {
     }
   }
 
+  // ------------------------------------------------------------ 附件上传
+
+  /// 上传一个普通文件（内核 `fileUploads/uploadFile`，ArgsShape::kRequest）。
+  ///
+  /// args 形状：`{'request': {sessionId, name, data}}`，data 是 base64。
+  /// 返回 `{'file': {attachmentId, name?, bytes}}` —— `name` 键可能缺席
+  /// （内核回显名不是必填），所以这里只要求 attachmentId 非空。
+  ///
+  /// 失败（含内核拒收）返回带原因的失败结果，不抛。
+  Future<UploadResult> uploadAttachmentFile(
+    String name,
+    List<int> bytes, {
+    String? sessionId,
+  }) async {
+    final String? sid = sessionId ?? _sessionId;
+    if (sid == null || sid.isEmpty) {
+      return const UploadResult.failed('会话未就绪');
+    }
+    try {
+      final Map<String, dynamic> v = await rpc('fileUploads/uploadFile', {
+        'request': <String, dynamic>{
+          'sessionId': sid,
+          'name': name,
+          'data': base64Encode(bytes),
+        },
+      });
+      final Map<String, dynamic> file = asMap(v['file']);
+      final String id = file['attachmentId'] as String? ?? '';
+      if (id.isEmpty) return const UploadResult.failed('内核未返回附件 id');
+      return UploadResult(
+        ref: <String, dynamic>{
+          'attachmentId': id,
+          if (file['name'] is String) 'name': file['name'],
+          if (file['bytes'] is num) 'bytes': (file['bytes'] as num).toInt(),
+        },
+      );
+    } catch (e) {
+      return UploadResult.failed(_uploadErrorText(e));
+    }
+  }
+
+  /// 上传一张图片（内核 `fileUploads/uploadImage`，ArgsShape::kRequest）。
+  ///
+  /// args 形状：`{'request': {sessionId, name, mediaType, data}}`。
+  /// 返回 `{'image': {attachmentId, mediaType, bytes, width, height, name?}}`；
+  /// 发给 `session/prompt` 的 image 块用它整份做 `attachment` 引用。
+  Future<UploadResult> uploadAttachmentImage(
+    String name,
+    List<int> bytes, {
+    required String mediaType,
+    String? sessionId,
+  }) async {
+    final String? sid = sessionId ?? _sessionId;
+    if (sid == null || sid.isEmpty) {
+      return const UploadResult.failed('会话未就绪');
+    }
+    try {
+      final Map<String, dynamic> v = await rpc('fileUploads/uploadImage', {
+        'request': <String, dynamic>{
+          'sessionId': sid,
+          'name': name,
+          'mediaType': mediaType,
+          'data': base64Encode(bytes),
+        },
+      });
+      final Map<String, dynamic> image = asMap(v['image']);
+      final String id = image['attachmentId'] as String? ?? '';
+      if (id.isEmpty) return const UploadResult.failed('内核未返回附件 id');
+      return UploadResult(
+        ref: <String, dynamic>{
+          'attachmentId': id,
+          'mediaType': image['mediaType'] as String? ?? mediaType,
+          if (image['bytes'] is num) 'bytes': (image['bytes'] as num).toInt(),
+          if (image['width'] is num) 'width': (image['width'] as num).toInt(),
+          if (image['height'] is num) 'height': (image['height'] as num).toInt(),
+          if (image['name'] is String) 'name': image['name'],
+        },
+      );
+    } catch (e) {
+      return UploadResult.failed(_uploadErrorText(e));
+    }
+  }
+
+  /// 上传失败的展示文案：内核错误多半是 `{code, message}` 字符串，取可读的那句。
+  String _uploadErrorText(Object e) {
+    final String raw = e.toString();
+    if (e is DshRpcError) {
+      // 内核的 `error.message` 已经可读；details 里可能有更具体的 `message`。
+      final Map<String, dynamic> details = e.details ?? const <String, dynamic>{};
+      final String detailMessage = details['message'] as String? ?? '';
+      if (detailMessage.isNotEmpty) return detailMessage;
+      if (e.message.isNotEmpty) return e.message;
+    }
+    return raw;
+  }
+
   // ------------------------------------------------------------------ 发送
 
   /// 发一条用户输入。
-  Future<String?> send(String text) async {
-    final sid = _sessionId;
+  ///
+  /// [attachments] 是**已上传成功**的附件引用（要发给 `session/prompt` 的
+  /// image / file 块，见 [AttachmentBlock]），每项含 `type`（image/file）与
+  /// `attachment`（内核上传回执里那份引用）。无附件时请求与以前**逐字节一致**
+  /// （只有一条 text 块）；有附件时 text 为空也允许发（纯附件消息，内核已允许）。
+  Future<String?> send(String text, {List<AttachmentBlock> attachments = const []}) async {
+    // 用 sessionId getter 而不是 `_sessionId`：与 [uploadAttachmentFile] 一致，
+    // 也让测试的假客户端能用覆写 getter 注入会话。
+    final sid = sessionId;
     if (sid == null) return '会话未就绪';
-    if (text.trim().isEmpty) return null;
+    // 纯附件消息允许空正文；既没正文也没附件才算空。
+    if (text.trim().isEmpty && attachments.isEmpty) return null;
 
     // 斜杠命令走 commands/execute，不直接发 prompt。
     // 原版也是这样：`/goal x` 由命令层解析，产出的 prompt 才进模型。
-    if (text.trimLeft().startsWith('/')) {
+    // 纯附件消息不是命令（即便正文为空也不走命令层）。
+    if (attachments.isEmpty && text.trimLeft().startsWith('/')) {
       return _runCommand(sid, text.trim());
     }
 
     // 本地回显：立刻上屏，不等往返。
+    // 附件也要带上：否则纯图片/纯文件消息在服务端事件回来之前是一个**空白气泡**
+    // （1.9.17 真机上用户先看到空白框，回放事件又曾被整条丢掉）。带的是同形的
+    // `{type, attachment}` 块，聊天行据此直接用上传回执里的 attachmentId 取缩略图。
     _rows.add(
       ChatRow(
         id: 'local:${DateTime.now().microsecondsSinceEpoch}',
         kind: ChatRowKind.user,
         text: text,
         turnId: _turnKey,
+        userAttachments: <Map<String, dynamic>>[
+          for (final AttachmentBlock a in attachments) a.toJson(),
+        ],
       ),
     );
     notifyListeners();
@@ -3475,8 +3640,10 @@ class DshClient extends ChangeNotifier {
           'requestId': 'f${DateTime.now().microsecondsSinceEpoch}',
           'sessionId': sid,
           'mode': 'queue',
-          'content': [
-            {'type': 'text', 'text': text},
+          'content': <Map<String, dynamic>>[
+            if (text.isNotEmpty) {'type': 'text', 'text': text},
+            // wire 上的 type 是字面量 `image` / `file`（枚举的名字不是 wire 值）。
+            for (final AttachmentBlock a in attachments) a.toJson(),
           ],
         },
       });
@@ -3936,6 +4103,65 @@ class DshClient extends ChangeNotifier {
     _http?.close(force: true);
     super.dispose();
   }
+}
+
+
+/// 一次上传的结果（内核 `fileUploads/uploadFile|uploadImage` 的回执）。
+///
+/// [ref] 是内核返回的整份引用对象（file：`{attachmentId, name?, bytes}`；
+/// image：`{attachmentId, mediaType, bytes, width, height, name?}`），原样作为
+/// `session/prompt` 里 image/file 块的 `attachment` 字段发回内核 —— 与
+/// [DshClient.loadAttachment] 取回的那份同形（内核只校验、不改写）。
+class UploadResult {
+  const UploadResult({required this.ref}) : error = null;
+  const UploadResult.failed(this.error) : ref = null;
+
+  final Map<String, dynamic>? ref;
+  final String? error;
+
+  bool get ok => ref != null;
+
+  String get attachmentId => ref?['attachmentId'] as String? ?? '';
+
+  /// 发给 `session/prompt` 的一个内容块（image 或 file）。
+  AttachmentBlock? block(AttachmentBlockType type) {
+    final Map<String, dynamic>? r = ref;
+    if (r == null) return null;
+    return AttachmentBlock(type: type, attachment: r);
+  }
+}
+
+/// prompt 里的附件块类型（内核 `session/prompt` 的 content 项）。
+enum AttachmentBlockType {
+  /// `{type:'image', attachment: <uploadImage 回执>}`
+  image,
+
+  /// `{type:'file', attachment: <uploadFile 回执>}`
+  file,
+}
+
+/// 一个可以直接塞进 `session/prompt` content 的附件块。
+class AttachmentBlock {
+  const AttachmentBlock({required this.type, required this.attachment});
+
+  final AttachmentBlockType type;
+
+  /// 内核上传回执里的引用（[UploadResult.ref]）。
+  final Map<String, dynamic> attachment;
+
+  /// wire 上的 `type` 字面量：`image` / `file`。
+  String get wireType =>
+      type == AttachmentBlockType.image ? 'image' : 'file';
+
+  /// 回执里的展示名（file 回执可能没有 name 键）。
+  String? get name => attachment['name'] as String?;
+
+  int? get bytes => (attachment['bytes'] as num?)?.toInt();
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'type': wireType,
+        'attachment': attachment,
+      };
 }
 
 /// `session/search` 的结果：命中行 + 是否还有更多。

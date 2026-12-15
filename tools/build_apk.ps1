@@ -86,7 +86,17 @@ $Targets = @(
 if (-not $Stage) {
   Write-Host '[1/4] flutter build apk --split-per-abi --release' -ForegroundColor Cyan
   Push-Location (Join-Path $Root 'dsh-flutter')
-  & 'G:\flutter\bin\flutter.bat' build apk --release --split-per-abi --no-pub
+  # Flutter 位置：优先 $env:FLUTTER_ROOT，其次 PATH 上的 flutter，都没有就报错退出。
+  $FlutterCmd = if ($env:FLUTTER_ROOT) {
+    Join-Path $env:FLUTTER_ROOT 'bin\flutter.bat'
+  } else {
+    $c = Get-Command flutter -ErrorAction SilentlyContinue
+    if ($c) { $c.Source } else {
+      Write-Error 'Flutter not found: set FLUTTER_ROOT or put flutter on PATH.'
+      exit 1
+    }
+  }
+  & $FlutterCmd build apk --release --split-per-abi --no-pub
   if ($LASTEXITCODE -ne 0) { Pop-Location; throw "flutter build 失败 (exit $LASTEXITCODE)" }
   Pop-Location
 } else {

@@ -14,6 +14,9 @@ add_library(dsh_core_engine STATIC
   agent_ops.cc
   # 会话自动续跑（rc2 session-auto-resume 的装配层：存储/恢复/端点/推帧）。
   auto_resume_ops.cc
+  # 子代理（原版 dsh-subagent / dsh-tool-subagent）S1-a：工具声明面与文案。
+  # 派发/结算那半边在 engine.cc 的成员函数体里（要用 Engine 私有成员）。
+  subagent_ops.cc
   feedback_ops.cc
   shell_ops.cc
   # plugin/render 与 plugin/invoke 的实现住在 src/pluginhost/render_rpc.cc

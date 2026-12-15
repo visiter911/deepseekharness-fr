@@ -16,6 +16,7 @@
 #include "dsh/core/bytes.h"
 #include "dsh/core/json.h"
 #include "dsh/core/status.h"
+#include "dsh/llm/openai.h"
 
 namespace dsh_test {
 
@@ -499,4 +500,168 @@ RUN_TEST(Json_ParseErrorCarriesOffset) {
   EXPECT_TRUE(!st.ok());
   EXPECT_EQ(st.code(), ErrorCode::kParse);
   EXPECT_TRUE(st.message().find(" at ") != std::string::npos);
+}
+
+// ---- base_url 的 /v1 重复 bug（1.9.16 真机：/prefix/v1 -> /prefix/v1/v1/... 404）----
+RUN_TEST(LlmEndpointPathDoesNotDuplicateV1) {
+  // 无版本段 -> 补 /v1
+  EXPECT_EQ(dsh::llm_headers::EndpointPathFor("", "/chat/completions"),
+            std::string("/v1/chat/completions"));
+  EXPECT_EQ(dsh::llm_headers::EndpointPathFor("/api", "/responses"),
+            std::string("/api/v1/responses"));
+  // 根路径 /v1：不再重复
+  EXPECT_EQ(dsh::llm_headers::EndpointPathFor("/v1", "/chat/completions"),
+            std::string("/v1/chat/completions"));
+  // **带前缀的 /v1（真机命中的那条）**：早先会拼成 /prefix/v1/v1/...
+  EXPECT_EQ(dsh::llm_headers::EndpointPathFor("/prefix/v1", "/chat/completions"),
+            std::string("/prefix/v1/chat/completions"));
+  EXPECT_EQ(dsh::llm_headers::EndpointPathFor("/prefix/v1", "/responses"),
+            std::string("/prefix/v1/responses"));
+  // 尾斜杠同样按 /v1 结尾处理（base_url 常写成 .../v1/）
+  EXPECT_EQ(dsh::llm_headers::EndpointPathFor("/prefix/v1/", "/chat/completions"),
+            std::string("/prefix/v1/chat/completions"));
+  // 形似但不是 /v1 结尾路径段（如 /api/v10 或 /v1beta）不能被当成版本段
+  EXPECT_EQ(dsh::llm_headers::EndpointPathFor("/api/v1beta", "/chat/completions"),
+            std::string("/api/v1beta/v1/chat/completions"));
+  EXPECT_EQ(dsh::llm_headers::EndpointPathFor("/v10", "/chat/completions"),
+            std::string("/v10/v1/chat/completions"));
+}
+
+// ---- 图片输入通道（1.9.16：用户发图模型看不到）----
+RUN_TEST(LlmUserContentPartsShape) {
+  // 纯文本（images 为空）：form 一——直接不发 part，由调用方保持 string 形状。
+  const dsh::Json no_parts =
+      dsh::llm_headers::UserContentParts("hello", std::vector<dsh::LlmImage>{});
+  EXPECT_TRUE(no_parts.is_array());
+  EXPECT_EQ(static_cast<int>(no_parts.array().size()), 1);  // 只有 text part
+  EXPECT_EQ(no_parts.array()[0].get_string("type"), std::string("text"));
+  EXPECT_EQ(no_parts.array()[0].get_string("text"), std::string("hello"));
+
+  // 文本 + 一张图：text part 在前，image_url data URL 在后。
+  dsh::LlmImage image;
+  image.media_type = "image/png";
+  image.base64 = "iVBORw0KGgo=";
+  const dsh::Json with_img = dsh::llm_headers::UserContentParts("看图", {image});
+  EXPECT_EQ(static_cast<int>(with_img.array().size()), 2);
+  EXPECT_EQ(with_img.array()[1].get_string("type"), std::string("image_url"));
+  const dsh::Json* url = with_img.array()[1].find("image_url");
+  EXPECT_TRUE(url != nullptr);
+  EXPECT_EQ(url->get_string("url"), std::string("data:image/png;base64,iVBORw0KGgo="));
+
+  // 空正文：只有图片，没有 text part。
+  const dsh::Json img_only = dsh::llm_headers::UserContentParts("", {image});
+  EXPECT_EQ(static_cast<int>(img_only.array().size()), 1);
+  EXPECT_EQ(img_only.array()[0].get_string("type"), std::string("image_url"));
+
+  // 不可用的图片（base64 或 mediaType 为空）被跳过：调用方据此回退字符串形状。
+  dsh::LlmImage broken;
+  broken.media_type = "image/png";
+  broken.base64 = "";
+  EXPECT_EQ(static_cast<int>(dsh::llm_headers::UserContentParts("", {broken})
+                                 .array()
+                                 .size()),
+            0);
+}
+
+// ---- 有真图时不拼 TextOnlyImageText 占位（1.9.16 反馈续）----
+//
+// 这条钉住「text part 只含正文」：带图消息经 UserContentParts 产出的 text part
+// 必须与传入正文逐字一致，不能出现 image omitted 占位。
+RUN_TEST(LlmUserTextPartHasNoImagePlaceholder) {
+  dsh::LlmImage image;
+  image.media_type = "image/png";
+  image.base64 = "iVBORw0KGgo=";
+  const dsh::Json parts = dsh::llm_headers::UserContentParts("看这张图", {image});
+  EXPECT_EQ(static_cast<int>(parts.array().size()), 2);
+  const std::string part_text = parts.array()[0].get_string("text");
+  EXPECT_EQ(part_text, std::string("看这张图"));
+  EXPECT_TRUE(part_text.find("image omitted") == std::string::npos);
+  EXPECT_TRUE(part_text.find("accepts text only") == std::string::npos);
+
+  // 纯图消息（正文空）：只有 image part，没有 text part —— 也就不可能带占位。
+  const dsh::Json img_only = dsh::llm_headers::UserContentParts("", {image});
+  EXPECT_EQ(static_cast<int>(img_only.array().size()), 1);
+  EXPECT_EQ(img_only.array()[0].get_string("type"), std::string("image_url"));
+}
+
+// ---- 1.9.18：带图消息跨轮后 400 empty_message_content ----
+//
+// 现场：user/message 里有 text+image（或纯 image）块；AgentLoop 的
+// NormalizeInjectedHistory 把 content 字符串包成 [{type:'text'}]，于是 content 虽
+// 仍是数组却**只剩 text**。早先取图时 `content 是数组就取它`，blocks 分支走不到 ->
+// 图片 ref 丢失 -> 纯图片历史 content 为空 -> OpenAI 400。
+RUN_TEST(LlmImageSourceBlocksPrefersCarriedBlocks) {
+  dsh::Json image_block(dsh::JsonObject{});
+  image_block["type"] = dsh::Json(std::string("image"));
+  image_block["attachment"] = dsh::Json(dsh::JsonObject{
+      {std::string("attachmentId"), dsh::Json(std::string("sha256:abc"))},
+      {std::string("mediaType"), dsh::Json(std::string("image/png"))},
+      {std::string("bytes"), dsh::Json(static_cast<std::int64_t>(3))},
+      {std::string("width"), dsh::Json(static_cast<std::int64_t>(1))},
+      {std::string("height"), dsh::Json(static_cast<std::int64_t>(1))}});
+
+  // 1) 纯图片历史（规整后 content 是「空 text 块」数组）：必须从 blocks 取到图片。
+  dsh::Json pure_image(dsh::JsonObject{});
+  pure_image["role"] = dsh::Json(std::string("user"));
+  pure_image["content"] = dsh::Json(dsh::JsonArray{dsh::Json(dsh::JsonObject{
+      {std::string("type"), dsh::Json(std::string("text"))},
+      {std::string("text"), dsh::Json(std::string(""))}})});
+  pure_image["blocks"] = dsh::Json(dsh::JsonArray{image_block});
+  const dsh::Json* src = dsh::llm_headers::ImageSourceBlocks(pure_image);
+  EXPECT_TRUE(src != nullptr);
+  EXPECT_EQ(static_cast<int>(src->array().size()), 1);
+  EXPECT_EQ(src->array()[0].get_string("type"), std::string("image"));
+
+  // 2) text+image 历史：blocks 里两类块都在（下游据 type 分流）。
+  dsh::Json text_block(dsh::JsonObject{{std::string("type"), dsh::Json(std::string("text"))},
+                                       {std::string("text"), dsh::Json(std::string("看图"))}});
+  dsh::Json mixed = pure_image;
+  mixed["blocks"] = dsh::Json(dsh::JsonArray{text_block, image_block});
+  src = dsh::llm_headers::ImageSourceBlocks(mixed);
+  EXPECT_TRUE(src != nullptr);
+  EXPECT_EQ(static_cast<int>(src->array().size()), 2);
+
+  // 3) 纯文本历史（没有 blocks 键）：回落到 content 数组，行为与改动前一致。
+  dsh::Json plain(dsh::JsonObject{});
+  plain["role"] = dsh::Json(std::string("user"));
+  plain["content"] = dsh::Json(dsh::JsonArray{text_block});
+  src = dsh::llm_headers::ImageSourceBlocks(plain);
+  EXPECT_TRUE(src != nullptr);
+  EXPECT_EQ(static_cast<int>(src->array().size()), 1);
+  // 纯文本历史里没有 image 块 -> 下游不会产 images（请求保持 string 形状）。
+  EXPECT_EQ(src->array()[0].get_string("type"), std::string("text"));
+
+  // 4) 当前轮 pending message：有 blocks 就用 blocks（与 content 数组同形也一致）。
+  dsh::Json pending(dsh::JsonObject{});
+  pending["role"] = dsh::Json(std::string("user"));
+  pending["content"] = dsh::Json(dsh::JsonArray{text_block, image_block});
+  src = dsh::llm_headers::ImageSourceBlocks(pending);
+  EXPECT_TRUE(src != nullptr);
+  EXPECT_EQ(static_cast<int>(src->array().size()), 2);
+
+  // 5) 非 user 消息永远不当作图片来源（assistant 里不该有图）。
+  dsh::Json assistant = mixed;
+  assistant["role"] = dsh::Json(std::string("assistant"));
+  EXPECT_TRUE(dsh::llm_headers::ImageSourceBlocks(assistant) == nullptr);
+
+  // 6) content 是字符串（未经规整的旧历史）：没有数组可给 -> nullptr。
+  dsh::Json stringy(dsh::JsonObject{});
+  stringy["role"] = dsh::Json(std::string("user"));
+  stringy["content"] = dsh::Json(std::string("纯文本"));
+  EXPECT_TRUE(dsh::llm_headers::ImageSourceBlocks(stringy) == nullptr);
+}
+
+// 纯图片历史在下一轮必须产出**非空** content（否则 400 empty_message_content）。
+RUN_TEST(LlmPureImageHistoryYieldsNonEmptyContent) {
+  dsh::LlmImage image;
+  image.media_type = "image/png";
+  image.base64 = "iVBORw0KGgo=";
+  // 规整后的纯图片历史：正文被包成空 text，真正的正文是空串。
+  const dsh::Json parts = dsh::llm_headers::UserContentParts("", {image});
+  EXPECT_TRUE(parts.is_array());
+  EXPECT_EQ(static_cast<int>(parts.array().size()), 1);
+  EXPECT_EQ(parts.array()[0].get_string("type"), std::string("image_url"));
+  const dsh::Json* url = parts.array()[0].find("image_url");
+  EXPECT_TRUE(url != nullptr);
+  EXPECT_TRUE(url->get_string("url").rfind("data:image/png;base64,", 0) == 0);
 }

@@ -53,7 +53,7 @@
 //
 // 用法（见 tools/build_bridge_probe.ps1 第八段）：
 //   adb push image_plugin_probe /data/local/tmp/
-//   adb push "G:\deepseek harness\dsh-image-gen" /data/local/tmp/dsh-image-gen
+//   adb push "<repo-root>\dsh-image-gen" /data/local/tmp/dsh-image-gen
 //   adb shell chmod 755 /data/local/tmp/image_plugin_probe
 //   adb shell /data/local/tmp/image_plugin_probe
 #include <atomic>

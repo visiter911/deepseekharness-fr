@@ -35,6 +35,18 @@ struct LlmToolCall {
 /// 工具调用要求**成对**出现：assistant 消息带 `tool_calls`，紧跟的 tool 消息
 /// 带 `tool_call_id`。少任一半，服务端会以 400/502 拒绝整个请求
 /// （实测：只发 tool 结果、assistant 侧丢了 tool_calls，网关回 502）。
+/// 一条随消息发送的图片（已从附件库读回的原始字节，base64 编码）。
+///
+/// 为什么存 base64 而不是原字节：下游两个适配器都直接要 base64 串
+/// （OpenAI 的 data URL、Anthropic 的 source.data），在这里编码一次比
+/// 各适配器各编一次省事，也避免把几 MB 的 vector<char> 复制两遍。
+struct LlmImage {
+  /// 例如 "image/png" / "image/jpeg" / "image/webp" / "image/gif"。
+  std::string media_type;
+  /// 标准 base64（含 padding）的图片字节。
+  std::string base64;
+};
+
 struct LlmMessage {
   std::string role;
   std::string content;
@@ -69,6 +81,20 @@ struct LlmMessage {
   /// 缺这个通道时，工具失败对模型表现为「成功但输出是错误文本」——
   /// 模型会继续基于那段文本推理，而不是换一条路重试。
   bool is_error = false;
+
+  // ---- 图片输入通道（1.9.16：用户发图模型看不到）----
+  //
+  // 原版 dsh-llm/src/types.ts:68-119 的 ContentBlock 里 image 块是
+  //   {type:'image', attachment: ImageAttachmentRef}；请求适配器再把它投影成
+  // 各协议的图片字段（pi-ai 的 openai-completions: `{type:'image_url',
+  // image_url:{url:'data:<mime>;base64,<...>'}}`；anthropic: `{type:'image',
+  // source:{type:'base64', media_type, data}}`）。
+  //
+  // 本内核原先只有 content 一个字符串，图片在投影期就被压成了占位文本
+  // （attachment::TextOnlyImageText），base64 从未进入请求。这条通道把
+  // 「已存进附件库的图片字节」带上来，由 openai.cc / anthropic.cc 各自投影。
+  /// 一条消息附带的图片（仅 user 用）。空 = 纯文本消息，请求形状逐字节不变。
+  std::vector<LlmImage> images;
 
   /// 思考内容（assistant 专用，来自 reasoning 内容块）。
   ///
@@ -513,6 +539,85 @@ inline std::size_t AppendExtraHeaders(
     ++appended;
   }
   return appended;
+}
+
+/// base_url 的 path 段（已去尾斜杠；根路径为空串）-> 端点路径。
+///
+/// **/v1 重复 bug 的修法**（1.9.16 真机：网关对 /prefix/v1/v1/chat/completions 回 404）：
+/// 早先只在 `path == "/v1"`（精确等值）时清空，于是
+///   base_url = http://h/prefix/v1  -> /prefix/v1 + /v1/chat/completions = /prefix/v1/v1/...
+/// 现在改成**前缀无关的「以 /v1 结尾」判定**：只要 path 以 /v1（或 /v1/）结尾就不再重复追加。
+/// 与 anthropic.cc:167-172 的既有口径一致（那份早就是「结尾判」而不是「等值判」）。
+///
+/// @param base_path base_url 的 path 段，如 ""、"/v1"、"/prefix/v1"、"/api"。
+/// @param endpoint  端点后缀，如 "/chat/completions" 或 "/responses"。
+/// @returns 拼好的路径，**总是以 endpoint 开头前带版本段**：
+///          无 /v1 结尾 -> base_path + "/v1" + endpoint；有 -> base_path + endpoint。
+inline std::string EndpointPathFor(std::string_view base_path, std::string_view endpoint) {
+  std::string path(base_path);
+  while (!path.empty() && path.back() == '/') path.pop_back();
+  // 「以 /v1 结尾」两端都要判：'/v1' 本身就是结尾；'/prefix/v1' 同样命中。
+  const std::size_t version_len = 3;  // "/v1"
+  const bool ends_with_v1 =
+      path.size() >= version_len &&
+      path.compare(path.size() - version_len, version_len, "/v1") == 0;
+  if (!ends_with_v1) path += "/v1";
+  path += endpoint;
+  return path;
+}
+
+/// 一条带图片的 user 消息的 content array（OpenAI 兼容 chat/completions 形状）。
+///
+/// 形状取自 pi-ai openai-completions 的图片块投影：先 text part（正文非空才发），
+/// 再每张图一个 image_url part（url 为 `data:<mime>;base64,<...>`）。
+/// @param text   正文；空串不产出 text part（原版数组分支同样「非空才 push」）。
+/// @param images 图片列表；base64 或 mediaType 为空的条目跳过。
+/// @returns content 数组；**空数组表示没有任何可用 part**，调用方应回退成字符串形状。
+/// 从一条（可能经过历史规整的）消息里取出**图片块数组**（纯函数，供单测与实现共用）。
+///
+/// 取数优先级（1.9.18 400 `empty_message_content` 的根因）：
+///   1. 有 `blocks` 数组就用它 —— 那是 RebuildHistoryFromEvents 原样带上的**原始块数组**；
+///   2. 否则用 `content` 是数组时的它本身 —— 同一轮内刚提交的 pending message 是这个形状。
+///
+/// 为什么 `blocks` 必须优先：跨轮历史先经 agent_loop.cc 的 NormalizeInjectedHistory，
+/// 那里把 content 字符串包成 `[{type:'text', ...}]` —— 此时 content 虽仍是数组，但
+/// **只剩 text 块**。若优先取 content，图片 ref 就全丢了，纯图片历史会被压成空内容。
+///
+/// @param message 历史消息对象（含 role/content，可能含 blocks）。
+/// @returns 可作为图片来源的块数组；没有则 nullptr。
+inline const Json* ImageSourceBlocks(const Json& message) {
+  if (message.get_string("role") != "user") return nullptr;
+  if (const Json* carried = message.find("blocks");
+      carried != nullptr && carried->is_array()) {
+    return carried;
+  }
+  if (const Json* content = message.find("content");
+      content != nullptr && content->is_array()) {
+    return content;
+  }
+  return nullptr;
+}
+
+inline Json UserContentParts(std::string_view text,
+                             const std::vector<LlmImage>& images) {
+  JsonArray parts;
+  if (!text.empty()) {
+    JsonObject part;
+    part.emplace_back("type", Json(std::string("text")));
+    part.emplace_back("text", Json(std::string(text)));
+    parts.push_back(Json(JsonObject(std::move(part))));
+  }
+  for (const LlmImage& image : images) {
+    if (image.base64.empty() || image.media_type.empty()) continue;
+    JsonObject url;
+    url.emplace_back("url", Json(std::string("data:") + image.media_type +
+                                    ";base64," + image.base64));
+    JsonObject part;
+    part.emplace_back("type", Json(std::string("image_url")));
+    part.emplace_back("image_url", Json(JsonObject(std::move(url))));
+    parts.push_back(Json(JsonObject(std::move(part))));
+  }
+  return Json(std::move(parts));
 }
 
 }  // namespace llm_headers

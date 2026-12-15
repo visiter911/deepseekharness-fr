@@ -18,6 +18,8 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import 'accept_pointer.dart';
+
 import '../dsh/theme.dart';
 import 'recovery_card.dart';
 
@@ -112,25 +114,39 @@ class _RecoveryCardState extends State<RecoveryCard> {
     final AutoResumeView? view = widget.view;
     // 原版 `:277`：没有视图或没有内容 → 不渲染。
     if (view == null || view.isEmpty) return const SizedBox.shrink();
-    // 原版 `RecoveryCard.tsx:278` 的 `pending = sentFrom === view`：发出决定的那一帧
-    // 之后、下一帧到达之前，控件保持禁用。
-    final bool pending = _sentFrom != null;
+    // 原版 `RecoveryCard.tsx:278` 的 `pending = sentFrom === view`：只有**发出决定
+    // 的那一帧**处于禁用；一旦新帧（resuming / resumed / earlierRuns）替换掉它，
+    // pending 自动解除。早先写成 `_sentFrom != null` —— 新帧到了也永远禁用，
+    // 恢复卡就再也关不掉（1.9.16 真机回归）。
+    final AutoResumeView? sentFrom = _sentFrom;
+    final bool pending = sentFrom != null && identical(sentFrom, view);
     final List<AutoResumeItem> awaiting = view.awaiting;
     final List<AutoResumeItem> progress = view.progress;
 
     // 实际宽度在布局时才知道，这里用 LayoutBuilder 拿容器宽；
     // 拿不到有界宽（父级是 Stack 的松散约束）时退回屏幕宽。
     final double screenWidth = MediaQuery.sizeOf(context).width;
-    return LayoutBuilder(
-      builder: (BuildContext context, BoxConstraints constraints) {
-        final double frameWidth = constraints.maxWidth.isFinite &&
-                constraints.maxWidth != double.infinity
-            ? constraints.maxWidth
-            : screenWidth;
-        final bool narrow = frameWidth < 480;
-        return Align(
-          alignment: narrow ? Alignment.topCenter : Alignment.topRight,
-          child: Padding(
+    // 根节点必须是**自己多大就多大**、且约束有限：Stack 的 loose 约束下若直接
+    // 把父约束交给 LayoutBuilder/Align，卡片会撑满整块区域，点击区变成覆盖全页
+    // （1.9.16 真机：会话列表 / 历史会话点不开）。旧的 `width: double.infinity`
+    // 定位还会给子级**紧约束 infinity**，内部 Transform 算出非法矩阵并刷屏。
+    // 这里外层用 shrinkWrap 的 Align（宽度仍由有限 maxWidth 决定、高度按子件），
+    // 卡片因此只占右上角那块矩形。
+    return Align(
+      alignment: Alignment.topRight,
+      widthFactor: 1,
+      heightFactor: 1,
+      child: LayoutBuilder(
+        builder: (BuildContext context, BoxConstraints constraints) {
+          final double frameWidth = constraints.maxWidth.isFinite &&
+                  constraints.maxWidth != double.infinity
+              ? constraints.maxWidth
+              : screenWidth;
+          final bool narrow = frameWidth < 480;
+          // 宽度必须是**有限值**：double.infinity 会让 Align 的 shrinkWrap 失效。
+          final double cardWidth = narrow ? frameWidth - 24 : 320;
+          // 留白不参与命中（见下）：这里只负责位置与间距，不吞事件。
+          return Padding(
             padding: EdgeInsets.only(
               top: 84,
               left: narrow ? 12 : 16,
@@ -138,10 +154,17 @@ class _RecoveryCardState extends State<RecoveryCard> {
             ),
             child: ConstrainedBox(
               constraints: BoxConstraints(
-                maxWidth: narrow ? double.infinity : 320,
+                maxWidth: cardWidth,
+                minWidth: cardWidth,
                 maxHeight: 600,
               ),
-              child: Material(
+              // 命中只限**面板本体**：84 / 12 / 16 的留白里点到的是下层页面
+              // （会话列表 / 抽屉），面板身上才由卡片接管。留白在 Padding 里，
+              // 所以这里用 AcceptPointer 稳稳地包住面板，留白本身不参与命中
+              // （Padding 的 hitTest 只测子件，留白本来就透明）。
+              child: AcceptPointer(
+                accepting: true,
+                child: Material(
                 color: Colors.transparent,
                 child: Container(
                   padding: const EdgeInsets.all(16),
@@ -214,10 +237,11 @@ class _RecoveryCardState extends State<RecoveryCard> {
                   ),
                 ),
               ),
+              ),
             ),
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 }

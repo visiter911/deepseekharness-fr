@@ -212,6 +212,27 @@ Status ScheduleCreate(const Json& args, Json* value, void* user) {
   if (target != nullptr && !target->is_null() && !target->is_object()) {
     return InputInvalid("'target' must be an object");
   }
+  // ---- 委派子会话禁止作为投递目标（rc2 schedule/src/index.ts:704,717）----
+  //
+  // 原版判据：`delegationDepthOf(agent) > 0` 对活 Agent；对已存储的会话读 header 的
+  // delegationDepth（同文件 :666-667 的注释写明了这两条路）。错误码 `subagent_session`，
+  // 文案逐字照 :121 的 SUBAGENT_SESSION_REFUSAL。
+  //
+  // `is_delegated_child` 由装配层注入（未装配时跳过本保护，行为与改动前一致）。
+  {
+    const EndpointContext* ctx = Ctx(user);
+    if (ctx != nullptr && ctx->is_delegated_child &&
+        target != nullptr && target->is_object()) {
+      const std::string sid = target->get_string("sessionId");
+      if (!sid.empty() && ctx->is_delegated_child(sid)) {
+        return Status::Error(
+            ErrorCode::kArgumentsInvalid,
+            "This Session belongs to subagent routing, which never receives reminder "
+            "delivery.",
+            "{\"subcode\":\"subagent_session\"}");
+      }
+    }
+  }
 
   // store 落盘的是它收到的 request，所以把校验后的 trim 结果回写进去，
   // 否则客户端填的空格会被永久保存。

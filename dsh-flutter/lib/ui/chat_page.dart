@@ -14,6 +14,12 @@ import '../dsh/reference_item.dart';
 import '../dsh/session_info.dart';
 import '../dsh/slash_command.dart';
 import '../dsh/paths.dart';
+import '../dsh/attachment_picker.dart'
+    show AttachmentPicker, PickOutcome;
+import '../dsh/composer_attachments.dart'
+    show ComposerAttachmentKind, ComposerAttachmentsRail;
+import 'composer_attachment_draft.dart'
+    show ComposerAttachmentDraft, PendingAttachment, intakePicked, uploadPending;
 import '../dsh/chat_process_seat.dart'
     show
         PresentationPolicy,
@@ -22,7 +28,8 @@ import '../dsh/chat_process_seat.dart'
         TurnProcessSeat,
         scanProcessGroups,
         turnProcessSeat;
-import '../dsh/process_groups.dart' show ProcessGroup, isProcessMember;
+import '../dsh/process_groups.dart'
+    show ProcessGroup, ProcessRoot, isProcessMember;
 import '../dsh/turn_process.dart' show TurnProcessInfo;
 import '../dsh/theme.dart';
 import 'agent_preset.dart';
@@ -58,8 +65,8 @@ import 'schedule_format.dart' show ScheduleRecordView;
 import 'schedule_turn_card_model.dart'
     show ScheduleCardModel, scheduleCreateCardModel, scheduleResultText;
 import 'task_detail_page.dart';
-import 'skill_slash_menu.dart';
 import 'session_drawer.dart';
+import 'skill_slash_menu.dart';
 import 'skill_view.dart' show decodeSkillsList;
 import 'sliding_sidebar.dart';
 import 'stats_view.dart';
@@ -140,6 +147,13 @@ class ComposerImeGuard {
 ///   有内容时是消息列；
 /// - 底部：输入卡，圆角 28（`--dsw-radius-panel`）、0.5px 描边、柔和阴影。
 class ChatPage extends StatefulWidget {
+  /// 吸附阈值：离底部多远算「已经离开」（原版 24px 滞回）。
+  /// 公开给测试钉值；页面内部用 _ChatPageState 的同名私有常量。
+  static const double kConversationDetachPx = 24.0;
+
+  /// 距底不超过它就算「贴底」：切回对话时据此决定停在底部。
+  static const double kConversationAttachPx = 8.0;
+
   const ChatPage({
     super.key,
     required this.baseUrl,
@@ -192,6 +206,107 @@ class _ChatPageState extends State<ChatPage> {
   /// 作业段的 key：需要外部触发刷新时用它。
   final _jobsKey = GlobalKey<JobsPanelState>();
   bool _sending = false;
+
+  // ---- r3z：待发送附件（图片/文件）----
+
+  /// 附件草稿（按会话隔离：切会话即重建，原版草稿同样按会话隔离）。
+  ComposerAttachmentDraft? _attachments;
+
+  /// 选择器（MethodChannel `dsh/files`）；测试可替换。
+  final AttachmentPicker _picker = const AttachmentPicker();
+
+  /// 当前会话的附件草稿（会话变了就新建一份空的）。
+  ComposerAttachmentDraft get _attachmentDraft {
+    final String sid = _client.sessionId ?? '';
+    final ComposerAttachmentDraft? cur = _attachments;
+    if (cur != null && cur.sessionId == sid) return cur;
+    final ComposerAttachmentDraft fresh = ComposerAttachmentDraft(sessionId: sid);
+    _attachments = fresh;
+    return fresh;
+  }
+
+  /// 附件状态变化后刷新界面（与草稿一样，会话变了就走 getter 重建）。
+  void _onAttachmentsChanged() {
+    if (!mounted) return;
+    setState(() {});
+  }
+
+  /// `+` 菜单里的「选择图片 / 选择文件」：开原生选择器并上传。
+  ///
+  /// 取消什么也不做；异常/上传失败用 SnackBar 或卡片状态提示，不崩。
+  Future<void> _pickAttachments(SkillSlashAttachment action) async {
+    // 先收起菜单，避免选择器返回后又弹回来。
+    setState(() {
+      _slashQuery = null;
+      _slashIndex = 0;
+    });
+    final PickOutcome outcome = action == SkillSlashAttachment.image
+        ? await _picker.pickImages()
+        : await _picker.pickFiles();
+    if (!mounted) return;
+    if (outcome.error != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(outcome.error!)),
+      );
+      return;
+    }
+    if (outcome.cancelled) return;
+    final String sid = _client.sessionId ?? '';
+    if (sid.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('会话未就绪，无法添加附件')),
+      );
+      return;
+    }
+    final ComposerAttachmentDraft draft = _attachmentDraft;
+    await intakePicked(
+      outcome.items,
+      kind: action == SkillSlashAttachment.image
+          ? ComposerAttachmentKind.image
+          : ComposerAttachmentKind.file,
+      draft: draft,
+      client: _client,
+      sessionId: sid,
+      onChanged: _onAttachmentsChanged,
+    );
+    if (!mounted) return;
+    if (draft.hasFailed) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('有附件上传失败，可点击重试或移除')),
+      );
+    }
+  }
+
+  /// 重传一条失败的附件。
+  Future<void> _retryAttachment(String id) async {
+    final PendingAttachment? item = _attachmentDraft.byId(id);
+    final String sid = _client.sessionId ?? '';
+    if (item == null || sid.isEmpty) return;
+    await uploadPending(
+      item,
+      client: _client,
+      sessionId: sid,
+      onChanged: _onAttachmentsChanged,
+    );
+  }
+
+  /// 移除一条附件（上传中/成功/失败都可）。
+  void _removeAttachment(String id) {
+    _attachmentDraft.remove(id);
+    _onAttachmentsChanged();
+  }
+
+  /// 附件轨（原版 `ComposerAttachments`）：挂在输入卡内、编辑器上方。
+  Widget _attachmentsRail() {
+    final ComposerAttachmentDraft draft = _attachmentDraft;
+    if (draft.isEmpty) return const SizedBox.shrink();
+    return ComposerAttachmentsRail(
+      attachments: draft.railAttachments,
+      uploads: draft.uploads,
+      remove: _removeAttachment,
+      retry: _retryAttachment,
+    );
+  }
 
   /// 斜杠命令目录（来自内核 `commands/list`），进页面拉一次。
   List<SlashCommand> _commands = const [];
@@ -761,8 +876,10 @@ class _ChatPageState extends State<ChatPage> {
   ///   * 离开：只要上翻超过 24px 就解除吸附。用户要求「上翻一点点就解除」，
   ///     而且 160px 的旧阈值意味着上翻半屏内都还在「贴底」，等于解不掉；
   ///   * 回来：要滑到 8px 以内才重新吸附，避免在边界上反复抖。
-  static const _detachPx = 24.0;
-  static const _attachPx = 8.0;
+  /// 距底超过它就算「离开底部」（对应原版 24px 滞回）。
+  static const double _detachPx = ChatPage.kConversationDetachPx;
+  /// 距底不超过它就算「贴底」，切回对话时据此决定停在底部。
+  static const double _attachPx = ChatPage.kConversationAttachPx;
 
   void _onScroll() {
     if (!_scroll.hasClients) return;
@@ -774,6 +891,52 @@ class _ChatPageState extends State<ChatPage> {
     if (away != _awayFromBottom) {
       setState(() => _awayFromBottom = away);
     }
+  }
+
+  /// 问题 C：切视图时记住对话列表的滚动位置。
+  ///
+  /// 切到「轨迹/统计」后对话列表被卸载，`ListView` 的 `ScrollController` 失去
+  /// client，切回来时 offset 归零 —— 用户看到「被拉到顶部」。这里在切走前记下
+  /// pixels 与 maxScrollExtent：
+  ///   * 原本贴底（距底 ≤ [kConversationDetachPx]）→ 记为「贴底」，切回后停在底部；
+  ///   * 否则记住具体 offset，切回后先跳到那里（列表尚未构建时留待首帧后再跳）。
+  /// 与原版的会话进入行为一致：进入会话默认在底部（`use-chat-scroll` 的
+  /// stickToBottom），而用户自己上翻后的位置不丢。
+  double? _restoredOffset;
+  bool _restoreToBottom = false;
+  bool _restoreScheduled = false;
+
+  void _selectViewTab(int i) {
+    if (i == _viewTab) return;
+    if (_viewTab == 0) _rememberConversationScroll();
+    setState(() => _viewTab = i);
+    if (i == 0) _restoreConversationScroll();
+  }
+
+  void _rememberConversationScroll() {
+    if (!_scroll.hasClients) return;
+    final ScrollPosition pos = _scroll.position;
+    if (!pos.hasContentDimensions) return;
+    _restoreToBottom = pos.maxScrollExtent - pos.pixels <= _attachPx;
+    _restoredOffset = pos.pixels;
+  }
+
+  /// 切回对话：等列表重新挂上 controller 后再恢复位置（首帧被调用时还没有 client）。
+  void _restoreConversationScroll() {
+    if (_restoreScheduled) return;
+    _restoreScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _restoreScheduled = false;
+      if (!mounted || !_scroll.hasClients) return;
+      final ScrollPosition pos = _scroll.position;
+      if (!pos.hasContentDimensions) return;
+      if (_restoreToBottom) {
+        _scroll.jumpTo(pos.maxScrollExtent);
+        return;
+      }
+      final double offset = (_restoredOffset ?? 0).clamp(0, pos.maxScrollExtent);
+      _scroll.jumpTo(offset);
+    });
   }
 
   void _jumpToBottom() {
@@ -994,11 +1157,22 @@ class _ChatPageState extends State<ChatPage> {
       return;
     }
     final text = _input.text.trim();
-    if (text.isEmpty || _sending) return;
+    // r3z：附件草稿。发送前必须全部上传成功（内核不收半成品）；
+    // 正文为空时只要有已上传附件就允许发（纯附件消息）。
+    final ComposerAttachmentDraft draft = _attachmentDraft;
+    final List<AttachmentBlock> blocks = draft.readyBlocks;
+    if (text.isEmpty && blocks.isEmpty) return;
+    if (draft.hasUploading) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('附件还在上传，请稍候')),
+      );
+      return;
+    }
+    if (_sending) return;
     // 草稿在**发送成功后**才清空。早期版本先 clear 再 await，
     // 网络失败时用户输入直接丢失（原版也是保留草稿可重提）。
     setState(() => _sending = true);
-    final err = await _client.send(text);
+    final err = await _client.send(text, attachments: blocks);
     if (!mounted) return;
     setState(() => _sending = false);
     if (err != null) {
@@ -1007,6 +1181,8 @@ class _ChatPageState extends State<ChatPage> {
       );
     } else {
       _input.clear();
+      // 附件草稿随正文一起清空（原版发送成功后 composer 的 attachments 归零）。
+      draft.clear();
       // 提交即清空草稿：存档同步删档（原版提交后草稿为空，
       // `bindDraftPersistence` 写的也是空快照，`composer_draft.dart:78-85` 会删文件）。
       final String? sid = _draftSessionId;
@@ -1071,7 +1247,7 @@ class _ChatPageState extends State<ChatPage> {
                                     labels: const ['对话', '轨迹', '统计'],
                                     active: _viewTab,
                                     pal: pal,
-                                    onSelect: (i) => setState(() => _viewTab = i),
+                                    onSelect: _selectViewTab,
                                   ),
                                 ),
                               ],
@@ -1199,6 +1375,15 @@ class _ChatPageState extends State<ChatPage> {
                             activeIndex: _slashIndex,
                             onPickCommand: _pickCommand,
                             onPickSkill: _pickSkill,
+                            // r3z：`+` 菜单里的「选择图片 / 选择文件」。
+                            // 只在真的能用（会话就绪）时列出，点了开原生选择器。
+                            attachments: _client.sessionId == null
+                                ? const <SkillSlashAttachment>[]
+                                : const <SkillSlashAttachment>[
+                                    SkillSlashAttachment.image,
+                                    SkillSlashAttachment.file,
+                                  ],
+                            onPickAttachment: _pickAttachments,
                           ),
                         // hero 阶段 composer 居中，有内容后才 dock 到底部）。
                         if (rows.isNotEmpty) _composer(pal, metrics),
@@ -1211,21 +1396,24 @@ class _ChatPageState extends State<ChatPage> {
               // 会话恢复卡（原版 `session-auto-resume` 的 `shell.overlay` 条目，
               // `RecoveryCard.module.css:1-33`：窗口右上、标题栏下 84px，
               // 窄屏 <480px 横跨窗口）。只覆盖右上角，不吃侧栏手势。
+              //
+              // 三条硬约束（1.9.16 真机回归逐条对出来的）：
+              //   * 不给 width/bottom，也不给 double.infinity：满屏定位会给子级带来
+              //     紧约束 infinity，内部 Transform 算出非法矩阵（logcat 刷
+              //     "TransformLayer is constructed with an invalid matrix"，卡片画成碎块、
+              //     顶栏被挤到屏外）；
+              //   * 命中只发生在**面板本体**：卡片内部用 AcceptPointer 包住面板，
+              //     面板外面那圈 84/12/16 留白由 Padding 的 IgnorePointer 忽略，
+              //     空视图时整块收缩为 SizedBox.shrink；卡片之外照旧落到
+              //     会话列表 / 抽屉。（注意不能再把 IgnorePointer 套在卡片外层：
+              //     那样连面板自己也收不到点击，关闭按钮点了没反应。）
               Positioned(
                 top: 0,
                 right: 0,
-                bottom: 0,
-                width: double.infinity,
-                child: IgnorePointer(
-                  ignoring: (_client.autoResumeView?.isEmpty ?? true),
-                  child: Align(
-                    alignment: Alignment.topRight,
-                    child: RecoveryCard(
-                      view: _client.autoResumeView,
-                      onDecide: _client.decideAutoResume,
-                      onOpenSession: _openAutoResumeSession,
-                    ),
-                  ),
+                child: RecoveryCard(
+                  view: _client.autoResumeView,
+                  onDecide: _client.decideAutoResume,
+                  onOpenSession: _openAutoResumeSession,
                 ),
               ),
               // hero 态（没有会话内容）时，原版顶栏是 headerBlank：高度 0，
@@ -2225,15 +2413,108 @@ class _ChatPageState extends State<ChatPage> {
     return StatsView(turns: folder.turns(), pal: pal);
   }
 
+  /// 逐轮扫描过程组（原版 `process-groups.ts:120-171` 的 rebuild 窗口按 turn 划分）。
+  ///
+  /// 原版每个 turn 有自己的 `ProcessState`，窗口只读该轮的行；本端早先把整段
+  /// rows 当成一轮交给 `scanProcessGroups`，结果：
+  ///   * `turnClosed` 只看「是不是当前轮」，当前轮的组**恒为未关闭**，
+  ///     组头永远停在运行态；
+  ///   * 组键与成员会把更早轮次的行一起算进来，组体里混进别的轮。
+  ///
+  /// 这里按 `turnId` 分组、逐轮调用同一个 `scanProcessGroups`，再把各轮的
+  /// roots 按**行序首位**合并（保证渲染顺序与 flow 一致）。
+  ProcessGroupsScan _scanGroupsByTurn(List<ChatRow> rows) {
+    if (rows.isEmpty) {
+      return const ProcessGroupsScan(
+        roots: <ProcessRoot>[],
+        groups: <String, ProcessGroup>{},
+      );
+    }
+    final Map<String, List<ChatRow>> byTurn = <String, List<ChatRow>>{};
+    final List<String> order = <String>[];
+    for (final ChatRow row in rows) {
+      final List<ChatRow> bucket = byTurn.putIfAbsent(row.turnId, () {
+        order.add(row.turnId);
+        return <ChatRow>[];
+      });
+      bucket.add(row);
+    }
+    final List<ProcessRoot> roots = <ProcessRoot>[];
+    final Map<String, ProcessGroup> groups = <String, ProcessGroup>{};
+    final String currentTurn = _client.turnKey;
+    for (final String turn in order) {
+      final ProcessGroupsScan scan = scanProcessGroups(
+        byTurn[turn]!,
+        // 当前轮看 client.turnOpen；更早的轮次一律已结束（原版 :104,138）。
+        turnClosed: (String t) => t != currentTurn || !_client.turnOpen,
+      );
+      roots.addAll(scan.roots);
+      groups.addAll(scan.groups);
+    }
+    return ProcessGroupsScan(roots: roots, groups: groups);
+  }
+
+  /// 一行正文的构造口（itemBuilder 与过程组成员共用）。
+  ///
+  /// 抽出来是因为过程组头必须**自己**构造成员行：`ListView.builder` 只在滚到
+  /// 该行时才跑它的 itemBuilder，组头（组首成员）在前，后序成员永远取不到。
+  Widget _rowBody(ChatRow row, {required bool tail}) {
+    final DshPalette pal = DshPalette.of(context);
+    return RepaintBoundary(
+      child: RowEntrance(
+        key: ValueKey('e-${row.id}'),
+        child: ChatRowView(
+          key: ValueKey(row.id),
+          row: row,
+          changes:
+              row.kind == ChatRowKind.changes ? _client.changesOf(row.turnId) : null,
+          client: _client,
+          // A34：Verbose 档（transcriptView === 'verbose'）的程序调用头行强制展开
+          // 且不可折叠（原版 `ToolCallTree.tsx:190-210` 的 `programCallsOpen`）。
+          programCallsForcedOpen: _transcriptView == TranscriptViewMode.verbose,
+          // 动作行只在**本轮收尾的助手行**上挂，和原版 turn-tail 一致。
+          isTurnTail: tail,
+          // 反馈按钮同样只挂在轮末动作行里（原版
+          // conversation.chat.assistant-actions 槽由 TurnTailNodeView.tsx:54-56 渲染）。
+          feedback: tail && row.kind == ChatRowKind.assistant && row.text.isNotEmpty
+              ? FeedbackButtons(
+                  pal: pal,
+                  client: _client,
+                  sessionId: _client.sessionId ?? '',
+                  messageId: row.id,
+                )
+              : null,
+          // 「点工具摘要里的文件路径」的宿主回调：行渲染器不自带导航能力，
+          // 落点由这一层定（原版 `ChatView.tsx:274-280`）。
+          // 用 State 自己的 context：`_rowCache` 缓存的 widget 跨帧存活，
+          // itemBuilder 的 context 滚出后会被回收。
+          onOpenFile: (String path, {int? line}) =>
+              openFilePreview(context, _client, path, line: line),
+          // 轮末用量（原版 turn-tail 的 `tokenUsage`），null 就不画、不补 0。
+          turnUsage:
+              _statsMode == StatsMode.detailed ? _client.turnUsageOf(row.turnId) : null,
+          // 轮末三档文案的判据与时刻（原版 `TurnProcessNodeView.tsx:20-30`）。
+          turnEndReasonKind: _client.turnEndReasonKind,
+          turnElapsedMs: _client.turnElapsedMs,
+          // 本回合创建的任务卡（原版 turn-tail 的 schedule-created 槽）。
+          turnScheduleCard: _scheduleCardFor(row),
+          // 技能 chip 名单（原版 `source.lexicon(session)`），目录未落定时为空。
+          skillNames: _skillNames(),
+          // 正文选区的「引用文本」动作：交回输入卡落成草稿引用块。
+          onQuoteSelection: _insertQuoteFromSelection,
+        ),
+      ),
+    );
+  }
+
   Widget _list(List<ChatRow> rows, DshPalette pal, ChatMetrics metrics,
       {bool running = false}) {
     // 过程组的两路结果（原版 process-groups.ts:94-96 的 roots + snapshots）。
     // 「这一轮是否已结束」按原版 :104,138 判定：当前轮看 client.turnOpen，
     // 更早的轮次一律已结束。
-    final ProcessGroupsScan scanGroups = scanProcessGroups(
-      rows,
-      turnClosed: (String t) => t != _client.turnKey || !_client.turnOpen,
-    );
+    // 问题 B：过程组**按 turnId 逐轮**扫描（见 _scanGroupsByTurn 的注释），
+    // 不再把整段 rows 当成一轮。
+    final ProcessGroupsScan scanGroups = _scanGroupsByTurn(rows);
     // 整轮控件的过程事实（turn/start 与 turn/end 两端的**事件时刻**，
     // 不是本地墙钟；原版 TurnProcessNodeView.tsx:22-23）。
     final TurnProcessInfo turnInfo = TurnProcessInfo(
@@ -2246,9 +2527,6 @@ class _ChatPageState extends State<ChatPage> {
     // foldedReplies 两个键未注册，按默认值（completion / all）。
     final PresentationPolicy policy =
         PresentationPolicy.forMode(_transcriptView);
-    // 本轮的组成员的构建结果，供组体复用（同一个 widget 实例只出现一次：
-    // 组成员不再在列表里单独占一行）。
-    final Map<String, Widget> memberWidgets = <String, Widget>{};
     final Map<String, String> groupKeyAt = <String, String>{};
     if (_cacheDark != pal.dark) {
       _cacheDark = pal.dark;
@@ -2264,6 +2542,13 @@ class _ChatPageState extends State<ChatPage> {
       groupKeyAt[group.members.first] = group.key;
     }
     _groupKeyAt = groupKeyAt;
+    // 成员行按 id / 下标反查（组头构建时后序成员还没进 itemBuilder）。
+    final Map<String, ChatRow> rowById = <String, ChatRow>{};
+    final Map<String, int> rowIndexById = <String, int>{};
+    for (int i = 0; i < rows.length; i++) {
+      rowById[rows[i].id] = rows[i];
+      rowIndexById[rows[i].id] = i;
+    }
     return ListView.builder(
       controller: _scroll,
       // 原版 `.scroll` 是 `16px calc(sideClearance + 16px)`，即上下 16、左右 32。
@@ -2326,69 +2611,9 @@ class _ChatPageState extends State<ChatPage> {
         }
         // RepaintBoundary：每行独立图层，滚动时复用已栅格化的位图。
         // RowEntrance：新行淡入 + 上移 8px，同一个 key 只播一次。
+        final Widget body = _rowBody(row, tail: tail);
         final Widget inner;
-        final Widget body = RepaintBoundary(
-          child: RowEntrance(
-            key: ValueKey('e-${row.id}'),
-            child: ChatRowView(
-              key: ValueKey(row.id),
-              row: row,
-                // 变更卡的数据按 turnKey 取；其它行传 null。
-                changes: row.kind == ChatRowKind.changes
-                    ? _client.changesOf(row.turnId)
-                    : null,
-                client: _client,
-                // A34：Verbose 档（transcriptView === 'verbose'）的程序调用头行强制展开
-                // 且不可折叠（原版 `ToolCallTree.tsx:190-210` 的 `programCallsOpen`）。
-                programCallsForcedOpen:
-                    _transcriptView == TranscriptViewMode.verbose,
-                // 动作行只在**本轮收尾的那条助手行**上挂，和原版 turn-tail 一致
-                // （见 ChatRowView.isTurnTail 的注释）。
-                isTurnTail: tail,
-                // 反馈按钮同样只挂在轮末动作行里（原版
-                // conversation.chat.assistant-actions 槽由 TurnTailNodeView.tsx:54-56
-                // 渲染，messageId 取 closing.finalNode）。
-                feedback: tail && row.kind == ChatRowKind.assistant && row.text.isNotEmpty
-                    ? FeedbackButtons(
-                        pal: DshPalette.of(context),
-                        client: _client,
-                        sessionId: _client.sessionId ?? '',
-                        messageId: row.id,
-                      )
-                    : null,
-                // 「点工具摘要里的文件路径」的宿主回调。原版由 ChatView 把
-                // openFile 注入整棵会话树（`ChatView.tsx:274-280` 的
-                // MarkdownDelegateProvider / owner props），工具行只负责指出
-                // 「哪条路径、哪一行」（`ToolRow.tsx:235-241`）。这里同款接线：
-                // 行渲染器不自带导航能力，落点由这一层定。
-                //
-                // 用 State 自己的 context（`this.context`）而不是 itemBuilder
-                // 的入参 context：本文件对已构建的行做了 `_rowCache` 复用
-                // （见下方 `cached.$2`），缓存的 widget 会跨帧存活，而
-                // itemBuilder 的 context 在行滚出后被回收，届时
-                // `Navigator.of(context)` 会抛 deactivated 错误。
-                onOpenFile: (String path, {int? line}) =>
-                    openFilePreview(this.context, _client, path, line: line),
-                // 轮末用量（原版 turn-tail 的 `tokenUsage`）。`detailed` 且本轮有
-                // 可结算用量时才给（`TurnTailNodeView.tsx:74-76`）；null 就是
-                // 「本版没有这颗」—— 组件侧整块不画，绝不补 0。
-                turnUsage: _statsMode == StatsMode.detailed
-                    ? _client.turnUsageOf(row.turnId)
-                    : null,
-                // 轮末三档文案的判据（原版 `TurnProcessNodeView.tsx:20-30`），
-                // 时间戳也按这一档显示（已停止 / 处理失败不出时刻）。
-                turnEndReasonKind: _client.turnEndReasonKind,
-                turnElapsedMs: _client.turnElapsedMs,
-                // 本回合创建的任务卡（原版 turn-tail 的 schedule-created 槽）。
-                turnScheduleCard: _scheduleCardFor(row),
-                // 技能 chip 名单（原版 `source.lexicon(session)`）。目录没落定时为空，
-                // 气泡保持纯文本（`user-text-rules.ts:26-28`）。
-                skillNames: _skillNames(),
-                // 正文选区的「引用文本」动作：选中片段交回输入卡落成草稿引用块。
-                onQuoteSelection: _insertQuoteFromSelection,
-              ),
-            ),
-        );
+
         // 过程组成员挂在组体里、组外独立成行；其余行（回复/输入/提示）各自成行。
         final bool memberRow = isProcessMember(row.kind);
         if (memberRow) {
@@ -2428,10 +2653,18 @@ class _ChatPageState extends State<ChatPage> {
             policy: policy,
             storedOpen: _turnProcessChoices[group.turn],
           );
+          // **在这里直接构造成员行**：`memberWidgets` 这种「边构建边填」的旁路
+          // 在 ListView.builder 下填不满 —— 组头（组首成员）先构建时，后序成员
+          // 的 itemBuilder 还没跑过，取到的永远是 null，组体因此恒空、箭头翻转也
+          // 没内容（1.9.16 真机：工具跑了 10 步，点开只有一行折叠头）。
+          // 行对象按 id 现取现建，与成员行是同一个 `_rowBody` 构造口。
           final List<Widget> members = <Widget>[];
           for (final String memberId in group.members) {
-            final Widget? w = memberWidgets[memberId];
-            if (w != null) members.add(w);
+            final ChatRow? member = rowById[memberId];
+            if (member == null) continue;
+            final int memberIndex = rowIndexById[memberId] ?? i;
+            members.add(_rowBody(member,
+                tail: _isTurnTail(rows, memberIndex)));
           }
           result = Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -2465,7 +2698,6 @@ class _ChatPageState extends State<ChatPage> {
         } else {
           result = inner;
         }
-        if (groupKey != null) memberWidgets[row.id] = body;
         _rowCache[row.id] = (row, result, tail);
         return result;
       },
@@ -2785,6 +3017,10 @@ class _ChatPageState extends State<ChatPage> {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
+          // r3z：待发送附件轨贴在编辑器**上方**（原版 `ComposerAttachments`
+          // 在 `.card` 内的编辑器之前，`InputBar.tsx:474-486`）。
+          // 没有附件时 `_attachmentsRail()` 返回零高度盒子。
+          _attachmentsRail(),
           Padding(
             // `.input`：`padding: 4px 8px 0 14px`。
             padding: const EdgeInsets.fromLTRB(14, 4, 8, 0),
@@ -2848,7 +3084,16 @@ class _ChatPageState extends State<ChatPage> {
           ValueListenableBuilder<TextEditingValue>(
             valueListenable: _input,
             builder: (context, value, _) {
-              final canSend = value.text.trim().isNotEmpty && !_sending;
+              // r3z：纯附件（正文为空但有附件）也允许发送 —— 与 DshClient.send
+              // 的同一判据（内核本来就接受纯附件 prompt）。
+              final ComposerAttachmentDraft draft = _attachmentDraft;
+              final bool hasReadyAttachment = draft.items.any(
+                  (PendingAttachment a) => a.ready);
+              final bool hasBlockingAttachment = draft.hasUploading;
+              final canSend = (value.text.trim().isNotEmpty ||
+                      hasReadyAttachment) &&
+                  !hasBlockingAttachment &&
+                  !_sending;
               return ComposerControls(
                 pal: pal,
                 models: _client.modelOptions,

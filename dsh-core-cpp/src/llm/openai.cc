@@ -636,13 +636,29 @@ std::string BuildRequestBody(const LlmRequest& req) {
       continue;
     }
     if (m.role == "user") {
-      // L931-937：user 的 content 恒为**字符串**（原版 L938-963 的数组分支
-      // 只在本内核没有的图片块场景触发）。空串照发 —— 原版 string 分支没有
-      // 「空则跳过」的判断（那个判断只在数组分支 L957-958）。
+      // L931-937：无图片时 content 恒为**字符串**（原版 L938-963 的数组分支只在
+      // 有图片块时触发）。空串照发 —— 原版 string 分支没有「空则跳过」的判断。
+      //
+      // **有图片时改用标准 content array**（1.9.16：用户发图模型看不到）：
+      //   [{type:'text', text:<正文>}, {type:'image_url',
+      //     image_url:{url:'data:<mediaType>;base64,<...>'}}, ...]
+      // 形状取自 pi-ai openai-completions 的图片块投影。空正文时不发 text part
+      // （原版数组分支 L957-958 同样是「非空才 push」），只剩图片也能成立。
       JsonObject mo;
       mo.emplace_back("role", Json(std::string("user")));
-      mo.emplace_back("content", Json(m.content));
-      messages.emplace_back(Json(std::move(mo)));
+      if (m.images.empty()) {
+        mo.emplace_back("content", Json(m.content));
+      } else {
+        // 纯函数拼 part（与单测同一份实现，见 openai.h 的 UserContentParts）。
+        const Json parts = llm_headers::UserContentParts(m.content, m.images);
+        // 图片全部不可用（base64 或 mediaType 为空）时退回字符串形状，
+        // 保证「带图片但什么都没带上」不会变成空 content 数组被服务端拒。
+        mo.emplace_back("content",
+                        parts.is_array() && !parts.array().empty()
+                            ? parts
+                            : Json(m.content));
+      }
+      messages.emplace_back(Json(JsonObject(std::move(mo))));
       last_role = "user";
       continue;
     }
@@ -1303,10 +1319,8 @@ Status OpenAiClient::Stream(const LlmRequest& req, DeltaCallback on_delta,
   Status st = ParseBaseUrl(req.base_url, &url);
   if (!st) return st;
 
-  // base_url 已经写到 /v1 的写法（官方文档常见）不再重复拼 /v1。
-  std::string path = url.path;
-  if (path == "/v1") path.clear();
-  path += "/v1/chat/completions";
+  // base_url 的 path 以 /v1 结尾（任意前缀）时不再重复拼 /v1（见 EndpointPathFor）。
+  const std::string path = llm_headers::EndpointPathFor(url.path, "/chat/completions");
 
   bool saw_finish = false;  // 见过 finish_reason（少数网关不发 [DONE]）
   // 工具调用累积槽：index -> 完整调用（流式分片要拼完才能交给上层）。
@@ -1656,10 +1670,8 @@ Status OpenAiClient::StreamResponses(const LlmRequest& req, DeltaCallback on_del
   Status st = ParseBaseUrl(req.base_url, &url);
   if (!st) return st;
 
-  // base_url 已经写到 /v1 的写法不再重复拼 /v1。
-  std::string path = url.path;
-  if (path == "/v1") path.clear();
-  path += "/v1/responses";
+  // 同 chat/completions：/v1 结尾（任意前缀）不再重复追加。
+  const std::string path = llm_headers::EndpointPathFor(url.path, "/responses");
 
   ExchangeOptions opts;
   opts.path = path;

@@ -129,6 +129,3 @@ dsh-flutter/proofs/*
 !dsh-flutter/proofs/p-a16k-hero.png
 !dsh-flutter/proofs/p-a16k-chat.png
 !dsh-flutter/proofs/p-a16k-session.png
-
-# 发布快照不含探针运行日志
-dsh-core-cpp/tools/probe-runs/

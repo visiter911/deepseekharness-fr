@@ -25,8 +25,8 @@
 //
 // 用法（见 tools/build_bridge_probe.ps1 第十段）：
 //   adb push plugin_matrix_probe /data/local/tmp/
-//   adb push "G:\deepseek harness\dsh-chat-preset"       /data/local/tmp/dsh-chat-preset
-//   adb push "G:\deepseek harness\dsh-custom-sysprompt"  /data/local/tmp/dsh-custom-sysprompt
+//   adb push "<repo-root>\dsh-chat-preset"       /data/local/tmp/dsh-chat-preset
+//   adb push "<repo-root>\dsh-custom-sysprompt"  /data/local/tmp/dsh-custom-sysprompt
 //   adb push "%USERPROFILE%\.dsh\plugins-src\dsh-agenthub"           /data/local/tmp/dsh-agenthub
 //   adb push "%USERPROFILE%\.dsh\plugins-src\dsh-lceda"              /data/local/tmp/dsh-lceda
 //   adb push "%USERPROFILE%\.dsh\plugins-src\dsh-live-tps"           /data/local/tmp/dsh-live-tps

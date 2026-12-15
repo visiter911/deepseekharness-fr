@@ -6,6 +6,35 @@
          这是特殊权限，必须用户在系统设置里手动授予（见 Java 侧 hasAllFilesAccess）。 -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
 
+    <!-- ===== 运行时权限（用户 2026-12-16：「应多尽多地申请，由用户评判」）=====
+         按功能相关的最小集合申请，通讯录 / 短信 / 位置 / 电话一律不申请。
+         MainActivity 首次启动时把这些「尚未授予」的权限一次性交给系统弹窗，
+         拒绝不影响启动，也不会每次启动重复弹（见 MainActivity 的 askable）。 -->
+
+    <!-- 拍照 / 录像、语音输入：相机与麦克风。 <uses-feature 的 required=false
+         保证没摄像头的设备也能装（只是这两个功能用不了）。 -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+
+    <!-- 图片 / 视频 / 音频选择与预览：API 33+ 用分类型媒体权限
+         （READ_MEDIA_*），API 34+ 另有「部分照片」的
+         READ_MEDIA_VISUAL_USER_SELECTED；32 及以下退回旧的
+         READ_EXTERNAL_STORAGE。写共享存储的旧写权限只在 28 及以下有效
+         （29 起走 MediaStore / SAF，不需要它）。 -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+
+    <!-- 通知（API 33+ 才是运行时权限）：后台任务与自动化任务的完成提醒。 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
     <application
         android:label="DSH"
         android:name="${applicationName}"

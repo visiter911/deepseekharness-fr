@@ -83,6 +83,9 @@
 // team_task_*（原版 dsh-tool-agent-team）：声明表 + 事件读写宏 + 分发器，
 // 实现全在 src/team/。头文件曾在并行重跑时被截断，已由 lead 从 .cc 的用法反推重建。
 #include "dsh/team/team_engine.h"
+// subagent（原版 dsh-subagent / dsh-tool-subagent）：声明面在 src/core/subagent_ops.{h,cc}，
+// 派发与结算需要 Engine 私有成员，所以那一半展开在本文件的成员函数体里。
+#include "subagent_ops.h"
 // 图片/文件附件（原版 dsh-attachment + dsh-attachment-local）：image/file 块的
 // 持久化引用投影与读取端点。实现与逐条原版出处见 src/attachment/attachment.h。
 #include "dsh/attachment/attachment.h"
@@ -721,6 +724,29 @@ Status Engine::Start() {
   schedules_ = std::make_unique<schedule::ScheduleStore>(config_.home_dir);
   (void)schedules_->Load();
   schedule_ctx_.store = schedules_.get();
+  // 委派子会话禁止作为日程投递目标（rc2 schedule/src/index.ts:704,717）。
+  // 判据取**会话头**的 delegationDepth（原版 delegationDepthOf 的存储侧等价物）：
+  // 热会话读缓存 header，冷会话读盘（ReadHeader 进 SessionStore 自己的锁，所以
+  // 本回调内**绝不**持 mu_）。
+  schedule_ctx_.is_delegated_child = [this](const std::string& session_id) -> bool {
+    if (session_id.empty()) return false;
+    SessionHeader header;
+    bool has_header = false;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      const auto it = sessions_.find(session_id);
+      if (it != sessions_.end()) {
+        header = it->second->folder.header();
+        has_header = true;
+      }
+    }
+    if (!has_header) {
+      if (store_ == nullptr) return false;
+      const Status read = store_->ReadHeader(session_id, &header, &has_header);
+      (void)read;
+    }
+    return has_header && header.delegation_depth > 0;
+  };
 
   // ---- 插件清单 ----
   plugins_ctx_.has_endpoint = [this](std::string_view name) { return router_.Contains(name); };
@@ -927,7 +953,19 @@ Status Engine::Start() {
   // 会话自动续跑（rc2 session-auto-resume）：必须在会话已加载、端点已注册之后。
   // 原版 init 的顺序见 index.ts:129-167（注册投影 -> 开存储 -> 写 settled=false ->
   // 扫描标记 -> publish -> pump）。
+  //
+  // 注意：StartAutoResume 只做装载/扫描/publish，**不在 Start 中途 pump** ——
+  // 恢复 worker 会立刻 RunPrompt（发请求、写日志），必须等本函数把所有成员
+  // （scheduler_、插件载入登记等）都初始化完、Start 真正返回后再起。
   StartAutoResume();
+
+  // 子代理开放派生：必须在所有成员初始化完之后（子会话线程会用到 store_/llm/pwsh 等）。
+  // 构造期 subagent_stopping_ 的初值是 true（表示「未开跑」），与 auto_resume 同一条
+  // 「三位初始化」纪律：中途失败时保持 true，Stop 不必再 join 一个空表。
+  {
+    std::lock_guard<std::mutex> lock(subagent_mu_);
+    subagent_stopping_ = false;
+  }
 
   // 调度线程必须在端点注册之后再启动：fire 回调会走 RunPrompt。
   //
@@ -1117,6 +1155,9 @@ Status Engine::Start() {
     plugin_load_running_ = false;
     plugin_load_cv_.notify_all();
   }
+  // 引擎初始化到此完成：现在才允许自动续跑的恢复 worker 起跑
+  // （原版是 Host 完全启动后激活插件；见 StartAutoResume 的注释）。
+  PumpAutoResume();
   return Status();
 }
 
@@ -1176,6 +1217,10 @@ void Engine::Stop() {
   // 会话自动续跑先停：它有存储写入与恢复 worker，必须在本对象拆解之前 join 完
   // （原版 :132-140 的 teardown effect 同一纪律：停下来之后不再写存储）。
   StopAutoResume();
+  // 子代理的一次性子会话线程：它们会在结束时向父会话 AppendEvent（用到本对象的
+  // store_/mu_），所以必须在引擎拆解前 join 到底 —— 不留 detached 悬空线程。
+  // 放在 StopAutoResume 之后：auto_resume 的恢复 worker 也可能通过子代理路径派生。
+  StopSubagentWorkers();
 
   // attachWait 的登记与挂接一并丢弃：Stop 之后不再有流，也不再发帧。
   questions::WaitAttachHub::Instance().DropAll();
@@ -1273,7 +1318,8 @@ SessionRuntime* Engine::FindSession(const std::string& session_id) {
 
 SessionRuntime* Engine::CreateSession(const std::string& workspace_id,
                                       const std::string& cwd,
-                                      const std::string& session_id) {
+                                      const std::string& session_id,
+                                      const SessionLineage* lineage) {
   // 场景：客户端连上内核后立刻 session/create（Flutter 侧 client.dart:147），
   // 用户可能一条消息都不发。这里**只建内存对象、不写盘**：SessionRuntime 里
   // 的 folder 还是 blank 状态（布尔 blank_ 初值 true），磁盘上不会出现
@@ -1307,6 +1353,9 @@ SessionRuntime* Engine::CreateSession(const std::string& workspace_id,
   //   isSeeded=false（本内核没有 fork 型 seed 前缀），delegationDepth=0（顶层会话），
   //   parentSession/origin/agentPreset 留空 —— 子代理能力（切片 C 及以后）才写它们，
   //   这里的默认值就是原版顶层会话的头（types.ts:95-136 里这几项全是可选）。
+  //
+  // `lineage` 非空时只覆盖四个血缘位（父会话 / origin / 深度 / isSeeded），
+  // 其余字段一律仍由本函数按现场状态给出 —— 见 engine.h 的 SessionLineage 注释。
   SessionHeader header;
   header.version = kSessionFormatVersion;
   header.id = id;
@@ -1314,6 +1363,12 @@ SessionRuntime* Engine::CreateSession(const std::string& workspace_id,
   header.cwd = runtime->cwd;
   header.is_seeded = false;
   header.delegation_depth = 0;
+  if (lineage != nullptr) {
+    header.parent_session = lineage->parent_session_id;
+    header.origin = lineage->origin;
+    header.delegation_depth = lineage->delegation_depth;
+    header.is_seeded = lineage->is_seeded;
+  }
   runtime->folder.SetHeader(header);
   SessionRuntime* raw = runtime.get();
   sessions_[id] = std::move(runtime);
@@ -4991,7 +5046,11 @@ bool ParticipatesInHistory(const Json& env) {
 ///
 /// @param events 会话事件（store_->ReadAll 的原样输出，每条带 type/seq/time/data）。
 /// @returns OpenAI chat 形状的 messages；空会话返回空数组。
-JsonArray RebuildHistoryFromEvents(const std::vector<Json>& events) {
+/// @param attachments_home 附件库的 $DSH_HOME；空串表示「没有附件库」（只做文本投影）。
+///        传入后，user 里**能读回字节**的 image 块不再拼 TextOnlyImageText 占位，
+///        它的图片改由 llm 层随消息发出（见 RunPrompt 的 LlmMessage 转换）。
+JsonArray RebuildHistoryFromEvents(const std::vector<Json>& events,
+                                   const std::string& attachments_home) {
   // ---- 第一步：折叠出「当前模型可见表面」（原版 foldSurface，surface.ts:600-615）----
   //
   // 这是 task-75 的核心：历史不再是「按日志顺序把五种事件线性拼起来」，而是
@@ -5045,7 +5104,27 @@ JsonArray RebuildHistoryFromEvents(const std::vector<Json>& events) {
     // 早先这里只拼 text 块，于是带附件的 user 消息投影成空串、整条被 continue
     // 丢掉 —— 客户端连「这张图存在过」都看不到。现在按原版同一条投影规则把
     // 这两类块的文本并进正文（**投影文本**逐字来自 content.ts，不是自创格式）。
-    const auto text_of = [](const Json* content) -> std::string {
+    // ---- 图片块：能读回字节的**不再拼占位**（1.9.16 反馈续）----
+    //
+    // 投影里给 image 块拼的是 TextOnlyImageText 占位（「this model accepts text only」）。
+    // 现在图片真的会随消息发给模型（LlmMessage::images），若仍留着占位，模型会同时
+    // 看到「图被省略」和真图 —— 用户的「模型看不到图」仍会复现。所以：
+    //   * 附件库可用且该图**能读回并校验通过** -> 跳过占位，只发真图；
+    //   * 读不到（ref 非法 / 文件缺失 / 校验不过 / 没有附件库） -> 保留占位，
+    //     降级成今天的纯文本行为（模型仍知道「这张图没发出去」）。
+    // file 块的 FileHandleText **保持不变**（文件走句柄文本，不走图片通道）。
+    const auto image_readable = [&attachments_home](const Json& block) -> bool {
+      if (attachments_home.empty()) return false;
+      const Json* ref_json = block.find("attachment");
+      if (ref_json == nullptr || !ref_json->is_object()) return false;
+      attachment::ImageAttachmentRef ref;
+      std::string reason;
+      if (!attachment::ImageRefFromJson(*ref_json, &ref, &reason)) return false;
+      attachment::LocalAttachmentStore store(attachments_home);
+      std::string bytes;
+      return store.ReadImage(ref, &bytes, &reason).ok();
+    };
+    const auto text_of = [&image_readable](const Json* content) -> std::string {
       std::string text;
       if (content == nullptr) return text;
       if (content->is_string()) return content->as_string();
@@ -5054,8 +5133,11 @@ JsonArray RebuildHistoryFromEvents(const std::vector<Json>& events) {
         const std::string block_type = block.get_string("type");
         if (block_type == "text") {
           text += block.get_string("text");
-        } else if (block_type == "image" || block_type == "file") {
+        } else if (block_type == "image") {
+          if (image_readable(block)) continue;  // 真图会随消息发出，不拼占位
           text += attachment::BlockWireText(block);
+        } else if (block_type == "file") {
+          text += attachment::BlockWireText(block);  // 文件句柄文本保持不变
         }
       }
       return text;
@@ -5084,11 +5166,27 @@ JsonArray RebuildHistoryFromEvents(const std::vector<Json>& events) {
     if (type == "user/message") {
       const Json* message = data->find("message");
       if (message == nullptr || !message->is_object()) message = data;
-      const std::string text = text_of(message->find("content"));
-      if (text.empty()) continue;
+      const Json* blocks = message->find("content");
+      const std::string text = text_of(blocks);
+      // 纯图片消息（没有正文）：只要里面有**能读回**的图片就不能丢 ——
+      // 丢掉它等于把用户发的图整条抹掉（占位文本也已按上面的规则跳过）。
+      bool sends_image = false;
+      if (blocks != nullptr && blocks->is_array()) {
+        for (const Json& block : blocks->array()) {
+          if (block.get_string("type") == "image" && image_readable(block)) {
+            sends_image = true;
+            break;
+          }
+        }
+      }
+      if (text.empty() && !sends_image) continue;
       JsonObject msg;
       msg.emplace_back("role", Json(std::string("user")));
       msg.emplace_back("content", Json(std::string(text)));
+      // 块数组**原样带上**：下游（RunPrompt 的 LlmMessage 转换）靠它取图片 ref。
+      // wire 消费方（自适应网关/插件）读的是 content 字符串，多这一个键不影响
+      // 任何既有形状 —— 没有图片块时它是「原样的 content」，文本请求逐字节不变。
+      if (sends_image) msg.emplace_back("blocks", *blocks);
       out.push_back(Json(std::move(msg)));
       continue;
     }
@@ -5802,6 +5900,47 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
           // message["isError"]），历史事件/插件转发里也可能是下划线写法。
           // 两个键都读，任一为 true 即为失败。
           lm.is_error = m.get_bool("isError", false) || m.get_bool("is_error", false);
+        }
+        // ---- 图片输入（1.9.16：用户发图模型看不到）----
+        //
+        // 历史投影把 image 块压成了占位文本（attachment::BlockWireText ->
+        // TextOnlyImageText），图片字节从未进入请求。这里在**已经拿到块数组**的
+        // 地方补一条图片通道：user 消息里的 {type:'image', attachment:{attachmentId...}}
+        // 用 LocalAttachmentStore 读回字节（同一 ref 的 digest/长度/宽高都会被校验，
+        // 见 ReadImage 的校验顺序），成功才带 base64。
+        //
+        // 失败降级：ref 非法 / 文件缺失 / 校验不过 —— 一律**不加图片**，
+        // 请求保持原来的纯文本形状（占位文本已在 content 里，模型仍知道「这张图没发出去」）。
+        // 这保证「图片读不到」绝不会让整轮请求失败。
+        // 图片 ref 的来源：**优先 `blocks`**。
+        //
+        // 为什么不能优先 content：跨轮历史会先过 AgentLoop 的 NormalizeInjectedHistory，
+        // 那里把 content 字符串包成 `[{type:'text', text}]` —— 此时 content 虽仍是
+        // 数组，但**只剩 text 块**，图片 ref 全没了。早先这里 `content 是数组就取它`，
+        // 于是 `blocks` 分支永远走不到：纯图片历史消息包成一个空 text 块、images 又为空，
+        // UserContentParts 产出空 content -> OpenAI 400 `empty_message_content`。
+        // 现在：user 且带 `blocks` 数组就以它为准（那才是原始块数组）；
+        // 没有 `blocks`（同一轮内刚提交的 pending message）才回落到 content 块数组。
+        // 纯文本历史不写 `blocks` 键，回落路径与改动前逐字节一致。
+        // 取块数组的判定收在 llm_headers::ImageSourceBlocks（纯函数，与单测同一份实现）。
+        const Json* image_blocks = llm_headers::ImageSourceBlocks(m);
+        if (lm.role == "user" && image_blocks != nullptr) {
+          attachment::LocalAttachmentStore image_store(config_.home_dir);
+          for (const auto& b : image_blocks->array()) {
+            if (b.get_string("type") != "image") continue;
+            const Json* ref_json = b.find("attachment");
+            if (ref_json == nullptr || !ref_json->is_object()) continue;
+            attachment::ImageAttachmentRef ref;
+            std::string reason;
+            if (!attachment::ImageRefFromJson(*ref_json, &ref, &reason)) continue;
+            std::string bytes;
+            if (!image_store.ReadImage(ref, &bytes, &reason).ok()) continue;
+            LlmImage image;
+            image.media_type = ref.media_type;
+            image.base64 = Base64Encode(Bytes(bytes));
+            if (image.media_type.empty() || image.base64.empty()) continue;
+            lm.images.push_back(std::move(image));
+          }
         }
         // 一条都不能省：assistant(tool_calls) 与紧随其后的 tool(tool_call_id)
         // 必须成对出现，中途丢一条服务端就会以 400/502 拒绝整个请求。
@@ -7136,6 +7275,21 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
     }
 
     if (name == "ask_question") {
+      // ---- 子代理禁止向人提问（rc2 user-questions/src/index.ts:144-149）----
+      //
+      // 原版判据是「调用方会话的 header.origin == 'subagent'」，拒绝文案逐字照抄：
+      // 子代理没有人坐在它对面，问题必须回到它的最终结果里由父会话再问。
+      if (session->folder.header().origin == "subagent") {
+        const std::string message =
+            "human interaction is unavailable while the calling agent is owned by another "
+            "live agent; include the unresolved question or decision in the child agent's "
+            "final result";
+        Json body(JsonObject{});
+        body["text"] = Json(message);
+        body["ok"] = Json(false);
+        *result = std::move(body);
+        return Status::Error(ErrorCode::kUnsupported, message);
+      }
       if (waterfall_ == nullptr) {
         return Status::Error(ErrorCode::kGatewayInternal, "waterfall broker is not attached");
       }
@@ -7392,6 +7546,145 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
     // 的 DSH_GOAL_EVENT_IO 同一条先例。
     if (dsh::team::IsTeamTool(name)) {
       DSH_TEAM_TOOL_DISPATCH(this, name, session_id, args, result);
+    }
+
+    // ---- subagent（原版 dsh-subagent / dsh-tool-subagent）S1-a ----
+    //
+    // spawn 语义：**立即返回**子会话的名字，父线程绝不等待子线程（原版
+    // tool-subagent/src/index.ts:227-231「immediately returns its name」）。
+    // 子会话在独立线程上自己跑一轮，结束时向**本会话**（父）追加一条
+    // user/message，其 source.kind = 'subagent-settled'（原版
+    // continuation-messages.ts:30-44）。
+    //
+    // 为什么不做「父等子」：父的一轮是由 endpoints.cc:986 的 detached 线程驱动的，
+    // 在这里阻塞会把父的取消/插话全部拖住（notes/subagent-mvp-plan.md §5 风险 1）。
+    if (dsh::subagent::IsSubagentTool(name)) {
+      const std::string task_prompt = args.get_string("prompt");
+      const std::string task_desc = args.get_string("description");
+      const std::string given_name = args.get_string("name");
+      if (task_prompt.empty()) {
+        // 原版 prompt 是必填的非空字符串；给模型一句能自纠的话，而不是静默成功。
+        Json body(JsonObject{});
+        body["text"] = Json(std::string(
+            "subagent needs a non-empty `prompt`: the complete, self-contained task "
+            "for the subagent."));
+        body["ok"] = Json(false);
+        *result = std::move(body);
+        return Status::Error(ErrorCode::kArgumentsInvalid, "subagent: empty prompt");
+      }
+      bool engine_ready = false;
+      {
+        const std::lock_guard<std::mutex> guard(subagent_mu_);
+        engine_ready = !subagent_stopping_;
+      }
+      if (!engine_ready || stopped_.load()) {
+        Json body(JsonObject{});
+        body["text"] = Json(std::string("subagent is unavailable: the engine is stopping."));
+        body["ok"] = Json(false);
+        *result = std::move(body);
+        return Status::Error(ErrorCode::kGatewayInternal, "subagent: engine stopping");
+      }
+      // ---- maxDepth=1：本会话若已是子代理（depth>=1）就不许再派 ----
+      //
+      // 原版是 system prompt 的 depth 提示段 + 服务端兜底（tool-subagent/src/index.ts:391-392
+      // 的文案，manager 在派发时也按 depth 拒绝）。本内核没有 depth 提示段的注入面，
+      // 所以**在派发点直接拦**，文案逐字照原版。
+      const std::int64_t this_depth = session->folder.header().delegation_depth;
+      if (this_depth >= dsh::subagent::kMaxDelegationDepth) {
+        const std::string message =
+            "Delegation depth for `subagent`: current " + std::to_string(this_depth) +
+            ", maximum " + std::to_string(dsh::subagent::kMaxDelegationDepth) +
+            ", remaining levels 0. Do not call `subagent` at this depth; carry out the"
+            " work directly.";
+        Json body(JsonObject{});
+        body["text"] = Json(message);
+        body["ok"] = Json(false);
+        *result = std::move(body);
+        return Status::Error(ErrorCode::kUnsupported, message);
+      }
+      // ---- maxActiveSubagents=8：按**树根**分池，满额直接拒绝（不排队）----
+      //
+      // 原版 manager.ts:791-798 的 rootPool 键是树根 Agent；activation.ts:15-35 的
+      // reserve() 在 size >= capacity 时直接抛 ACTIVATION_LIMIT_REACHED，文案逐字见
+      // notes/subagent-mvp-plan.md §8-1。本内核用 delegationDepth==0 判定树根。
+      {
+        const std::string pool_key = RootOfSession(session_id);
+        const int used = SubagentActiveCount(pool_key);
+        if (used >= dsh::subagent::kMaxActiveSubagents) {
+          const std::string message =
+              "subagent limit reached (active child limit: " +
+              std::to_string(dsh::subagent::kMaxActiveSubagents) +
+              "); wait for an existing child to finish or complete this work with the"
+              " current agents";
+          Json body(JsonObject{});
+          body["text"] = Json(message);
+          body["ok"] = Json(false);
+          *result = std::move(body);
+          return Status::Error(ErrorCode::kUnsupported, message);
+        }
+      }
+      const SpawnSubagentResult spawned = SpawnSubagent(session, session_id, task_desc,
+                                                        given_name, task_prompt);
+      if (!spawned.ok) {
+        Json body(JsonObject{});
+        body["text"] = Json(spawned.error);
+        body["ok"] = Json(false);
+        *result = std::move(body);
+        return spawned.status;
+      }
+      // 成功：只回名字（原版工具结果就是这条短回执），细节走子会话自己的日志。
+      Json body(JsonObject{});
+      body["text"] = Json("subagent " + spawned.name + " started (session " +
+                          spawned.session_id + "). Its completion notice arrives in this "
+                          "conversation when it finishes.");
+      body["ok"] = Json(true);
+      body["meta"] = Json(JsonObject{{std::string("subagentSessionId"),
+                                      Json(spawned.session_id)}});
+      *result = std::move(body);
+      return Status();
+    }
+
+    // ---- list_agents（原版 tool-subagent-control）：只读的树成员清单 ----
+    //
+    // 一次性子级（mode !== 'continuable'）**不列**（rc2 list-agents.ts:33-35）：
+    // 本切片的子会话全是 spawn 型一次性，所以除根之外没有任何可继续的成员 ——
+    // 这正是原版的真实输出，不是「没实现」。
+    if (dsh::subagent::IsListAgentsTool(name)) {
+      const std::string root_id = RootOfSession(session_id);
+      const int running = SubagentActiveCount(root_id);
+      JsonObject value;
+      value.emplace_back("running", Json(static_cast<std::int64_t>(running)));
+      value.emplace_back("limit",
+                         Json(static_cast<std::int64_t>(
+                             dsh::subagent::kMaxActiveSubagents)));
+      // 根行：名字恒为 "lead"（ROOT_AGENT_NAME），描述 "root agent"。
+      // status 只看「有没有在跑」（rc2 list-agents.ts:22-24 的 statusOf）。
+      SessionRuntime* root_runtime = FindSession(root_id);
+      const std::string root_status =
+          (root_runtime != nullptr && root_runtime->folder.running()) ? "running"
+                                                                    : "inactive";
+      JsonArray agents;
+      {
+        JsonObject root_entry;
+        root_entry.emplace_back("name", Json(std::string(dsh::subagent::kRootAgentName)));
+        root_entry.emplace_back("status", Json(root_status));
+        root_entry.emplace_back("description", Json(std::string("root agent")));
+        agents.push_back(Json(JsonObject(std::move(root_entry))));
+      }
+      value.emplace_back("agents", Json(JsonArray(std::move(agents))));
+      // 渲染形状逐字照 rc2 list-agents.ts:82-89：「Subagent capacity: running=N, limit=M」
+      // 加逐行「name [status] — description」。
+      std::string text = "Subagent capacity: running=" + std::to_string(running) +
+                         ", limit=" +
+                         std::to_string(dsh::subagent::kMaxActiveSubagents);
+      text += "\n" + std::string(dsh::subagent::kRootAgentName) + " [" + root_status +
+              "] \xE2\x80\x94 root agent";
+      Json body(JsonObject{});
+      body["text"] = Json(text);
+      body["ok"] = Json(true);
+      body["meta"] = Json(JsonObject(std::move(value)));
+      *result = std::move(body);
+      return Status();
     }
 
     // ---- action cards：propose_action（原版 dsh-action-cards）----
@@ -7959,6 +8252,12 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
     }
     // team_task_*（原版 dsh-tool-agent-team）：四份声明在 src/team/team_tools.cc。
     dsh::team::AppendTeamToolDeclarations(&tools);
+    // subagent（原版 dsh-tool-subagent）：spawn 语义的委派工具。
+    // 位置在 minimal 预设早退（:7734-7738）之后 —— 那边 `return tools` 得很早，
+    // 所以 minimal 预设不会拿到这个工具（与原版「preset 不装配就不声明」同义）。
+    dsh::subagent::AppendSubagentToolDeclaration(&tools);
+    // list_agents（原版 tool-subagent-control）：只读的树成员清单。
+    dsh::subagent::AppendListAgentsToolDeclaration(&tools);
     return tools;
   };
   // 插件工具接在原生之后（顺序稳定：模型看到的工具表不因插件载入时机抖动）。
@@ -7998,7 +8297,9 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
     // turn_count_ 续接到「日志里最大 turn 号」，跳过就会让第二轮又写 turn:1。
     loop.SetRuntimeContextFromEvents(events);
     if (read.ok() && !events.empty()) {
-      JsonArray history = RebuildHistoryFromEvents(events);
+      // 传附件库根：投影据此决定 image 块是否还拼 TextOnlyImageText 占位
+      // （能读回的真图不再拼占位，改由 llm 层随消息发出）。
+      JsonArray history = RebuildHistoryFromEvents(events, config_.home_dir);
       // 不剥「最后一条 user」：user/message 现在由 loop 在首个 step 内提交
       // （本任务变更，原版 dsh-agent-loop/lib/index.js:867 -> 873-879），
       // 此刻它还没进日志，派生历史里不可能出现本次输入 —— 旧实现要 pop_back
@@ -8237,6 +8538,30 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
       // 交接必须与 RunPrompt 同线程：t_pending_user_message 是 thread_local。
       t_pending_user_message = queued_message;
       RunPrompt(session, queued_text);
+    }
+  }
+
+  // ---- 子代理结算通知的 turn 边界（S1-a 闭环）----
+  //
+  // 子会话结束时若父会话还在跑（典型：父在等子），通知只排队；这里在**父自己的
+  // 线程**、自己这一轮 turn/end 之后取走，并起下一轮 —— 于是父模型读到 summary
+  // （含子的最终回答）并生成给用户的回复，界面上就是一轮正常的回复。
+  //
+  // 为什么必须在这个边界而不是子线程里直接起：父线程此刻仍占着 SessionRunGate
+  // （endpoints.cc:993 的 Acquire 包住整个 RunPrompt），并发会打乱日志事件序。
+  //
+  // 与 goal 续跑 / 排队答复的先后：放在两者之后，与「同一 turn 边界按进入顺序领」
+  // 的原版 inbox 语义一致（目标续跑本身就是下一轮，先让它跑完）。
+  //
+  // 递归深度：每次取走一条，队列有限（每个子代理结算一条），且复用本次调用的
+  // 线程与闸占用，不会多开 driver。
+  if (!stopped_.load()) {
+    Json notice_message;
+    std::string notice_text;
+    if (TakeQueuedSubagentNotice(session_id, &notice_message, &notice_text)) {
+      // 交接必须与 RunPrompt 同线程：t_pending_user_message 是 thread_local。
+      t_pending_user_message = notice_message;
+      RunPrompt(session, notice_text);
     }
   }
 }
@@ -9362,4 +9687,337 @@ Status Engine::BridgeRekey(const Json& args, Json* value, void* user) {
   return Status();
 }
 
+// ============================================================================
+// 子代理（原版 dsh-subagent / dsh-tool-subagent）S1-a：spawn / 结算 / 收尾
+// ============================================================================
+
+namespace {
+
+/// 子会话在父会话里的展示名。原版 `names.ts` 的规则：用户给了就用，否则 agent-N
+/// （N 从 1 起、按同名冲突递增）。本内核没有跨会话的名字表，所以按「同父下已起的
+/// 一次性子级数」取号 —— 与「Omitted names default to agent-1, agent-2, ...」
+/// （tool-subagent/src/index.ts:245-246）同一可观测行为。
+std::string SubagentDisplayName(const std::string& given, int ordinal) {
+  if (!given.empty()) return given;
+  return "agent-" + std::to_string(ordinal);
+}
+
+}  // namespace
+
+void Engine::StopSubagentWorkers() {
+  {
+    std::lock_guard<std::mutex> lock(subagent_mu_);
+    if (subagent_stopping_) return;
+    subagent_stopping_ = true;
+  }
+  // 先把整批句柄换出来再 join：子线程结束时也会取 subagent_mu_ 递减计数，
+  // 持锁 join 会自死锁（与 StopAutoResume 对 auto_resume_workers_ 的处理同一条纪律）。
+  std::vector<std::thread> workers;
+  {
+    std::lock_guard<std::mutex> lock(subagent_mu_);
+    workers.swap(subagent_workers_);
+  }
+  for (auto& worker : workers) {
+    if (worker.joinable()) worker.join();
+  }
+  // 待投递的子代理通知一并丢弃：Stop 之后不再起新轮，留着只会让父会话在
+  // 下次 Start 时被旧通知意外唤醒。
+  {
+    const std::lock_guard<std::mutex> lock(mu_);
+    subagent_notices_.clear();
+  }
+}
+
+std::string Engine::RootOfSession(const std::string& session_id) {
+  // 沿 parentSession 上溯到 depth==0 的会话。原版 rootOf 走活 Agent 的父子链，
+  // 本内核没有活 Agent 表，血缘只在会话头里 —— 冷会话读盘（ReadHeader 会进
+  // SessionStore 自己的锁，所以**绝不**在持 mu_ 时调本函数）。
+  std::string current = session_id;
+  for (int guard = 0; guard < 16; ++guard) {
+    SessionHeader header;
+    bool has_header = false;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      const auto it = sessions_.find(current);
+      if (it != sessions_.end()) {
+        header = it->second->folder.header();
+        has_header = true;
+      }
+    }
+    if (!has_header) {
+      if (store_ == nullptr) return current;
+      const Status read = store_->ReadHeader(current, &header, &has_header);
+      (void)read;  // 读不到（没落盘/首行坏）就当根，与「父不在列表里」同兜底
+      if (!has_header) return current;
+    }
+    if (header.delegation_depth <= 0 || header.parent_session.empty()) return current;
+    // 父会话若已不存在（被关掉/归档清理），停在能读到的那一层。
+    current = header.parent_session;
+  }
+  return current;
+}
+
+int Engine::SubagentActiveCount(const std::string& root_session_id) const {
+  const std::lock_guard<std::mutex> lock(subagent_mu_);
+  const auto it = subagent_active_.find(root_session_id);
+  return it == subagent_active_.end() ? 0 : it->second;
+}
+
+void Engine::AppendSubagentSettled(const std::string& parent_session_id,
+                                   const std::string& child_session_id,
+                                   const std::string& stop_reason,
+                                   const std::string& summary) {
+  // 父会话可能已被归档/关闭；找不到就什么都不写（绝不凭空造一个父会话）。
+  SessionRuntime* parent = FindSession(parent_session_id);
+  if (parent == nullptr) return;
+  // 原版 continuation-messages.ts:30-44 的 SubagentSettledMessageSource：
+  //   kind / form='notice' / summary / stopReason? / senderSessionId。
+  // 事件本身是 user/message（原版 e2e 断言 notice.type === 'user/message'，
+  // subagent-acp/tests/loader-composition.e2e.ts:41-44）。
+  JsonObject source;
+  source.emplace_back("kind", Json(std::string("subagent-settled")));
+  source.emplace_back("form", Json(std::string("notice")));
+  source.emplace_back("summary", Json(summary));
+  source.emplace_back("stopReason", Json(stop_reason));
+  source.emplace_back("senderSessionId", Json(child_session_id));
+
+  JsonObject content_block;
+  content_block.emplace_back("type", Json(std::string("text")));
+  content_block.emplace_back("text", Json(summary));
+  JsonArray content;
+  content.push_back(Json(JsonObject(std::move(content_block))));
+
+  // user/message 的本体平铺在 data 根（与 models.dart:331 注释、surface.ts:132-134
+  // 的 deriveEventMessage 一致）：role/content/source/id 都在 data 根。
+  JsonObject data;
+  data.emplace_back("role", Json(std::string("user")));
+  data.emplace_back("content", Json(JsonArray(std::move(content))));
+  data.emplace_back("source", Json(JsonObject(std::move(source))));
+  data.emplace_back("id", Json("notice-" + RandomUuidV4()));
+
+  const Json message = Json(JsonObject(std::move(data)));
+
+  // ---- 投递：让父会话**开始新的一轮**，而不是只 append 一条没人看的通知 ----
+  //
+  // 为什么必须真的跑一轮：Flutter 客户端对 user/message 的判定是
+  // `if (srcKind != 'user') break;`（client.dart:2538）—— 非 user 来源整条跳过。
+  // 只 append 一条 `subagent-settled` 的话，模型看不到、界面也不显示，用户会以为
+  // 子代理没有结果。原版语义是「若你仍在线，runtime 自动递送完成通知」
+  // （tool-subagent/src/index.ts:227-231），即由 runtime 把这条消息送进下一轮。
+  //
+  // 为什么要走 RunPromptWithMessage 而不是「先 AppendEvent 再 RunPrompt」：
+  // AgentLoop 会在下一轮首个 step 里、system/message 之后**自己落盘一次**这条
+  // user 消息（顺序 system -> user，见 agent_loop.cc 的 user_committed 段）。
+  // 若这里先手工 AppendEvent，日志里就会同一条出现两次（一次手工、一次 loop）。
+  //
+  // 父会话**仍在跑**时不并发第二个 loop（父自己的线程在整个 RunPrompt 期间都占着
+  // SessionRunGate，见 endpoints.cc:993）—— 并发两个 driver 会打乱同一份日志的
+  // 事件序。此时只把通知**排队**，由父在 RunPrompt 的 turn 边界取走并起下一轮。
+  //
+  // 注意判据用「闸是否被占」而不是 folder.running()：后者是事件折叠的结果，
+  // turn/end 已落盘但线程还没退出时它是 false，此时再起一轮就是两个 driver。
+  const bool parent_busy =
+      questions::SessionRunGate::Instance().Busy(parent_session_id);
+  // RootOfSession 自己会取 mu_（且可能读盘）：必须在**取 mu_ 之前**算好，
+  // 否则 std::mutex 不可重入 → 自死锁。
+  const std::string notice_key = RootOfSession(parent_session_id);
+  if (parent_busy) {
+    const std::lock_guard<std::mutex> lock(mu_);
+    if (FindSession(parent_session_id) == nullptr) return;
+    subagent_notices_[notice_key].push_back(
+        QueuedSubagentNotice{message, summary});
+    return;
+  }
+  // ---- 父空闲（闸没人占）：用这条通知消息**开新的一轮** ----
+  //
+  // 闸必须在**起跑之前**占住（与 endpoints.cc:986-1000 的用户投递同一条纪律）。
+  // TryAcquireExclusive 失败 = 刚刚有人抢先占了（父的 turn 边界还在收尾），
+  // 此时同样排队、绝不并发开第二个 loop。
+  if (!questions::SessionRunGate::Instance().TryAcquireExclusive(parent_session_id)) {
+    const std::lock_guard<std::mutex> lock(mu_);
+    if (FindSession(parent_session_id) == nullptr) return;
+    subagent_notices_[notice_key].push_back(
+        QueuedSubagentNotice{message, summary});
+    return;
+  }
+  struct ParentGateRelease {
+    std::string session_id;
+    ~ParentGateRelease() {
+      questions::SessionRunGate::Instance().Release(session_id);
+    }
+  } parent_release{parent_session_id};
+  SessionRuntime* parent_runtime = FindSession(parent_session_id);
+  if (parent_runtime == nullptr || stopped_.load()) return;
+  // 传 summary 作为纯文本兜底：AgentLoop 在「pending 为空」时才用它拼最小形状，
+  // 这里 pending 恒非空，占位不会被写进日志。
+  (void)RunPromptWithMessage(parent_runtime, message, summary);
+}
+
+bool Engine::TakeQueuedSubagentNotice(const std::string& session_id, Json* out_message,
+                                      std::string* out_text) {
+  const std::lock_guard<std::mutex> lock(mu_);
+  const auto it = subagent_notices_.find(session_id);
+  if (it == subagent_notices_.end() || it->second.empty()) return false;
+  QueuedSubagentNotice notice = std::move(it->second.front());
+  it->second.pop_front();
+  if (it->second.empty()) subagent_notices_.erase(it);
+  if (out_message != nullptr) *out_message = std::move(notice.message);
+  if (out_text != nullptr) *out_text = std::move(notice.text);
+  return true;
+}
+
+Engine::SpawnSubagentResult Engine::SpawnSubagent(SessionRuntime* parent,
+                                                  const std::string& parent_session_id,
+                                                  const std::string& description,
+                                                  const std::string& given_name,
+                                                  const std::string& prompt) {
+  SpawnSubagentResult out;
+  if (parent == nullptr) {
+    out.error = "subagent: parent session is unavailable";
+    out.status = Status::Error(ErrorCode::kSessionNotFound, out.error);
+    return out;
+  }
+
+  // ---- 1. 建子会话（血缘写进会话头，靠既有 EnsureHeader 落盘）----
+  //
+  // 零父上下文（spawn 语义）：不给它任何父日志前缀，只把 prompt 作为它自己的
+  // 首条 user 消息 —— 这正是原版 `inheritsConversation: false` 的那一支。
+  // 名额池按**树根**分片（原版 manager.ts:791-798 的 rootPool 键是树根 Agent），
+  // 所以计数键用 RootOfSession 而不是直接的父 id：子级再派（S3 已拦住）也落在同一池。
+  const std::string pool_key = RootOfSession(parent_session_id);
+  int ordinal = 0;
+  {
+    std::lock_guard<std::mutex> lock(subagent_mu_);
+    if (subagent_stopping_) {
+      out.error = "subagent is unavailable: the engine is stopping";
+      out.status = Status::Error(ErrorCode::kGatewayInternal, out.error);
+      return out;
+    }
+    ordinal = ++subagent_active_[pool_key];
+  }
+  const std::string child_name = SubagentDisplayName(given_name, ordinal);
+  const std::string child_cwd = parent->cwd.empty() ? config_.cwd : parent->cwd;
+  SessionLineage lineage;
+  lineage.parent_session_id = parent_session_id;
+  lineage.origin = "subagent";
+  // 深度 = 父深度 + 1（原版 delegationDepthOf 的生成规则）。S1-a 曾写死 1；
+  // 现在按父头的实际深度递增（派发点已按 maxDepth=1 拦掉 depth>=1 的调用方，
+  // 所以正常路径恒为 1，但写对可以让日后放宽 maxDepth 时直接生效）。
+  std::int64_t parent_depth = 0;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto it = sessions_.find(parent_session_id);
+    if (it != sessions_.end()) parent_depth = it->second->folder.header().delegation_depth;
+  }
+  lineage.delegation_depth = parent_depth + 1;
+  lineage.is_seeded = false;      // 零父上下文：不是 fork 型
+  SessionRuntime* child = CreateSession(parent->workspace_id, child_cwd,
+                                       std::string(), &lineage);
+  if (child == nullptr) {
+    std::lock_guard<std::mutex> lock(subagent_mu_);
+    auto it = subagent_active_.find(pool_key);
+    if (it != subagent_active_.end() && --it->second <= 0) subagent_active_.erase(it);
+    out.error = "subagent: could not create the child session";
+    out.status = Status::Error(ErrorCode::kGatewayInternal, out.error);
+    return out;
+  }
+  out.ok = true;
+  out.session_id = child->session_id;
+  out.name = child_name;
+
+  // ---- 2. 起线程：闸必须在起线程之前占住（endpoints.cc:986-1000 同一条纪律）----
+  //
+  // 子会话是**新的 sessionId**，与父会话天然不争同一把闸，所以「父继续跑、子同时
+  // 跑」不需要改线程模型。这里显式占闸仍是为了与用户投递路径保持同一语义（同一
+  // 子会话将来若要再投递，会按同一规则排队而不是并发开第二个 loop）。
+  const std::string child_session_id = child->session_id;
+  const std::string child_prompt = prompt;
+  const std::string child_summary_base = description;
+  questions::SessionRunGate::Instance().Acquire(child_session_id);
+  std::thread worker([this, parent_session_id, pool_key, child_session_id, child_prompt,
+                      child_summary_base]() {
+    struct GateRelease {
+      std::string session_id;
+      ~GateRelease() { questions::SessionRunGate::Instance().Release(session_id); }
+    } release{child_session_id};
+    std::string stop_reason = dsh::subagent::kStopCompleted;
+    std::string summary;
+    {
+      SessionRuntime* child_runtime = FindSession(child_session_id);
+      if (child_runtime == nullptr) {
+        stop_reason = dsh::subagent::kStopError;
+        summary = "The subagent session disappeared before it could run.";
+      } else {
+        // RunPrompt 是 void；终态靠**折叠后的** turn/end 判（folder 的 running()
+        // 与最后一条事件）。这里在跑之前记下 cursor，跑完后按新增事件扫一遍。
+        const std::int64_t before = child_runtime->folder.cursor();
+        RunPrompt(child_runtime, child_prompt);
+        // RunPrompt 返回即本轮结束（它内部同步跑完整个 loop）。终态判定：
+        //   * 会话被取消 -> AgentLoop 写 turn/end{reason.kind:'cancelled'}
+        //   * 出错      -> turn/end{reason.kind:'error'}
+        //   * 正常      -> turn/end{reason.kind:'completed'}
+        std::vector<Json> events;
+        Status read = store_->ReadAll(child_session_id, &events);
+        if (!read.ok()) {
+          stop_reason = dsh::subagent::kStopError;
+          summary = "The subagent finished, but its log could not be read back.";
+        } else {
+          std::string kind = dsh::subagent::kStopCompleted;
+          std::string final_text;
+          for (const Json& raw : events) {
+            const std::string type = raw.get_string("type");
+            if (type == "turn/end") {
+              const Json* data = raw.find("data");
+              if (data != nullptr && data->is_object()) {
+                const Json* reason = data->find("reason");
+                if (reason != nullptr && reason->is_object()) {
+                  const std::string rk = reason->get_string("kind");
+                  if (!rk.empty()) kind = rk;
+                }
+              }
+            } else if (type == "assistant/message") {
+              const Json* data = raw.find("data");
+              if (data != nullptr && data->is_object()) {
+                std::string text;
+                SplitAssistantContent(*data, nullptr, &text);
+                if (!text.empty()) final_text = text;
+              }
+            }
+          }
+          (void)before;
+          stop_reason = kind;
+          // 摘要照原版「manager 陈述子会话落得什么结局」的定位：一句话说清结局，
+          // 成功时附上它的最终回答（父会话据此决定要不要追问）。
+          if (kind == dsh::subagent::kStopCompleted) {
+            summary = "Subagent finished";
+          } else if (kind == dsh::subagent::kStopCancelled) {
+            summary = "Subagent was cancelled";
+          } else {
+            summary = "Subagent failed";
+          }
+          if (!child_summary_base.empty()) {
+            summary += " (" + child_summary_base + ")";
+          }
+          summary += ".";
+          if (!final_text.empty()) {
+            summary += "\n\n" + final_text;
+          }
+        }
+      }
+    }
+    // 先写父会话通知，再递减计数：计数归零意味着「这个子级彻底结束」，
+    // 让可观测状态始终晚于（或等于）真实副作用。
+    AppendSubagentSettled(parent_session_id, child_session_id, stop_reason, summary);
+    {
+      std::lock_guard<std::mutex> lock(subagent_mu_);
+      auto it = subagent_active_.find(pool_key);
+      if (it != subagent_active_.end() && --it->second <= 0) subagent_active_.erase(it);
+    }
+  });
+  {
+    std::lock_guard<std::mutex> lock(subagent_mu_);
+    subagent_workers_.push_back(std::move(worker));
+  }
+  return out;
+}
 }  // namespace dsh

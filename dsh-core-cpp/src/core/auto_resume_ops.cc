@@ -127,7 +127,13 @@ void Engine::StartAutoResume() {
   });
 
   // 原版 :165-166：publish + pump。
-  PumpAutoResume();
+  //
+  // **不在这里 pump**：本函数由 Engine::Start() 在中途调用，后面还有 scheduler_
+  // 的构造与插件异步载入。原版是 Host 完全启动后才激活插件，本内核若在 Start 内
+  // 就起恢复 worker，worker 会立刻 RunPrompt（发模型请求、写日志），此时引擎尚未
+  // 就绪 —— 一旦出现异常，用户看到的就是「强杀后重开、所有会话不响应」。
+  // 改为只 publish，由 Start() 末尾调 PumpAutoResume()（见 engine.cc）。
+  PublishAutoResume();
 }
 
 void Engine::StopAutoResume() {
@@ -144,10 +150,21 @@ void Engine::StopAutoResume() {
   }
   if (auto_resume_settle_thread_.joinable()) auto_resume_settle_thread_.join();
   // 等所有恢复 worker：它们会写报告，必须在本函数返回前结束（原版 :136-138）。
-  for (std::thread& worker : auto_resume_workers_) {
+  //
+  // **必须在 auto_resume_mu_ 下取句柄再 join**：worker 结束时会调 PumpAutoResume()，
+  // 那里持 auto_resume_mu_ 对 auto_resume_workers_ push_back。早先这里无锁遍历该
+  // vector 并逐个 join，与并发的 push_back 构成数据竞争（迭代器失效 -> 崩溃/UB），
+  // 正是「强杀后重开不可用」的可疑根因之一。现在：先持锁把 vector 整体换出来，
+  // 再在锁外 join 换出来的那些句柄（此时没人能再往里追加 —— stopping 已置位，
+  // worker 的 continue_pump 分支不会再 pump）。
+  std::vector<std::thread> workers;
+  {
+    std::lock_guard<std::mutex> lock(auto_resume_mu_);
+    workers.swap(auto_resume_workers_);
+  }
+  for (std::thread& worker : workers) {
     if (worker.joinable()) worker.join();
   }
-  auto_resume_workers_.clear();
   // watch 流：Stop 之后不再有帧（连接由 Stop 统一清理）。
   {
     std::lock_guard<std::mutex> lock(auto_resume_mu_);

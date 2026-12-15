@@ -18,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <deque>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -399,9 +400,24 @@ class Engine final {
   ///        定时任务的 new_once 必须指定预留 id，否则每次触发都会换一个会话。
   /// @param workspace_id 空串表示不归属任何工作区。
   /// @param cwd 空串表示用 config_.cwd。
+  /// @param lineage 非空时用它的血缘字段覆盖默认值（子代理 S1-a 用）。
+  ///        为 nullptr 时行为与旧签名**逐字节相同**（isSeeded=false、depth=0、
+  ///        parentSession/origin 留空），既有调用方（session_ops 的 fork、
+  ///        endpoints 的 session/create、scheduler 的 new_once）一个都不用改。
+  ///
+  /// 只接受四个血缘位（parentSessionId / origin / delegationDepth / isSeeded）：
+  /// 其余字段（version/id/createdAt/cwd）始终由本函数按现场状态填，避免
+  /// 调用方写出自相矛盾的头（例如 createdAt 与 folder 的创建时间不一致）。
+  struct SessionLineage {
+    std::string parent_session_id;
+    std::string origin;
+    std::int64_t delegation_depth = 0;
+    bool is_seeded = false;
+  };
   SessionRuntime* CreateSession(const std::string& workspace_id,
                                 const std::string& cwd,
-                                const std::string& session_id = std::string());
+                                const std::string& session_id = std::string(),
+                                const SessionLineage* lineage = nullptr);
   Status LoadSessions();
 
   /// 跑一轮对话（在后台线程上）。
@@ -528,6 +544,86 @@ class Engine final {
     std::function<void(const std::string&)> send;
   };
   std::map<std::string, AutoResumeWatcher> auto_resume_watchers_;
+
+  // ---- 子代理（原版 dsh-subagent / dsh-tool-subagent）S1-a ----
+  //
+  // 只有一组：正在跑的**一次性子会话**线程。刻意与 auto_resume_workers_ 分开，
+  // 因为两者的停止语义不同（子会话线程在 Stop 时必须 join 到底，不留 detached）。
+  // 不要与 auto_resume_mu_ 共用锁：子会话线程结束时要向**父会话** AppendEvent，
+  // 那条路径会取 mu_；若共用 auto_resume_mu_ 会引入新的锁序环。
+  mutable std::mutex subagent_mu_;
+  /// 子会话线程句柄。Stop() 前 join 全部（见 StopSubagentWorkers）。
+  std::vector<std::thread> subagent_workers_;
+  /// 每个根会话当前有多少个一次性子级在跑（原版按树根分池的计数，S1-a 只用于
+  /// 「Stop 之后不再派生新子会话」与调试可观测性；限额在后续切片再加）。
+  std::map<std::string, int> subagent_active_;
+  /// 定稿停止位：Stop 之后拒绝再起子会话。
+  bool subagent_stopping_ = true;
+  /// 停掉并 join 全部子会话线程（幂等；由 Stop() 调用）。
+  void StopSubagentWorkers();
+  /// 会话所属**树的根**：delegationDepth==0 就是根，否则沿 parentSession 上溯。
+  ///
+  /// 原版 `ctx.subagents.rootOf(agent)`；本内核没有活 Agent 表，只能靠会话头的血缘
+  /// 上溯。找不到父（父已关闭/头损坏）时退回该会话自己 —— 与 rc2 list-agents.ts:69
+  /// 「父不在列表里就当根」同一兜底。
+  std::string RootOfSession(const std::string& session_id);
+  /// 某棵树里当前在跑的一次性子级数（原版 rootPool.size）。
+  int SubagentActiveCount(const std::string& root_session_id) const;
+  /// 父会话**正在跑**时暂存的一条子代理结算通知：等它到 turn 边界再起下一轮。
+  ///
+  /// 为什么需要它：父会话自己的线程在整个 RunPrompt 期间占着 SessionRunGate
+  /// （endpoints.cc:993 的 Acquire 包住整个 RunPrompt），子代理线程结算时父几乎
+  /// 一定还持着闸 —— 此时并发起第二个 loop 会打乱同一份日志的事件序。所以
+  /// 父忙时只把消息**排队**，由父自己在 RunPrompt 的 turn 边界取走
+  /// （与 userQuestions/answer 的 TakeQueuedReply 同一条纪律）。
+  struct QueuedSubagentNotice {
+    /// 通知消息本体（user/message 的 data）。
+    Json message;
+    /// 纯文本兜底（RunPrompt 的最小形状用）。
+    std::string text;
+  };
+  /// 根会话 → 待投递的子代理通知（先进先出）。键用根会话 id，子级再派时也落在同一队列。
+  std::map<std::string, std::deque<QueuedSubagentNotice>> subagent_notices_;
+  /// 取走一条待投递通知（父会话在 RunPrompt 的 turn 边界调）。
+  /// @param session_id 父会话 id。
+  /// @param out_message 成功时写入消息本体。
+  /// @param out_text 成功时写入纯文本兜底。
+  /// @returns 有可取的通知时 true。
+  bool TakeQueuedSubagentNotice(const std::string& session_id, Json* out_message,
+                                std::string* out_text);
+  /// 一次 spawn 的同步段结果。
+  struct SpawnSubagentResult {
+    bool ok = false;
+    Status status;
+    std::string error;
+    std::string session_id;
+    std::string name;
+  };
+  /// 起一个一次性子会话并立即返回（**不等待**子会话跑完）。
+  ///
+  /// 同步段：校验 -> 建子会话（origin=subagent, parent=parent_session_id,
+  /// depth=父+1, isSeeded=false, cwd 继承父）-> 占 SessionRunGate -> 起线程。
+  /// 子线程段：RunPrompt 跑一轮 -> 结束后向父会话写 subagent-settled 通知。
+  /// @param parent 父会话（可为空指针时直接失败，绝不写半截状态）。
+  /// @param parent_session_id 父会话 id（父会话事件与血缘都写它）。
+  /// @param description 模型给的 3-5 词摘要（进结算通知的 summary）。
+  /// @param given_name 模型给的可选名字（空串则按原版规则自动取 agent-N）。
+  /// @param prompt 子会话的完整任务（零父上下文，整段作为它的首条 user 消息）。
+  SpawnSubagentResult SpawnSubagent(SessionRuntime* parent,
+                                    const std::string& parent_session_id,
+                                    const std::string& description,
+                                    const std::string& given_name,
+                                    const std::string& prompt);
+  /// 子会话结束时向父会话写 subagent-settled 通知（原版
+  /// continuation-messages.ts:30-44 的 SubagentSettledMessageSource）。
+  /// @param parent_session_id 父会话。
+  /// @param child_session_id 子会话（senderSessionId）。
+  /// @param stop_reason completed / error / cancelled（原版 SubagentResult.stopReason）。
+  /// @param summary 一行说明「子会话落得什么结局」。
+  void AppendSubagentSettled(const std::string& parent_session_id,
+                             const std::string& child_session_id,
+                             const std::string& stop_reason,
+                             const std::string& summary);
   /// 新模块的端点上下文：必须是成员，生命周期不短于 router_。
   settings::EndpointContext settings_ctx_;
   schedule::EndpointContext schedule_ctx_;

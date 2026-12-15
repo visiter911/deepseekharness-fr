@@ -57,6 +57,18 @@ import 'skill_view.dart';
 class SkillSlashMenuLocale {
   SkillSlashMenuLocale._();
 
+  /// r3z：`+` 菜单里的两条附件动作（原版 `input.file` / 图片动作）。
+  /// 原版键名取自 `ui-conversation/src/client/locales.ts` 的 attachment 段
+  /// （`file.pending` 等同一命名空间），这里取同词的中文短语，不新造术语。
+  static const String inputFile = '选择文件';
+  static const String inputImage = '选择图片';
+
+  /// 附件动作组的标题（原版没有单独的组名；这里沿用「附件」这个既有术语）。
+  static const String attachmentSourceName = 'attachment';
+  static const Map<String, String> _attachmentTitle = <String, String>{
+    'attachment': '附件',
+  };
+
   /// slash.menu 的 zh 字典（只收本菜单要用的键）。
   static const Map<String, String> zh = <String, String>{
     'command': '指令',
@@ -64,7 +76,10 @@ class SkillSlashMenuLocale {
   };
 
   /// 按来源名取组标题；未知来源名原样返回（与 `slash.menu` 的查表链一致）。
-  static String groupTitle(String sourceName) => zh[sourceName] ?? sourceName;
+  static String groupTitle(String sourceName) =>
+      zh[sourceName] ??
+      _attachmentTitle[sourceName] ??
+      sourceName;
 
   /// `skill` 命名空间里候选行要用的那条（`locales.ts:15`，仅用户标记）。
   static String get userOnly => SkillLocale.t('menu.userOnly');
@@ -222,17 +237,31 @@ class SkillSlashRow {
       : _command = command,
         skillName = null,
         description = '',
-        sourceName = 'command';
+        sourceName = 'command',
+        _attachment = null;
 
   SkillSlashRow.skill(SkillSlashCandidate candidate)
       : _command = null,
         skillName = candidate.name,
         description = candidate.description,
-        sourceName = SkillSlashMenuLocale.skillSourceName;
+        sourceName = SkillSlashMenuLocale.skillSourceName,
+        _attachment = null;
+
+  /// 附件动作行（r3z）：`+` 菜单里的「选择图片 / 选择文件」。
+  /// 不是命令也不是技能 —— 选中后直接开原生选择器，不往草稿写任何字符
+  /// （原版 apply.ts:306-315 的 `ui: {kind:'action', run}`）。
+  const SkillSlashRow.attachment(SkillSlashAttachment action)
+      : _command = null,
+        skillName = null,
+        description = '',
+        sourceName = SkillSlashMenuLocale.attachmentSourceName,
+        _attachment = action;
 
   final SlashCommand? _command;
 
-  /// 技能行的名字；命令行为 null。
+  /// 附件动作（r3z）；其余行为 null。
+  final SkillSlashAttachment? _attachment;
+
   final String? skillName;
 
   /// 技能行的次要说明；命令行为空串（命令的说明已由命令行自己画）。
@@ -244,7 +273,12 @@ class SkillSlashRow {
   /// 命令行的数据；技能行为 null。
   SlashCommand? get command => _command;
 
+  /// 附件动作行的数据；其余行为 null。
+  SkillSlashAttachment? get attachment => _attachment;
+
   bool get isSkill => skillName != null;
+
+  bool get isAttachment => _attachment != null;
 
   @override
   String toString() => 'SkillSlashRow($sourceName:$skillName)';
@@ -259,13 +293,41 @@ List<SkillSlashRow> skillSlashRows({
   required List<SlashCommand> commands,
   required String query,
   required List<SkillSlashCandidate> skills,
+  List<SkillSlashAttachment> attachments = const <SkillSlashAttachment>[],
 }) {
   return <SkillSlashRow>[
+    // r3z：附件动作（「选择图片 / 选择文件」）排在命令与技能之前，
+    // 这样 `+` 打开的菜单第一眼就是「添加附件」这条路径；命令/技能的顺序与
+    // 查询行为不变（原版 `+` 的 `input.commands` 菜单同样把文件动作列在前面）。
+    for (final SkillSlashAttachment action in attachments)
+      if (action.matches(query)) SkillSlashRow.attachment(action),
     for (final SlashCommand command in commands)
       if (command.matches(query)) SkillSlashRow.command(command),
     for (final SkillSlashCandidate candidate in skills)
       SkillSlashRow.skill(candidate),
   ];
+}
+
+/// `+` 菜单里的一条附件动作（r3z）：图片或文件。
+///
+/// 原版是命令面板的 action 项（`apply.ts:306-315` 的 `commandUi.register`：
+/// `name:'file'`、`label: t('input.file')`、`ui:{kind:'action', run}`），
+/// 点了就开系统对话框、**不往输入框写任何字符**。这里同样只是一个动作。
+enum SkillSlashAttachment { image, file }
+
+extension SkillSlashAttachmentText on SkillSlashAttachment {
+  /// 菜单行标题：`选择图片` / `选择文件`。
+  String get label => this == SkillSlashAttachment.image
+      ? SkillSlashMenuLocale.inputImage
+      : SkillSlashMenuLocale.inputFile;
+
+  /// 查询过滤：不下划线的模糊命中（与命令的 `SlashCommand.matches` 同口径的简化版，
+  /// 只用于「输入了字就按子串筛」这一件事）。
+  bool matches(String query) {
+    final String q = query.trim();
+    if (q.isEmpty) return true;
+    return label.contains(q) || label.toLowerCase().contains(q.toLowerCase());
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -357,7 +419,9 @@ class _SkillSlashRowTile extends StatelessWidget {
           color: active ? pal.interactiveHover : Colors.transparent,
           borderRadius: BorderRadius.circular(DshMenuStyle.rowRadius),
         ),
-        child: row.isSkill ? _skillRow() : _commandRow(),
+        child: row.isAttachment
+            ? _attachmentRow()
+            : (row.isSkill ? _skillRow() : _commandRow()),
       ),
     );
   }
@@ -403,6 +467,31 @@ class _SkillSlashRowTile extends StatelessWidget {
           ],
         );
       },
+    );
+  }
+
+  /// 附件动作行（r3z）：图标 + 标题，与命令行同尺寸但**没有** `/` 前缀。
+  Widget _attachmentRow() {
+    final SkillSlashAttachment action = row.attachment!;
+    return Row(
+      children: <Widget>[
+        Icon(
+          action == SkillSlashAttachment.image
+              ? Icons.image_outlined
+              : Icons.attach_file,
+          size: 16,
+          color: pal.labelSecondary,
+        ),
+        const SizedBox(width: 8),
+        Text(
+          action.label,
+          style: TextStyle(
+            fontSize: 13,
+            height: 20 / 13,
+            color: pal.labelPrimary,
+          ),
+        ),
+      ],
     );
   }
 
@@ -472,6 +561,8 @@ class SkillSlashMenu extends StatelessWidget {
     required this.query,
     required this.onPickCommand,
     required this.onPickSkill,
+    this.attachments = const <SkillSlashAttachment>[],
+    this.onPickAttachment,
     this.activeIndex = 0,
   });
 
@@ -484,19 +575,35 @@ class SkillSlashMenu extends StatelessWidget {
   final ValueChanged<SlashCommand> onPickCommand;
   final ValueChanged<String> onPickSkill;
 
+  /// `+` 菜单里的附件动作（r3z）；空表 = 不画这一组。
+  final List<SkillSlashAttachment> attachments;
+
+  /// 选中一条附件动作（开原生选择器）。
+  final ValueChanged<SkillSlashAttachment>? onPickAttachment;
+
   /// 跨组共享的高亮下标（0 起）；越界时夹到边界行。
   final int activeIndex;
 
   @override
   Widget build(BuildContext context) {
     final List<SkillSlashRow> rows = skillSlashRows(
+      attachments: attachments,
       commands: commands,
       query: query,
       skills: skillCandidates,
     );
     if (rows.isEmpty) return const SizedBox.shrink();
-    final int commandCount = rows.where((SkillSlashRow r) => !r.isSkill).length;
-    final int skillCount = rows.length - commandCount;
+    // 行序：附件动作 → 命令 → 技能（见 skillSlashRows）。按 isAttachment /
+    // isSkill 两个谓词切三段，避免依赖各段计数相加。
+    final int attachmentCount =
+        rows.where((SkillSlashRow r) => r.isAttachment).length;
+    final int commandEnd = attachmentCount +
+        rows
+            .skip(attachmentCount)
+            .where((SkillSlashRow r) =>
+                !r.isSkill && !r.isAttachment)
+            .length;
+    final int skillCount = rows.length - commandEnd;
     // 越界（比如上一次列表更长）时夹到边界：高亮不能落在空处。
     final int active = activeIndex < 0
         ? 0
@@ -514,21 +621,33 @@ class SkillSlashMenu extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              if (commandCount > 0)
+              if (attachmentCount > 0)
+                SkillSlashGroupView(
+                  pal: pal,
+                  sourceName: SkillSlashMenuLocale.attachmentSourceName,
+                  rows: rows.sublist(0, attachmentCount),
+                  activeRow: active < attachmentCount ? active : -1,
+                  onPick: (int i) =>
+                      onPickAttachment?.call(rows[i].attachment!),
+                ),
+              if (commandEnd > attachmentCount)
                 SkillSlashGroupView(
                   pal: pal,
                   sourceName: 'command',
-                  rows: rows.sublist(0, commandCount),
-                  activeRow: active < commandCount ? active : -1,
-                  onPick: (int i) => onPickCommand(rows[i].command!),
+                  rows: rows.sublist(attachmentCount, commandEnd),
+                  activeRow: active >= attachmentCount && active < commandEnd
+                      ? active - attachmentCount
+                      : -1,
+                  onPick: (int i) =>
+                      onPickCommand(rows[attachmentCount + i].command!),
                 ),
               if (skillCount > 0)
                 SkillSlashGroupView(
                   pal: pal,
                   sourceName: SkillSlashMenuLocale.skillSourceName,
-                  rows: rows.sublist(commandCount),
-                  activeRow: active >= commandCount ? active - commandCount : -1,
-                  onPick: (int i) => onPickSkill(rows[commandCount + i].skillName!),
+                  rows: rows.sublist(commandEnd),
+                  activeRow: active >= commandEnd ? active - commandEnd : -1,
+                  onPick: (int i) => onPickSkill(rows[commandEnd + i].skillName!),
                 ),
             ],
           ),

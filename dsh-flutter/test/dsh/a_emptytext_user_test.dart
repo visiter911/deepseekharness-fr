@@ -90,15 +90,21 @@ void main() {
       expect(numericText.userExtraBlocks, hasLength(1), reason: '进 rest');
     });
 
-    test('image/file 带 attachment 的块算附件、不算附加块：只有附件时不建行', () {
-      // 原版 showBubble 只看 text 与 extraBlocks，附件不参与判定（:20）；
-      // 本端没有附件行的渲染接线（附件是另一批），所以这里保持不出行。
-      expect(_foldOne(<Map<String, dynamic>>[
+    test('image/file 带 attachment 的块算附件：只有附件时**仍要建行**', () {
+      // 原版 showBubble（UserContent.tsx:20）只看 text 与 extraBlocks，附件不参与
+      // 判定 —— 但那是因为附件行（:23-46）与气泡（:47-52）在 :22 的 userStack 里
+      // **并列**：只有附件、没有正文的消息原版画「附件行、无气泡」，仍会建 Node。
+      // 本端 1.9.17 曾经照 showBubble 判，结果纯图片消息整条消失、只剩空白气泡
+      // （服务端回放事件被 break 掉，本地乐观行也不带附件）。现在按「有没有内容」判。
+      final ChatRow? row = _foldOne(<Map<String, dynamic>>[
         <String, dynamic>{
           'type': 'image',
           'attachment': <String, dynamic>{'attachmentId': 'a1'},
         },
-      ]), isNull);
+      ]);
+      expect(row, isNotNull, reason: '纯图片消息必须建行');
+      expect(row!.text, '');
+      expect(row.userAttachments, hasLength(1));
     });
 
     test('运行时上下文注入（source.kind 非 user）即使带附加块也仍不出行', () {

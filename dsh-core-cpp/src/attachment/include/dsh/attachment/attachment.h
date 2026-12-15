@@ -236,5 +236,31 @@ struct EndpointContext {
 /// @param user EndpointContext*。
 Status SessionAttachment(const Json& args, Json* value, void* user);
 
+// ---------------------------------------------------------------- 上传端点
+//
+// 本内核新增：桌面版由客户端直接调 Host 的 file-upload 服务，手机端没有那条链路，
+// 所以给一个最小可用的上传面 —— 客户端把规范 base64 的字节发上来，内核落进
+// 内容寻址的附件库，回**与消息块同形的引用**（image / file），随后客户端把该引用
+// 原样放进 session/prompt 的 content 块（{type:'image', attachment:{...}}）。
+//
+// 单条上限：文件 16 MiB、图片沿用 kDefaultMaxImageBytes。base64 会膨胀 4/3，
+// 这条上限同时防住「一条 JSON 太大」把手机内存打爆。
+
+/// fileUploads/uploadFile 一元端点：落一个逐字节保存的文件。
+/// args（kRequest 剥壳后）：{sessionId, name?, data(base64)}。
+/// @returns {file:{attachmentId,name,bytes}} —— 与消息里的 file 块 attachment 同形。
+Status UploadFile(const Json& args, Json* value, void* user);
+
+/// fileUploads/uploadImage 一元端点：准入并落一张图。
+/// args（kRequest 剥壳后）：{sessionId, name?, data(base64), mediaType}。
+/// mediaType 只认 image/png / image/jpeg / image/webp / image/gif。
+/// @returns {image:{attachmentId,mediaType,bytes,width,height,name?}} —— 与消息里的
+///          image 块 attachment 同形（可直接放进 session/prompt 的 content）。
+Status UploadImage(const Json& args, Json* value, void* user);
+
+/// 上传的字节上限（base64 解码后的原始字节）。
+/// 文件 16 MiB 是手机端保守值；图片直接沿用 kDefaultMaxImageBytes。
+inline constexpr std::int64_t kMaxUploadFileBytes = 16 * 1024 * 1024;
+
 }  // namespace attachment
 }  // namespace dsh

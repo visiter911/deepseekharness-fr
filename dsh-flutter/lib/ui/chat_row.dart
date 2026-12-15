@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data' show Uint8List;
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
@@ -7,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../dsh/composer_draft.dart'
     show MessageQuoteRange, messageQuoteRanges, quoteTextOf;
+import '../dsh/composer_attachments.dart' show fileSizeText;
 import '../dsh/composer_quote.dart' show QuotePreview, quoteAddLabel;
 import '../dsh/icons.dart';
 import '../dsh/models.dart';
@@ -67,11 +69,16 @@ class ChatRowView extends StatelessWidget {
     this.skillNames = const <String>[],
     this.onQuoteSelection,
     this.programCallsForcedOpen = false,
+    this.imageLoaderForTest,
   });
 
   /// 程序调用头行是否强制展开且不可折叠（原版 rc2 `ToolCallTree.tsx:190-210`
   /// 的 `programCallsOpen`：Verbose 档为 true，其余档由读者自己开合）。
   final bool programCallsForcedOpen;
+
+  /// 测试注入的图片取数口（一路透传给 [UserAttachmentChip]）：验证纯图片气泡
+  /// 真的能画出缩略图，而不必起内核。生产路径为 null，走 [client]。
+  final Future<List<int>?> Function(String attachmentId)? imageLoaderForTest;
 
   final ChatRow row;
 
@@ -263,18 +270,49 @@ class ChatRowView extends StatelessWidget {
         ),
       ),
     );
-    final List<String> references = _referenceLabels;
-    if (references.isEmpty) return bubble;
     // 气泡下方的引用会话摘要（原版 `UserContent.tsx:53-57`：只在 labels 非空时画，
     // 行对齐同 userStack 的右端）。本内核没有 session-recall 节点，
     // 名单拿不到时这里恒为空 —— 不编造。
+    final List<String> references = _referenceLabels;
+    // userStack = 附件行 + 气泡 + 引用摘要（原版 `UserContent.tsx:22-57` 的顺序）。
+    final Widget? attachments = _attachmentsRow(pal, metrics);
+    final List<Widget> stack = <Widget>[
+      ?attachments,
+      bubble,
+      if (references.isNotEmpty) UserReferenceSummary(labels: references),
+    ];
+    if (stack.length <= 1) return bubble;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
-      children: <Widget>[
-        bubble,
-        UserReferenceSummary(labels: references),
-      ],
+      children: stack,
+    );
+  }
+
+  /// 用户气泡上方的附件行（原版 `UserContent.tsx:23-46`：attachments 与气泡在
+  /// :22 的 userStack 里**并列**，不在气泡内部），右对齐。没有附件时整块不出现。
+  Widget? _attachmentsRow(DshPalette pal, ChatMetrics metrics) {
+    final List<Map<String, dynamic>> items = row.userAttachments;
+    if (items.isEmpty) return null;
+    return Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: Align(
+        alignment: Alignment.centerRight,
+        child: Wrap(
+          alignment: WrapAlignment.end,
+          spacing: 6,
+          runSpacing: 6,
+          children: <Widget>[
+            for (final Map<String, dynamic> item in items)
+              UserAttachmentChip(
+                item: item,
+                metrics: metrics,
+                client: client,
+                loader: imageLoaderForTest,
+              ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -985,6 +1023,202 @@ void _onTapMarkdownLink(BuildContext context, String? href, {DshClient? client})
   unawaited(launchUrl(uri, mode: LaunchMode.externalApplication).catchError(
     (Object _) => false,
   ));
+}
+
+/// 用户消息里的一个附件块（原版 `UserContent` 的附件行 `UserContent.tsx:23-46`）。
+///
+/// 数据是 `session/prompt` 里那个块的 `attachment` 引用：
+///   * image：`{attachmentId, mediaType, bytes, width, height, name?}`
+///   * file ：`{attachmentId, name?, bytes}`
+/// 图片按 `attachmentId` 异步取字节（`DshClient.loadAttachment` → 内核
+/// `session/attachment`）画**真实缩略图**；取不到（旧会话 / 附件被清理 / 内核
+/// 不支持）回退成图标占位 —— 1.9.16 真机上看到的「图片气泡是坏的」就是这里
+/// 此前只画图标的结果。
+/// 文件名与尺寸取回执里的值，缺失就不编造（回落 `附件`）。
+class UserAttachmentChip extends StatefulWidget {
+  const UserAttachmentChip({
+    super.key,
+    required this.item,
+    required this.metrics,
+    this.client,
+    this.loader,
+  });
+
+  final Map<String, dynamic> item;
+  final ChatMetrics metrics;
+
+  /// 取附件字节用的客户端；null（宿主没给）时只画占位。
+  final DshClient? client;
+
+  /// 测试注入的取数口；缺省用 [client] 的 loadAttachment。
+  final Future<List<int>?> Function(String attachmentId)? loader;
+
+  @override
+  State<UserAttachmentChip> createState() => _UserAttachmentChipState();
+}
+
+/// 本进程里**已经拿在手上**的图片字节（发送前预览用的原图），等第一次要画缩略图
+/// 时才搬进 [_attachmentThumbCache]。由 [seedAttachmentThumb] 写入。
+final Map<String, Uint8List> _attachmentSeedBytes = <String, Uint8List>{};
+
+/// 登记一份「已经拿到了」的附件字节（上传前的原图）。
+///
+/// 用途：发送后气泡里要画缩略图（服务端事件带回来的只有 attachmentId 与字节数），
+/// 而这份原图本来就在本进程里 —— 登记后 [UserAttachmentChip] 直接命中，
+/// 不再为同一次上传多打一次 `session/attachment`。
+void seedAttachmentThumb(String attachmentId, Uint8List bytes) {
+  if (attachmentId.isEmpty || bytes.isEmpty) return;
+  _attachmentSeedBytes[attachmentId] = bytes;
+}
+
+/// attachmentId -> 已取到的图片字节（null = 取失败 / 没有可取的）。
+///
+/// 进程级缓存：同一会话滚上滚下、每帧重建都不再请求。附件删除/清理时 id 不会
+/// 复用，所以不需要失效策略。
+final Map<String, Uint8List?> _attachmentThumbCache = <String, Uint8List?>{};
+
+/// 正在取的 id：同一批 chip 不会对同一个附件各发一次请求。
+final Set<String> _attachmentThumbInflight = <String>{};
+
+class _UserAttachmentChipState extends State<UserAttachmentChip> {
+  /// 这个块的 attachmentId（取不到就是空串，直接画占位）。
+  ///
+  /// 两种形状都认：
+  ///   * `send()` 的本地乐观行给的是 wire 形状 `{type, attachment:{attachmentId,…}}`；
+  ///   * 服务端回放经 `splitUserContent` 拆出来的是 `{type, image:{attachment}}` /
+  ///     `{type, file:attachment}`（原版 `UserContentAttachment`）。
+  String get _attachmentId {
+    final Object? a = widget.item['attachment'] ??
+        (widget.item['image'] is Map
+            ? (widget.item['image'] as Map)['attachment']
+            : null) ??
+        widget.item['file'];
+    if (a is! Map) return '';
+    final Object? id = a['attachmentId'];
+    return id is String ? id : '';
+  }
+
+  /// 回执里的引用本体（`{attachmentId, bytes, name?, …}`），空表则表示没有。
+  Map<String, dynamic> get _ref {
+    final Object? a = widget.item['attachment'] ??
+        (widget.item['image'] is Map
+            ? (widget.item['image'] as Map)['attachment']
+            : null) ??
+        widget.item['file'];
+    return a is Map ? Map<String, dynamic>.from(a) : const <String, dynamic>{};
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final DshPalette pal = DshPalette.of(context);
+    final ChatMetrics metrics = widget.metrics;
+    final Map<String, dynamic> ref = _ref;
+    final String name = ref['name'] as String? ?? '';
+    final int? bytes = (ref['bytes'] as num?)?.toInt();
+    final TextStyle small = DshText.body.copyWith(
+      fontSize: metrics.size(13),
+      height: metrics.line(18) / metrics.size(13),
+      color: pal.labelSecondary,
+    );
+    if (widget.item['type'] == 'image') {
+      return Container(
+        key: const ValueKey<String>('user-attachment-image'),
+        width: 64,
+        height: 64,
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          color: pal.inputMajor,
+          borderRadius: BorderRadius.circular(DshRadius.md),
+          border: Border.all(color: pal.borderL2, width: 0.5),
+        ),
+        child: _thumb(pal),
+      );
+    }
+    return Container(
+      key: const ValueKey<String>('user-attachment-file'),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: pal.inputMajor,
+        borderRadius: BorderRadius.circular(DshRadius.md),
+        border: Border.all(color: pal.borderL2, width: 0.5),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Icon(Icons.insert_drive_file_outlined, size: 16, color: pal.labelTertiary),
+          const SizedBox(width: 6),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 180),
+            child: Text(
+              name.isEmpty ? '附件' : name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: small,
+            ),
+          ),
+          if (bytes != null) ...<Widget>[
+            const SizedBox(width: 6),
+            Text(fileSizeText(bytes), style: small), // 见 composer_attachments.dart
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// 缩略图：有缓存字节就画图（坏图也回退占位）；没有就发一次请求。
+  Widget _thumb(DshPalette pal) {
+    final Widget placeholder =
+        Icon(Icons.image_outlined, size: 22, color: pal.labelTertiary);
+    final String id = _attachmentId;
+    if (id.isEmpty) return placeholder;
+    // 刚上传完的那条消息，本进程里已经有原图字节（见 seedAttachmentThumb），
+    // 直接补进缓存：发送后即时能画出缩略图，不必为同一次上传再请求一遍内核。
+    if (!_attachmentThumbCache.containsKey(id)) {
+      final Uint8List? seeded = _attachmentSeedBytes[id];
+      if (seeded != null) _attachmentThumbCache[id] = seeded;
+    }
+    if (_attachmentThumbCache.containsKey(id)) {
+      final Uint8List? data = _attachmentThumbCache[id];
+      if (data == null || data.isEmpty) return placeholder;
+      return Image.memory(
+        data,
+        key: const ValueKey<String>('user-attachment-thumb'),
+        width: 64,
+        height: 64,
+        fit: BoxFit.cover,
+        gaplessPlayback: true,
+        errorBuilder: (BuildContext _, Object error, StackTrace? stack) => placeholder,
+      );
+    }
+    if (_attachmentThumbInflight.add(id)) {
+      unawaited(_load(id));
+    }
+    return placeholder;
+  }
+
+  Future<void> _load(String id) async {
+    List<int>? bytes;
+    try {
+      final Future<List<int>?> Function(String)? loader = widget.loader;
+      if (loader != null) {
+        bytes = await loader(id);
+      } else {
+        final DshClient? c = widget.client;
+        if (c != null) {
+          final ({Map<String, dynamic> attachment, List<int> bytes})? got =
+              await c.loadAttachment(id);
+          bytes = got?.bytes;
+        }
+      }
+    } catch (_) {
+      bytes = null;
+    } finally {
+      _attachmentThumbInflight.remove(id);
+    }
+    _attachmentThumbCache[id] =
+        (bytes == null || bytes.isEmpty) ? null : Uint8List.fromList(bytes);
+    if (mounted) setState(() {});
+  }
 }
 
 /// 打开正文里的本地文件链接（原版 openFile → 右侧栏文件预览；

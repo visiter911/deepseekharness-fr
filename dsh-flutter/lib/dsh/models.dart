@@ -142,6 +142,7 @@ class ChatRow {
     this.toolMeta,
     this.toolErrorCode,
     this.userExtraBlocks = const <Map<String, dynamic>>[],
+    this.userAttachments = const <Map<String, dynamic>>[],
     this.unknownSurface,
   });
 
@@ -252,6 +253,14 @@ class ChatRow {
   /// 不编造块。拆块口径见 [userExtraBlocksOf]。
   final List<Map<String, dynamic>> userExtraBlocks;
 
+  /// 用户消息里的 image / file 块（原版 `UserContentParts.attachments`，
+  /// `MessageItem.tsx:20-40` 的 contentParts 第二路；拆分口径见
+  /// `dsh/user_content.dart:44-77` 的 `splitUserContent`）。
+  ///
+  /// 每项形如 `{type:'image'|'file', attachment:{attachmentId, mediaType?, bytes?, …}}`，
+  /// 渲染层按 type 画缩略图或文件名行。空表 = 只有正文。
+  final List<Map<String, dynamic>> userAttachments;
+
   /// 未知 surface 事件的载荷（[ChatRowKind.unknownSurface] 行专用，原版
   /// `UnknownSurfaceNode`，`records.ts:216-223`：seq / time / type / data）。
   ///
@@ -273,6 +282,7 @@ class ChatRow {
     Map<String, dynamic>? toolMeta,
     String? toolErrorCode,
     List<Map<String, dynamic>>? userExtraBlocks,
+    List<Map<String, dynamic>>? userAttachments,
     Object? unknownSurface,
   }) {
     return ChatRow(
@@ -293,6 +303,7 @@ class ChatRow {
       toolMeta: toolMeta ?? this.toolMeta,
       toolErrorCode: toolErrorCode ?? this.toolErrorCode,
       userExtraBlocks: userExtraBlocks ?? this.userExtraBlocks,
+      userAttachments: userAttachments ?? this.userAttachments,
       unknownSurface: unknownSurface ?? this.unknownSurface,
       running: running ?? this.running,
       failed: failed ?? this.failed,

@@ -1749,7 +1749,7 @@ int main(int argc, char** argv) {
   // ---------------------------------------- 10b. 真实原版插件 dsh-image-gen
   //
   // 上面 10 段的插件是本轮自己写的用例；这一段换成用户的**真实**插件
-  // （G:\deepseek harness\dsh-image-gen，真机放在 /data/local/tmp/dsh-image-gen）：
+  // （<repo-root>\dsh-image-gen，真机放在 /data/local/tmp/dsh-image-gen）：
   //   import { promises as fs } from 'node:fs'
   //   import path from 'node:path'
   //   import os from 'node:os'
