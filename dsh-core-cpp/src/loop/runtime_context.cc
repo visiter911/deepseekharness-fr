@@ -183,9 +183,14 @@ std::string RenderApprovalPolicySection(const std::string& policy) {
 }
 
 std::vector<Json> BuildRuntimeContextSections(const RuntimeContextFacts& facts) {
-  // 顺序 = 原版 CONTEXT_ORDERS（dsh-system-prompt/src/index.ts:178-186）：
+  // 顺序 = 原版 rc2 CONTEXT_ORDERS（packages/core/system-prompt/src/index.ts:234-243）：
   //   WORKING_DIRECTORY 100 < SANDBOX_POLICY 110 < APPROVAL_POLICY 115
-  // 空文本的贡献直接不产出（原版 renderContextSections 的 filter，:337-344）。
+  // 空文本的贡献直接不产出（原版 renderContextSections 的 filter，:395-402）。
+  //
+  // **rc2 起工作目录不再出现在运行时快照里**：原版把它挪成 system prompt 的
+  // required context 条目（packages/context/working-directory-context/src/index.ts:41-59），
+  // 快照只剩 sandbox/approval。本内核同口径：这一段由 AgentLoop 组装 system 消息
+  // 时直接并入系统提示文本（见 agent_loop.cc 的 system 段），此处不再产出。
   std::vector<Json> out;
   const auto push = [&out](const char* name, double order, std::string text) {
     if (text.empty()) return;
@@ -196,8 +201,8 @@ std::vector<Json> BuildRuntimeContextSections(const RuntimeContextFacts& facts) 
     out.push_back(Json(JsonObject(std::move(entry))));
   };
 
-  push("working-directory:current", 100.0,
-       facts.cwd.empty() ? std::string() : RenderWorkingDirectorySection(facts.cwd));
+  // 工作目录（facts.cwd）在 rc2 里走 system prompt 的 required context，不在这里。
+  //
   // workspace-write 的边界：原版 sessionWorkspaceRoot()（sandbox-policy:223-230）
   // 用会话 cwd，缺 cwd 才回落到部署根。这里同口径。
   const std::string& boundary =

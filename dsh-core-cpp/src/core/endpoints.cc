@@ -235,6 +235,11 @@ Status ScheduleEditForwarded(const Json& args, Json* value, void* user) {
 }
 void Engine::RegisterEndpoints() {
   // session
+  // 会话自动续跑（rc2 sessionAutoResume 命名空间）。watch 是 WS stream 端点，
+  // 在 engine.cc 的 HandleStreamOpen 里单独分发（与 userQuestions/attachWait 同路径）。
+  router_.Register("sessionAutoResume/decide", &Engine::SessionAutoResumeDecide, this,
+                  ArgsShape::kFlat);
+
   router_.Register("session/list", &Engine::SessionList, this, ArgsShape::kUnderscoreRequest);
   router_.Register("session/create", &Engine::SessionCreate, this, ArgsShape::kRequest);
   router_.Register("session/messages", &Engine::SessionMessages, this, ArgsShape::kRequest);
@@ -245,6 +250,16 @@ void Engine::RegisterEndpoints() {
   // （摘要是一次秒级往返），所以不复用 prompt 的「后台线程 + 立即返回」模式 ——
   // 调用方要拿到六类失败码与压缩量做 UI 反馈。
   router_.Register("session/compact", &Engine::SessionCompact, this, ArgsShape::kFlat);
+  // 模型目录：rc2 把它从 session-controller 挪到 settings-controller 的 models 命名空间
+  // （api/settings-controller/src/models.ts:113-115 的 namespace:'models'，
+  //  :169-172 的 @Remote catalog）。新名 models/catalog 是权威入口；
+  //  session/modelCatalog 保留为兼容别名（bridge/桌面旧客户端仍按它读），
+  // 两条都注册、同一个实现、同一份形状。
+  router_.Register("models/catalog", &Engine::ModelsCatalog, this, ArgsShape::kFlat);
+  // models/initializeDefaultModel（原版 models.ts:79-104）：登录后若无 provider
+  // API key，把默认模型设为首个账户模型。无参（kFlat）。
+  router_.Register("models/initializeDefaultModel", &Engine::ModelsInitializeDefaultModel,
+                   this, ArgsShape::kFlat);
   router_.Register("session/modelCatalog", &Engine::SessionModelCatalog, this, ArgsShape::kFlat);
   router_.Register("session/selectModel", &Engine::SessionSelectModel, this, ArgsShape::kRequest);
   // 思考等级热切换：写 ui-chat.reasoning_effort，下一轮请求立即用新值。
@@ -549,6 +564,8 @@ void Engine::RegisterEndpoints() {
       {"session/messages", "session-controller"},
       {"session/prompt", "session-controller"},
       {"session/cancel", "session-controller"},
+      {"models/catalog", "session-model"},
+      {"models/initializeDefaultModel", "session-model"},
       {"session/modelCatalog", "session-model"},
       {"session/selectModel", "session-model"},
       {"workspace/create", "workspace-controller"},
@@ -628,6 +645,37 @@ void Engine::RegisterEndpoints() {
 
 // ------------------------------------------------------------------ session
 
+/// 这条会话的 origin 是否属于「不进列表」的那几类（声明见 engine.h）。
+///
+/// rc2 `api/session-controller/src/list.ts:181-183`：
+///   `.filter(record => record.header.cwd !== undefined && record.header.origin
+///    !== 'subagent' && record.header.origin !== 'side')`
+/// —— subagent（子智能体）与 side（侧边对话）不是侧栏行；rewind（回退分支）
+/// 是普通行。origin 缺失 = 普通会话（`core/session/src/validation.ts:46-48`）。
+///
+/// 判据取**持久化的会话头**：先看运行期缓存（热会话已经在内存里，省一次读盘），
+/// 冷会话再读 header 文件，保证「本次进程没加载过」的会话也按同一口径排除。
+/// 读不到 header（文件坏/还没写过）按普通会话放行：藏掉一个能正常打开的会话，
+/// 比多出一行更糟。
+bool Engine::SessionOriginUnlisted(const std::string& session_id) const {
+  std::string origin;
+  {
+    std::lock_guard<std::mutex> lock(const_cast<Engine*>(this)->mu_);
+    const auto it = sessions_.find(session_id);
+    if (it != sessions_.end()) origin = it->second->folder.header().origin;
+  }
+  if (origin.empty() && store_ != nullptr) {
+    // 冷会话：读盘会进 SessionStore 自己的锁，不能在持 mu_ 时进去 ——
+    // 所以上面那段单独一个作用域，读完盘再回来。
+    SessionHeader header;
+    bool has_header = false;
+    const Status st = store_->ReadHeader(session_id, &header, &has_header);
+    (void)st;  // 会话日志不存在 / 首行坏：都按「没有 origin」处理（放行）
+    if (has_header) origin = header.origin;
+  }
+  return origin == "subagent" || origin == "side";
+}
+
 Status Engine::SessionList(const Json& args, Json* value, void* user) {
   (void)args;
   Engine* e = Eng(user);
@@ -636,6 +684,18 @@ Status Engine::SessionList(const Json& args, Json* value, void* user) {
   for (const auto& kv : e->sessions_) {
     // 归档的会话不出现在列表里（原版就是靠归档让会话「消失」，没有删除）。
     if (kv.second->folder.archived()) continue;
+    // 起源（origin）的**列表**语义照 rc2 `api/session-controller/src/list.ts:181-183`：
+    //   「Subagent children and side conversations are not sidebar rows, so they
+    //    take no result slot; a rewind child is one.」
+    // 即 subagent 与 side 不进列表，rewind 照常进。本内核以前只按 archived
+    // 过滤，side 会话会混进侧栏（B2 内核验收 B2-4）。
+    //
+    // 判定用**持久化的会话头**（header.json 的 origin），不是运行期缓存：
+    // 冷会话（这次进程还没加载过）也要按同一口径排除。header 读取失败（文件
+    // 坏了/还没写过）时按「普通会话」放行 —— 与原版「origin 缺失即普通会话」
+    // 同一口径（`core/session/src/validation.ts:46-48` 的三值 + 缺省），
+    // 宁可多显示一行，也不把可能正常的会话藏掉。
+    if (e->SessionOriginUnlisted(kv.first)) continue;
     // 空白会话**照常返回**，显隐交给客户端 —— 原版本来就是三件事分开做的：
     //   1. 每条事件照写盘（dsh-session-persistence-jsonl/src/storage.ts:549-553
     //      的 enqueueLive，无事件类型过滤）；
@@ -891,7 +951,19 @@ Status Engine::SessionCancel(const Json& args, Json* value, void* user) {
 }
 
 Status Engine::SessionModelCatalog(const Json& args, Json* value, void* user) {
+  // 兼容别名：形状与 models/catalog 完全一致（同一个实现）。
+  // 原版 rc2 已把目录从 session-controller 挪到 settings-controller
+  // （api/session-controller/src/types.ts 删掉 ModelCatalog*，
+  //  api/settings-controller/src/models.ts:169-172 的 @Remote catalog），
+  // 但 bridge/桌面旧客户端仍按 session/modelCatalog 读，所以两条都注册。
+  return ModelsCatalog(args, value, user);
+}
+
+Status Engine::ModelsCatalog(const Json& args, Json* value, void* user) {
   (void)args;
+  if (value == nullptr) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "models/catalog needs an output slot");
+  }
   Engine* e = Eng(user);
   // 目录必须反映**当前设置**（base_url / model），而不是启动时的 config_。
   // 否则设置页改了模型，模型菜单还显示旧值 ——「选模型」就不是热切换了。
@@ -1058,6 +1130,238 @@ Status Engine::SessionModelCatalog(const Json& args, Json* value, void* user) {
   out["default"] = std::move(def);
   // 当前生效的思考等级（已按模型能力上限裁剪），客户端据此显示 chip 文案。
   out["reasoningEffort"] = Json(llm.reasoning_effort);
+  // ---- rc2 对齐的全局目录字段（api/settings-controller/src/types.ts:31-90）----
+  // 下面这些键是本内核在 rc2 基础上**叠加**的：groups/items/default/reasoningEffort
+  // 以上是既有形状（旧客户端与 Flutter 都在用），新键只在能如实填出时才出现，
+  // 不为凑形状去造数据（见本函数各段的注释）。
+  //
+  // 1) 模型名与 reasoning efforts（ModelCatalogModel.name / .reasoning）：
+  {
+    // rc2 的模型项带 name（缺省同 id）与可选 reasoning{efforts[], defaultEffort}。
+    // 本内核的模型能力声明只有单个上限档（models[*].reasoning = none/low/medium/high），
+    // 不是一个档位表：reasoningEffort 是**当前生效值**而非 provider 声明的
+    // 档位清单。因此这里把 reasoning 如实报成 {capabilities:[...]}，
+    // 不冒充 rc2 的 efforts 数组（那需要 provider 声明档位，本内核没有这份数据）。
+    for (Json& it : items) {
+      const std::string cap = it.get_string("reasoning");
+      const int rank = ReasoningRank(cap);
+      JsonArray caps;
+      caps.push_back(Json(std::string("none")));
+      for (int r = 1; r <= rank; ++r) caps.push_back(Json(ReasoningName(r)));
+      Json reasoning(JsonObject{});
+      reasoning["capabilities"] = Json(std::move(caps));
+      it["reasoningDetail"] = std::move(reasoning);
+    }
+  }
+  // 2) 可路由 provider 列表（ModelCatalog.routableProviders）：有至少一个模型的
+  //    分组才算「可路由」（rc2 models.ts:73-74 的 filter(models.length > 0)）。
+  {
+    JsonArray routable;
+    for (const Json& g : groups) {
+      const std::string id = g.get_string("id");
+      if (!id.empty()) routable.push_back(Json(id));
+    }
+    out["routableProviders"] = Json(std::move(routable));
+  }
+  // 3) 失败隔离（ModelCatalog.failures）：原版对每个 provider 的 listModels
+  //    单独 try/catch，一个 provider 读不到不影响其余分组。本内核的目录直接
+  //    从设置读声明，读声明本身不失败；唯一算「读不到」的情形是某个 provider
+  //    声明没有任何可用模型（models[] 为空或全无 id），这类 provider 在分组
+  //    阶段就被跳过了（见上面的 `if (group_models.empty()) continue;`），
+  //    这里如实把它们列为 failures，message 说明原因，不编造网络错误。
+  {
+    JsonArray failures;
+    if (models_ns != nullptr) {
+      const Json* mv = models_ns->has_user ? &models_ns->user : &models_ns->value;
+      const Json* providers = mv->find("providers");
+      if (providers != nullptr && providers->is_array()) {
+        for (const Json& provider : providers->array()) {
+          const std::string pid = provider.get_string("id");
+          if (pid.empty()) continue;
+          const Json* list = provider.find("models");
+          if (list != nullptr && list->is_array()) {
+            bool has_model = false;
+            for (const Json& m : list->array()) {
+              if (m.is_object() && !m.get_string("id").empty()) {
+                has_model = true;
+                break;
+              }
+            }
+            if (has_model) continue;
+          }
+          std::string pname = provider.get_string("name");
+          if (pname.empty()) pname = pid;
+          Json failure(JsonObject{});
+          failure["id"] = Json(pid);
+          failure["name"] = Json(pname);
+          failure["message"] = Json(std::string("provider 没有可用模型"));
+          failures.push_back(std::move(failure));
+        }
+      }
+    }
+    out["failures"] = Json(std::move(failures));
+  }
+  *value = std::move(out);
+  return Status();
+}
+
+/// 逐 provider 探测「有没有配置任何 API key」（原版 hasProviderApiKey，
+/// api/settings-controller/src/models.ts:74-100）。
+///
+/// 原版遍历 ctx.llm.listConfigurableProviders()，按 settingsPath 取到 profile，
+/// 再读 profile.apiKeyEnv 并按凭据服务查 configured。本内核没有 provider 档位
+/// 描述表（原版那份声明在 LLM registry 里），等价判据是：
+///   * models.providers[*] 里 `api_key` 非空（原版这一档的 apiKeyEnv 最终落到
+///     凭据存储；本内核把用户填的 key 存在同一条 provider 记录里），或
+///   * 旧式单网关 llm.api_key 非空（本内核的兼容档，engine.cc:2627 同口径）。
+/// 两者都没有 ⇒ 没有任何 provider API key。
+static bool HasProviderApiKey(const settings::SettingsStore& settings) {
+  bool has_key = false;
+  {
+    const settings::NamespaceView* llm_ns = settings.Find("llm");
+    if (llm_ns != nullptr) {
+      // api_key 是 secret：value 里已脱敏，只能从 user 层读原始值
+      // （与 engine.cc:2626 的注释同一条理由）。
+      const Json* user = llm_ns->has_user ? &llm_ns->user : nullptr;
+      if (user != nullptr && !user->get_string("api_key").empty()) has_key = true;
+    }
+  }
+  {
+    const settings::NamespaceView* models_ns = settings.Find("models");
+    if (models_ns != nullptr) {
+      const Json* mv = models_ns->has_user ? &models_ns->user : &models_ns->value;
+      const Json* providers = mv->find("providers");
+      if (providers != nullptr && providers->is_array()) {
+        for (const Json& provider : providers->array()) {
+          if (provider.get_string("id").empty()) continue;
+          if (!provider.get_string("api_key").empty()) has_key = true;
+        }
+      }
+    }
+  }
+  return has_key;
+}
+
+
+Status Engine::ModelsInitializeDefaultModel(const Json& args, Json* value, void* user) {
+  (void)args;
+  if (value == nullptr) {
+    return Status::Error(ErrorCode::kArgumentsInvalid,
+                         "models/initializeDefaultModel needs an output slot");
+  }
+  Engine* e = Eng(user);
+  // 原版顺序（api/settings-controller/src/models.ts:79-104）：
+  //   1. 有任何 provider API key -> 什么都不做（用户已经自己配好了）；
+  //   2. 否则取账户 provider（'deepseek-account'）分组里的第一个模型；
+  //   3. 分组里没有模型 -> models/provider-models-unavailable；
+  //   4. 已保存的默认就指向某个账户模型 -> 保留它（连带它的 reasoning effort）；
+  //   5. 否则保存 {provider, model, reasoningEffort?}。
+  //
+  // 第 1 步失败的原版语义：settings 或 credentials 服务缺失 ->
+  // models/provider-credentials-unavailable。本内核的凭据就在 settings 里
+  // （见 HasProviderApiKey 的注释），没有独立凭据服务可缺，所以这一支
+  // 只在 settings_ 整块不可用（引擎没装配设置层）时命中。
+  if (e->settings_ == nullptr) {
+    return Status::Error(
+        ErrorCode::kGatewayInternal,
+        "models/provider-credentials-unavailable: provider credentials are unavailable",
+        "{\"subcode\":\"models/provider-credentials-unavailable\"}");
+  }
+  if (HasProviderApiKey(*e->settings_)) {
+    // 已有 API key：原版直接返回（void）；本端回一个说明性的结果，
+    // 便于调用方区分「没做任何事」与失败。
+    Json out(JsonObject{});
+    out["changed"] = Json(false);
+    out["reason"] = Json(std::string("provider-api-key-configured"));
+    *value = std::move(out);
+    return Status();
+  }
+  const std::string kAccountProvider = "deepseek-account";
+  const settings::NamespaceView* models_ns = e->settings_->Find("models");
+  const Json* mv =
+      models_ns == nullptr
+          ? nullptr
+          : (models_ns->has_user ? &models_ns->user : &models_ns->value);
+  // 账户 provider 分组里的第一个模型（buildModelCatalog 同口径：组内顺序即声明顺序）。
+  std::string account_model;
+  if (mv != nullptr) {
+    const Json* providers = mv->find("providers");
+    if (providers != nullptr && providers->is_array()) {
+      for (const Json& provider : providers->array()) {
+        if (provider.get_string("id") != kAccountProvider) continue;
+        const Json* list = provider.find("models");
+        if (list != nullptr && list->is_array()) {
+          for (const Json& m : list->array()) {
+            if (!m.is_object()) continue;
+            const std::string id = m.get_string("id");
+            if (id.empty()) continue;
+            account_model = id;
+            break;
+          }
+        }
+        break;
+      }
+    }
+  }
+  if (account_model.empty()) {
+    // 原版 message：`provider "deepseek-account" has no available models`，
+    // details 带 provider。本内核不改 ErrorCode 枚举，把原版 code 放进 message
+    // 前缀与 details 的 subcode（见报告「需要主线程后续处理」）。
+    return Status::Error(
+        ErrorCode::kGatewayInternal,
+        "models/provider-models-unavailable: provider \"deepseek-account\" has no available models",
+        "{\"subcode\":\"models/provider-models-unavailable\",\"provider\":\"deepseek-account\"}");
+  }
+  // 已保存的默认就指向账户 provider 的这个模型 -> 保留（原版 :97-98）。
+  // 本内核的「已保存默认」= llm.model + models.default_provider，
+  // 没有独立的 selection 结构，所以按「provider 与 model 都对上」核。
+  const settings::NamespaceView* llm_ns = e->settings_->Find("llm");
+  const Json* llm_user =
+      (llm_ns != nullptr && llm_ns->has_user) ? &llm_ns->user : nullptr;
+  bool keep = false;
+  if (llm_user != nullptr && mv != nullptr) {
+    const std::string saved_model = llm_user->get_string("model");
+    const std::string saved_provider = mv->get_string("default_provider");
+    keep = !saved_model.empty() && saved_model == account_model &&
+           saved_provider == kAccountProvider;
+  }
+  if (keep) {
+    Json out(JsonObject{});
+    out["changed"] = Json(false);
+    out["reason"] = Json(std::string("default-already-account-model"));
+    *value = std::move(out);
+    return Status();
+  }
+  // 保存默认：与 SessionSelectModel 同一条写回路径（llm.model +
+  // models.default_provider），设置页与输入卡看到同一个值，重启后也保持。
+  {
+    settings::NamespaceView view;
+    const Status st = e->settings_->Update(
+        "llm", Json(JsonObject{{"model", Json(account_model)}}),
+        settings::kAnyRevision, &view);
+    if (!st) return st;
+  }
+  {
+    settings::NamespaceView mview;
+    const Status mst = e->settings_->Update(
+        "models", Json(JsonObject{{"default_provider", Json(kAccountProvider)}}),
+        settings::kAnyRevision, &mview);
+    if (!mst) return mst;
+  }
+  (void)e->settings_->Save();
+  // 运行期选择同步更新：否则设置页已切换、输入卡还按旧模型发请求（与
+  // SessionSelectModel 的既有口径一致）。
+  {
+    std::lock_guard<std::mutex> lock(e->model_mu_);
+    e->selected_model_ = account_model;
+    e->selected_provider_ = kAccountProvider;
+  }
+  Json out(JsonObject{});
+  out["changed"] = Json(true);
+  Json def(JsonObject{});
+  def["provider"] = Json(kAccountProvider);
+  def["model"] = Json(account_model);
+  out["default"] = std::move(def);
   *value = std::move(out);
   return Status();
 }

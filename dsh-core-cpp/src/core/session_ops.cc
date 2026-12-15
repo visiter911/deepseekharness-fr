@@ -245,7 +245,9 @@ Status Engine::SessionFork(const Json& args, Json* value, void* user) {
     //   * parentSession：普通 fork **省略**（表 :151）。不能写源会话 id ——
     //     原版 dsh-subagent/src/index.ts:300-302 明说普通 fork 不属于任何 subagent 树，
     //     写了会让客户端的 lineage 把 fork 当成子代理会话去缩进。
-    //   * origin：不写（同上；只有 subagent 子级写 "subagent"）。
+    //   * origin：不写（同上；origin 是「由另一会话产生」的分类，rc2 types.ts:131-139
+    //     的三值 subagent|side|rewind 都不覆盖普通 fork —— 普通 fork 只是整段复制，
+    //     不是子智能体、不是侧会话、也不是撤回后的替身会话）。
     //   * delegationDepth：0（fork 不是委派，深度不继承）。
     //   * isSeeded：**已知偏差**。原版 fork 恒为 true（表 :153），但本内核的事件是
     //     「整段复制」而不是「继承前缀」，也不写 session/end-seed 标记；写 true 会让

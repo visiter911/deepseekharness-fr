@@ -19,9 +19,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-DEF_ORIG = Path(r"G:/deepseekharness_promote/deepseek-harness/packages")
-DEF_OURS = Path(r"G:/deepseekharness_promote/dsh-flutter/lib")
-DEF_OUT = Path(r"G:/deepseekharness_promote/_audit/ref-audit")
+# 默认按「本脚本位于 <仓库根>/tools/」推导，原版与移植端都在同一仓库下。
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEF_ORIG = REPO_ROOT / "deepseek-harness" / "packages"
+DEF_OURS = REPO_ROOT / "dsh-flutter" / "lib"
+DEF_OUT = REPO_ROOT / "_audit" / "ref-audit"
 
 ORIG_EXTS = {".tsx", ".ts", ".css", ".js", ".jsx", ".mjs", ".json", ".md", ".yaml", ".yml"}
 # 扩展名必须「长的在前」，否则 json 会被 js 抢先匹配（.json 被截成 .js）—— 这是上一版的实际缺陷
@@ -949,7 +951,7 @@ def write_summary(out, entries, cnt, fnf, loo, amb, sub, autofix, skipped, keyro
     A("由 `tools/ref_audit.py` 全自动生成，数字可一条命令复现：")
     A("")
     A("```")
-    A("C:\\Users\\cheny\\AppData\\Local\\Programs\\Python\\Python314\\python.exe tools\\ref_audit.py")
+    A("python tools/ref_audit.py")
     A("```")
     A("")
     A("- 原版基线：`deepseek-harness/packages/**`（排除 `node_modules/` 与编译产物 `lib/`），共 %d 个源文件" % len(idx.files))

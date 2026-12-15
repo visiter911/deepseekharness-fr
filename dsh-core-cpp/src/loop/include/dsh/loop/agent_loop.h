@@ -89,6 +89,30 @@ struct LoopCallbacks {
   /// 既有调用方（探针、其它预设）的请求与改动前逐字节一致。
   std::function<std::vector<Json>()> build_runtime_context;
 
+  /// 会话的当前工作目录（原版 `ctx.workingDirectory.get(session)`）。
+  ///
+  /// rc2 起工作目录**不再进运行时快照**，而是作为 system prompt 的 required
+  /// context 条目 `Current working directory: "<path>".` 直接并进系统提示文本
+  /// （packages/context/working-directory-context/src/index.ts:18,35-40,41-59；
+  /// 位置是 CONTEXT_ORDERS.WORKING_DIRECTORY = 100，见
+  /// packages/core/system-prompt/src/index.ts:235）。
+  /// 为空 / 未提供 = 不产出这一段（原版 agent 缺席时 text 返回 ''）。
+  std::function<std::string()> working_directory;
+
+  /// 客户端语言（BCP 47，如 "zh-CN"）。用于最新提醒的语言段。
+  ///
+  /// 原版 rc2 `packages/context/latest-reminder/src/index.ts:74` 用 Host 进程语言
+  /// （`reminderLanguage(host.locale)`）；手机端没有「Host 进程语言」，取用户界面
+  /// 语言才是等价信息。空 / 未提供 = 回落 'en'（原版 :47-50）。
+  std::function<std::string()> client_locale;
+
+  /// 客户端上报的 IANA 时区（原版 user 消息 source 上的 clientTimeZone）。
+  ///
+  /// 原版 rc2 `packages/context/latest-reminder/src/index.ts:50-53,91`：优先用户消息
+  /// source 上的 `clientTimeZone`，没有才用配置/Host 时区。本内核没有线上
+  /// clientTimeZone 字段，取「本地设备时区」作为等价物。空 = 本地时区。
+  std::function<std::string()> client_time_zone;
+
   /// 模型调用失败后的恢复决策（原版 agent/request-error waterfall 的等价物）。
   ///
   /// 原版位置（实读 dsh-agent-loop/src/agent.ts:547-570）：`finish.kind` 为

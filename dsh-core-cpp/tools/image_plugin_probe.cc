@@ -751,7 +751,7 @@ int main(int argc, char** argv) {
 
   const std::string real_src = "/data/local/tmp/dsh-image-gen";
   if (!fs::is_regular_file(real_src + "/package.json", ec)) {
-    Check(false, "缺 " + real_src + "（真机上先 adb push 本机 G:\\deepseek harness\\dsh-image-gen）");
+    Check(false, "缺 " + real_src + "（真机上先 adb push 仓库内 tools/dsh-image-gen）");
     std::printf("\n=== failures: %d ===\n", g_failures);
     return g_failures;
   }

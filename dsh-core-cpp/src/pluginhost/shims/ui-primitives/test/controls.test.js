@@ -545,7 +545,7 @@ test('PathLabel: 目录与文件名分段 + title 是全路径', () => {
 });
 
 test('PathLabel: Windows 分隔符也认', () => {
-  const tree = draw(api.PathLabel, { path: 'C:\\work\\a.txt' });
+  const tree = draw(api.PathLabel, { path: String.raw`C:\work\a.txt` });
   const name = findAll(tree, (node) => hasClass(node, 'PathLabel_name'))[0];
   assert.equal(textOf(name), 'a.txt');
 });

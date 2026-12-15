@@ -22,7 +22,7 @@ enum StepActivity {
   read,
 
   /// 读图片（`read_image` / `readImage`），原版独立类别
-  /// （`process-activity.ts:11` 的 `readImage`、`locale.ts:10` 的「正在读取图片」）。
+  /// （`process-activity.ts:11` 的 `readImage`、`locale.ts:11` 的「正在读取图片」）。
   readImage,
   search,
   write,
@@ -100,6 +100,11 @@ StepActivity activityOfTool(String name) {
 /// `process_group_view.dart`）读到。
 (Path, List<double>) iconOfActivity(StepActivity a) => _iconFor(a);
 
+/// 程序调用行里「源码」工具的标题键（原版 rc2 `tool.title.code`，见
+/// `ui-tool/src/client/tool/toolviews/source-code-row.tsx:21`）。中文值在
+/// `r2a_program_call.dart` 的 [kToolTitleCode]，这里只转发一次，避免两处写法漂移。
+const String programSourceTitle = '源代码';
+
 /// 活动 -> 文案（对应 `message.stepProcess.*`）。
 ///
 /// 用的是桌面版**同一份中文文案**，不自己另写一套 —— 两端口径一致，
@@ -111,7 +116,7 @@ String labelOfActivity(StepActivity a, {bool preparing = false}) {
     case StepActivity.read:
       return preparing ? '准备读取文件' : '正在读取文件';
     case StepActivity.readImage:
-      // locale.ts:10 / :23 逐字
+      // locale.ts:11 / :23 逐字
       return preparing ? '准备读取图片' : '正在读取图片';
     case StepActivity.search:
       return preparing ? '准备搜索代码' : '正在搜索代码';
@@ -136,7 +141,7 @@ String labelOfActivity(StepActivity a, {bool preparing = false}) {
     case StepActivity.tools:
       return preparing ? '准备调用工具' : '正在调用工具';
     case StepActivity.context:
-      // 原版没有 running 态的 context 文案（只有 done.context，locale.ts:49），
+      // 原版没有 running 态的 context 文案（只有 done.context，locale.ts:50），
       // 运行中回落到 thinking 文案（README.zh.md:177）。
       return '正在分析请求';
   }

@@ -14,7 +14,7 @@
 ///   * `dsh-client-ui-chat/src/client/chat/step-process.ts:11-28` —— 组标题组合规则；
 ///   * `dsh-client-ui-chat/src/client/contract/group-tree.ts:25-37` —— groupTree 深度表；
 ///   * `conversation-nodes/README.zh.md:179-187,210-219` —— 组标题组合与归属表；
-///   * `locale.ts:8-53,171` —— 全部中文文案（`message.stepProcess.*`）逐字照抄。
+///   * `locale.ts:8-54,183` —— 全部中文文案（`message.stepProcess.*`）逐字照抄。
 library;
 
 import 'package:characters/characters.dart';
@@ -502,13 +502,37 @@ String processTitle(ProcessActivitySummary summary) {
 ///     的 `data?.summary.running ?? 'thinking'`）。
 ///
 /// 详情追加（标准/详细档）由调用方按「label + 分隔符 + detail」拼（原版 `:113-114`），
-/// 分隔符是 `message.turnProcess.separator`（locale.ts:171 = 前后各一个空格）。
+/// 分隔符是 `message.turnProcess.separator`（locale.ts:183 = 前后各一个空格）。
 String processLiveLabel(ProcessActivitySummary summary) {
   final running = summary.running ?? StepActivity.thinking;
-  return summary.preparing
-      ? processPreparingLabel(running)
-      : processActiveLabel(running);
+  if (summary.preparing) return processPreparingLabel(running);
+  // 原版 rc2 `chat/step-process.ts:46-60` 的 thinkingTitle：没有工具在跑时
+  // 不再是「正在分析请求」，而是「{已完成工作}，正在思考下一步」——
+  // 首个类别缺席或只有 context 时仍回落 `message.stepProcess.thinking`。
+  if (running == StepActivity.thinking) return processThinkingTitle(summary);
+  return processActiveLabel(running);
 }
+
+/// 「没有工具在跑」时的组头文案（原版 `thinkingTitle`，`chat/step-process.ts:46-60`）。
+///
+/// 原版逐支：
+///   * `counts[0] === undefined || counts[0].kind === 'context'` →
+///     `message.stepProcess.thinking`「正在分析请求」；
+///   * 否则 → `message.stepProcess.thinkingNext`「{title}，正在思考下一步」，
+///     `{title}` 是**已完成摘要** [processTitle] 的结果（不是「正在…」文案）。
+String processThinkingTitle(ProcessActivitySummary summary) {
+  final counts = summary.counts;
+  if (counts.isEmpty || counts.first.kind == StepActivity.context) {
+    return kProcessThinking;
+  }
+  return processThinkingNext.replaceAll('{title}', processTitle(summary));
+}
+
+/// `message.stepProcess.thinking`（locale.ts:8，逐字照抄）。
+const String kProcessThinking = '正在分析请求';
+
+/// `message.stepProcess.thinkingNext`（原版 rc2 `ui-chat/src/client/locale.ts:9`，逐字照抄）。
+const String processThinkingNext = '{title}，正在思考下一步';
 
 /// `message.stepProcess.*`（「正在…」组头文案，locale.ts:8-21，逐字照抄）。
 String processActiveLabel(ProcessActivity kind) {
@@ -542,12 +566,12 @@ String processActiveLabel(ProcessActivity kind) {
     case StepActivity.tools:
       return '正在调用工具';
     case StepActivity.context:
-      // 原版没有 running 态 context 文案（只有 done.context，locale.ts:49）
+      // 原版没有 running 态 context 文案（只有 done.context，locale.ts:50）
       return '正在分析请求';
   }
 }
 
-/// `message.stepProcess.prepare.*`（「准备…」组头文案，locale.ts:22-34，逐字照抄）。
+/// `message.stepProcess.prepare.*`（「准备…」组头文案，locale.ts:23-35，逐字照抄）。
 String processPreparingLabel(ProcessActivity kind) {
   switch (kind) {
     case StepActivity.thinking:
@@ -583,7 +607,7 @@ String processPreparingLabel(ProcessActivity kind) {
   }
 }
 
-/// `message.stepProcess.done.*`（已结束组完成摘要，locale.ts:35-49，逐字照抄）。
+/// `message.stepProcess.done.*`（已结束组完成摘要，locale.ts:36-50，逐字照抄）。
 String processDoneLabel(ProcessActivity kind) {
   switch (kind) {
     case StepActivity.thinking:
@@ -615,27 +639,27 @@ String processDoneLabel(ProcessActivity kind) {
     case StepActivity.tools:
       return '已调用工具';
     case StepActivity.context:
-      // locale.ts:49 逐字
+      // locale.ts:50 逐字
       return '已注入上下文';
   }
 }
 
-/// `message.stepProcess.done.thinking`（locale.ts:35，逐字照抄）。
+/// `message.stepProcess.done.thinking`（locale.ts:36，逐字照抄）。
 const String kProcessDoneThinking = '已完成分析';
 
-/// `message.stepProcess.joinTwo`（locale.ts:50，逐字照抄）。
+/// `message.stepProcess.joinTwo`（locale.ts:51，逐字照抄）。
 const String kProcessJoinTwo = '{first}并{second}';
 
-/// `message.stepProcess.comma`（locale.ts:51，逐字照抄：中文逗号）。
+/// `message.stepProcess.comma`（locale.ts:52，逐字照抄：中文逗号）。
 const String kProcessComma = '，';
 
-/// `message.stepProcess.sharedPrefix`（locale.ts:52，逐字照抄）。
+/// `message.stepProcess.sharedPrefix`（locale.ts:53，逐字照抄）。
 const String kProcessSharedPrefix = '已';
 
-/// `message.stepProcess.more`（locale.ts:53，逐字照抄）。
+/// `message.stepProcess.more`（locale.ts:54，逐字照抄）。
 const String kProcessMore = '{title}等';
 
-/// `message.turnProcess.separator`（locale.ts:171，逐字照抄：前后各一个空格）。
+/// `message.turnProcess.separator`（locale.ts:183，逐字照抄：前后各一个空格）。
 const String kTurnProcessSeparator = ' · ';
 
 /// 过程分组（原版 `ProcessState` 的 rebuild 分支，`process-groups.ts:120-171`）。
@@ -704,5 +728,5 @@ List<ProcessRoot> buildProcessGroups(
 /// 独立行种类，不存在原版「同一 Node 两种身份」那种情况。
 String _groupKey(ChatRow first) {
   final escaped = first.id.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
-  return '["process","' + escaped + '",null]';
+  return '["process","$escaped",null]';
 }

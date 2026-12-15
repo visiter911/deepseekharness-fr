@@ -15,6 +15,7 @@ import '../dsh/client.dart';
 import '../dsh/turn_changes.dart';
 import '../dsh/turn_process.dart' show TurnProcessInfo, turnProcessLabel;
 import '../dsh/turn_usage.dart' show TurnTokenUsage;
+import 'markdown_math.dart';
 import '../dsh/unknown_surface.dart' show UnknownSurface;
 import '../dsh/user_content.dart' show UserExtraBlock;
 import 'ask_question_card.dart' show AskQuestionCard, askRowModel;
@@ -35,6 +36,8 @@ import 'schedule_format.dart' show scheduleFrequencyLabel, ScheduleRecordView;
 import 'schedule_turn_card_model.dart' show ScheduleCardModel;
 import 'secret_mask.dart';
 import 'skill_reference_text.dart' show skillReferenceInlineSpans;
+import 'r2a_program_call.dart';
+import 'r2a_program_call_row.dart';
 import 'tool_row.dart';
 import 'user_extra_block.dart'
     show UserExtraBlockView, UserReferenceSummary;
@@ -63,7 +66,12 @@ class ChatRowView extends StatelessWidget {
     this.turnScheduleCard,
     this.skillNames = const <String>[],
     this.onQuoteSelection,
+    this.programCallsForcedOpen = false,
   });
+
+  /// 程序调用头行是否强制展开且不可折叠（原版 rc2 `ToolCallTree.tsx:190-210`
+  /// 的 `programCallsOpen`：Verbose 档为 true，其余档由读者自己开合）。
+  final bool programCallsForcedOpen;
 
   final ChatRow row;
 
@@ -421,6 +429,16 @@ class ChatRowView extends StatelessWidget {
             data: row.text,
             selectable: true,
             styleSheet: _markdownStyle(context, pal),
+            // rc2 数学公式（原版 math.ts + katex.tsx）：定界符识别与排版。
+            inlineSyntaxes: const MarkdownMathSyntax().inlineSyntaxes,
+            blockSyntaxes: const MarkdownMathSyntax().blockSyntaxes,
+            builders: mathBuilders(
+              DshMathTheme(
+                color: pal.labelPrimary,
+                inlineFontSize: ChatMetricsScope.of(context).size(14),
+                displayFontSize: ChatMetricsScope.of(context).size(16),
+              ),
+            ),
             // 原版链接导航：ChatView 用 `MarkdownDelegateProvider` 把两个回调
             // 交给渲染器（`ChatView.tsx:274-280` 的 openFile / openExternalLink），
             // 渲染器再按目的地分流：
@@ -766,6 +784,12 @@ class ChatRowView extends StatelessWidget {
       );
       if (image != null) return ReadImageCard(pal: pal, model: image);
     }
+    // rc2 的程序调用（A8/A10/A34）：`run_code` / `cua_run_code` 走源码行 +
+    // 子调用头行（原版 `ToolCallTree.tsx:205-210` 的 `classifyTool(name) === 'code'`）。
+    // 头行标题按子调用共享的活动命名；子调用 >24 时先列 20 条（A9）。
+    if (isProgramCallTool(name)) {
+      return _programCall(pal);
+    }
     if (name == 'ask_user_question' || name == 'ask_question') {
       final model = askRowModel(
         argsJson: row.toolArgs ?? '',
@@ -800,6 +824,81 @@ class ChatRowView extends StatelessWidget {
       // 宿主回调原样下行：工具行只决定「摘要是不是一条可点的路径」，
       // 真正打开哪儿由宿主定（原版同款分工）。
       onOpenFile: onOpenFile,
+    );
+  }
+
+  /// 头行的参数摘要：参数 JSON 的第一行非空文本，没有参数时退回结果首行
+  /// （与通用工具行的 `_summary` 同口径，`tool_row.dart:217-227`）。
+  String _toolSummaryOf(String? args, String? result) {
+    final String raw = (args?.trim().isNotEmpty ?? false)
+        ? args!
+        : (result ?? '');
+    for (final String line in raw.split('\n')) {
+      final String text = line.replaceAll(RegExp(r'\s+'), ' ').trim();
+      if (text.isNotEmpty) return text;
+    }
+    return '';
+  }
+
+  /// 程序调用行（原版 `ProgramCallBranch`，`ToolCallTree.tsx:124-210`）：
+  /// 头行（活动标题 + ×N + 描述 + 失败/停止尾）+ 展开体（源码行 + 子调用列表）。
+  Widget _programCall(DshPalette pal) {
+    final String name = row.toolName ?? '';
+    final List<String> names = subCallNamesOf(row.toolArgs);
+    final String description = _toolSummaryOf(row.toolArgs, row.toolResult);
+    final String phase = row.failed
+        ? 'error'
+        : row.running
+            ? 'running'
+            : 'ok';
+    // 源码行（原版 `SourceCodeRow`，`source-code-row.tsx:11-30`）：标题
+    // 「源代码」（`tool.title.code`，rc2 由「代码」改名）；正文与输出沿用通用
+    // 工具行的「参数 / 结果」两块。
+    final Widget source = ToolRowView(
+      pal: pal,
+      name: name,
+      args: row.toolArgs,
+      result: row.toolResult,
+      isError: row.failed,
+      running: row.running,
+      onOpenFile: onOpenFile,
+    );
+    Widget body() {
+      if (names.isEmpty) return source;
+      return Padding(
+        padding: const EdgeInsets.only(left: 22, top: 4),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            source,
+            const SizedBox(height: 4),
+            // 原版 `SubCallList` 只渲染子调用行；本端没有逐条子调用行（内核把子调用
+            // 写成同级 tool/call 事件），所以这里按名字列出一行一条占位，
+            // 保留「显示更多（已折叠 N 项）」的分页行为（A9）。
+            SubCallList(
+              total: names.length,
+              builder: (int i) => Text(
+                names[i],
+                style: DshText.secondary.copyWith(
+                  fontSize: 13,
+                  color: pal.labelTertiary,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return ProgramCallRow(
+      toolName: name,
+      description: description,
+      phase: phase,
+      subCallNames: names,
+      open: programCallsForcedOpen ? true : null,
+      collapsible: !programCallsForcedOpen,
+      body: body(),
     );
   }
 
@@ -1042,7 +1141,7 @@ class _StoppedTag extends StatelessWidget {
   }
 }
 
-/// `message.stopped`（`ui-chat/src/client/locale.ts:172`，中文值逐字照抄）。
+/// `message.stopped`（`ui-chat/src/client/locale.ts:184`，中文值逐字照抄）。
 const String kMessageStopped = '已停止';
 
 /// 未知内容块的 JSON 兜底（原版 `ui-primitives/src/markdown/JsonBlock.tsx`）。
@@ -1138,10 +1237,10 @@ class _JsonPayloadBlockState extends State<JsonPayloadBlock> {
   }
 }
 
-/// `message.unknownBlock`（`ui-chat/src/client/locale.ts:163`，中文逐字照抄）。
+/// `message.unknownBlock`（`ui-chat/src/client/locale.ts:175`，中文逐字照抄）。
 const String kMessageUnknownBlock = '未知内容块';
 
-/// `json.truncated`（`ui-chat/src/client/locale.ts:212`，中文逐字照抄）：
+/// `json.truncated`（`ui-chat/src/client/locale.ts:227`，中文逐字照抄）：
 /// `'… 已截断，共 {total} 字符'`。
 String messageJsonTruncated(int total) => '… 已截断，共 $total 字符';
 

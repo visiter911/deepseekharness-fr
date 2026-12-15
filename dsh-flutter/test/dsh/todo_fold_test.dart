@@ -215,7 +215,7 @@ void main() {
       // 注意原版判 title !== undefined，空串也算「有值」。
       expect(row('id', title: '').displayTitle, '');
       expect(row('id', cwd: r'/sdcard/work/project/').displayTitle, 'project');
-      expect(row('id', cwd: r'C:\\Users\\x\\repo').displayTitle, 'repo');
+      expect(row('id', cwd: r'C:\Users\x\repo').displayTitle, 'repo');
       expect(row('id').displayTitle, 'id');
     });
 

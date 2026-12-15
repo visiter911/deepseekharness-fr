@@ -53,6 +53,7 @@ const char* ErrorCodeName(ErrorCode code) {
     case ErrorCode::kLlmInvalidReplayState: return "INVALID_REPLAY_STATE";
     case ErrorCode::kLlmInvalidRequest: return "INVALID_REQUEST";
     case ErrorCode::kLlmInvalidResponse: return "INVALID_RESPONSE";
+    case ErrorCode::kLlmInvalidToolArguments: return "INVALID_TOOL_ARGUMENTS";
     case ErrorCode::kLlmMalformedResponse: return "MALFORMED_RESPONSE";
     case ErrorCode::kLlmMissingCredential: return "MISSING_CREDENTIAL";
     case ErrorCode::kLlmModelSwitchCompactionFailed: return "MODEL_SWITCH_COMPACTION_FAILED";
@@ -112,6 +113,7 @@ bool IsLlmFailureCode(ErrorCode code) {
     case ErrorCode::kLlmInvalidReplayState:
     case ErrorCode::kLlmInvalidRequest:
     case ErrorCode::kLlmInvalidResponse:
+    case ErrorCode::kLlmInvalidToolArguments:
     case ErrorCode::kLlmMalformedResponse:
     case ErrorCode::kLlmMissingCredential:
     case ErrorCode::kLlmModelSwitchCompactionFailed:
@@ -143,9 +145,11 @@ bool IsLlmFailureCode(ErrorCode code) {
 
 bool IsLlmRetryChoiceCode(ErrorCode code) {
   switch (code) {
-    // error.ts:31 EMPTY_RESPONSE、:48 MALFORMED_RESPONSE、:56 QUOTA、
-    // :57 RATE_LIMIT、:61 SERVER、:62 STREAM_CLOSED、:63 TIMEOUT、:64 TRANSPORT
+    // 0.2.2：error.ts:31 EMPTY_RESPONSE、:48 MALFORMED_RESPONSE、:56 QUOTA、
+    // :57 RATE_LIMIT、:61 SERVER、:62 STREAM_CLOSED、:63 TIMEOUT、:64 TRANSPORT；
+    // rc2 新增 :50 INVALID_TOOL_ARGUMENTS（同样标 retryChoice）。
     case ErrorCode::kLlmEmptyResponse:
+    case ErrorCode::kLlmInvalidToolArguments:
     case ErrorCode::kLlmMalformedResponse:
     case ErrorCode::kLlmQuota:
     case ErrorCode::kLlmRateLimit:
@@ -161,8 +165,11 @@ bool IsLlmRetryChoiceCode(ErrorCode code) {
 
 bool IsLlmDefaultRetryableCode(ErrorCode code) {
   switch (code) {
-    // retry-policy.ts:19-25 DEFAULT_RETRYABLE_CODES
+    // rc2 retry-policy.ts:19-26 DEFAULT_RETRYABLE_CODES（0.2.2 是 :19-25，多一个
+    // INVALID_TOOL_ARGUMENTS）。顺序照原版字面量：EMPTY_RESPONSE,
+    // INVALID_TOOL_ARGUMENTS, RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT。
     case ErrorCode::kLlmEmptyResponse:
+    case ErrorCode::kLlmInvalidToolArguments:
     case ErrorCode::kLlmRateLimit:
     case ErrorCode::kLlmServer:
     case ErrorCode::kLlmTimeout:

@@ -396,6 +396,7 @@ class ComposerControls extends StatelessWidget {
     this.permissionRevision = 0,
     this.rowKeys,
     this.modelsFailure,
+    this.groupFailures = const <String>[],
     this.onReloadModels,
     this.badgeLocale = '',
     this.onAdd,
@@ -494,9 +495,15 @@ class ComposerControls extends StatelessWidget {
   /// 传 null 与「没有失败」等价：菜单不画错误带。
   final String? modelsFailure;
 
+  /// 逐 provider 的分组失败文案（原版 `warning.groupLoad`，`ModelSelect.tsx:624-629`）。
+  ///
+  /// 数据来自内核 rc2 目录的 `failures[]`（`DshClient.modelCatalogFailures`），
+  /// 一行一条，画在整次失败带之后、分组列表之前；空表 = 没有分组失败。
+  final List<String> groupFailures;
+
   /// 重新拉取模型目录；null 表示本宿主没有该入口（此时不画「重试」按钮）。
   ///
-  /// 原版重试就是重跑 `load()`（`ModelSelect.tsx:153-156` 的 `reload`）。
+  /// 原版重试就是重跑 `load()`（`ModelSelect.tsx:97-99` 的 error strip 注释与 `reload`）。
   final VoidCallback? onReloadModels;
 
   /// badge 译文的 App 内语言（`language.locale`）；空串 = 缺省 zh。
@@ -810,6 +817,7 @@ class ComposerControls extends StatelessWidget {
                   compact: modelIconMode,
                   onChanged: onSelectModel,
                   modelsFailure: modelsFailure,
+                  groupFailures: groupFailures,
                   onReloadModels: onReloadModels,
                   badgeLocale: badgeLocale,
                 ),
@@ -1679,7 +1687,7 @@ class _ModelHoverRowState extends State<_ModelHoverRow> {
 /// 文案逐字取自原版 zh 字典，不做改写。
 String modelOperationFailureText(String message) => '模型操作失败：$message';
 
-/// 原版 `warning.groupLoad`：「{name} 加载失败：{message}」（`locales.ts:30`）。
+/// 原版 `warning.groupLoad`：「{name} 加载失败：{message}」（`ui-model-selection/src/client/locales.ts:30`）。
 ///
 /// 供宿主把「某个 provider 分组加载失败」翻成原版那一句（整次失败用
 /// [modelOperationFailureText]）。
@@ -1692,7 +1700,7 @@ String modelGroupLoadFailureText({
 /// 原版 `retry`：「重试」（`dsh-client-locale/src/locales/zh.ts:18`）。
 const String modelRetryLabel = '重试';
 
-/// 原版 `trigger.fallback`：「请选择模型」（`locales.ts:17`）。
+/// 原版 `trigger.fallback`：「请选择模型」（`ui-model-selection/src/client/locales.ts:17`）。
 const String modelTriggerFallbackLabel = '请选择模型';
 
 /// 原版 `search.placeholder`：「搜索模型…」（`locales.ts:31`）。
@@ -1707,7 +1715,7 @@ const String modelSearchEmptyLabel = '没有匹配的模型。';
 /// 原版 `empty.models`：「暂无可用模型」（`locales.ts:34`）。
 const String modelCatalogEmptyLabel = '暂无可用模型';
 
-/// 模型行的显示文案（原版 `renderModelLabel`，`ModelSelect.tsx:408-425`）。
+/// 模型行的显示文案（原版 `renderModelLabel`，`ModelSelect.tsx:470-482`）。
 ///
 /// 原版三种 placement 的差异只在 badge 的**位置**：
 /// - `trigger`：badge 在前、名字在后（`:418`）；
@@ -1788,7 +1796,7 @@ DshTagTone dshTagToneOf(String tone) {
 /// 模型下拉菜单：逐条照原版 `ModelSelect.tsx` 的模型面板。
 ///
 /// 与原版对齐的部分（每条都指到源码）：
-/// - **搜索框只在 >4 条时出现**（`cmp1` = `ModelSelect.tsx:115`
+/// - **搜索框只在 >4 条时出现**（`cmp1` = `ModelSelect.tsx:135`
 ///   `showSearch = choices.length > 4`），占位文案 `search.placeholder`
 ///   = 「搜索模型…」（`locales.ts:31`）；有查询时右侧出现清除按钮，
 ///   aria-label = `search.clear` = 「清除搜索」（`:32`）；
@@ -1797,7 +1805,7 @@ DshTagTone dshTagToneOf(String tone) {
 /// - **无匹配提示**：有目录但筛没了说的是 `search.empty`「没有匹配的模型。」
 ///   （`:33`），目录本身就是空的说 `empty.models`「暂无可用模型」（`:34`）
 ///   —— 两者不可互换（原版就是 `choices.length === 0 ? … : …`）；
-/// - **清除查询恢复整个列表**（`ModelSelect.tsx:532-545`）。
+/// - **清除查询恢复整个列表**（`ModelSelect.tsx:204-208` 的 `showSearch` 同步）。
 ///
 /// 手机上为什么必需（原版自己的证据）：`ModelSelect.module.css:231-235`
 /// 给搜索输入框单独写了 `@media (pointer: coarse) { font-size: 16px }`，
@@ -1817,6 +1825,7 @@ class ModelSelectMenu extends StatefulWidget {
     required this.compact,
     this.onChanged,
     this.failureText,
+    this.groupFailures = const <String>[],
     this.onRetry,
     this.locale = '',
   });
@@ -1827,11 +1836,18 @@ class ModelSelectMenu extends StatefulWidget {
 
   /// 目录加载失败时的错误条文案；null = 没有失败。
   ///
-  /// 逐字对应原版两条（`ModelSelect.tsx:550-561`）：
+  /// 逐字对应原版两条（`ModelSelect.tsx:618-622` 与 `:624-629`）：
   /// - 整次加载失败：`error.action`「模型操作失败：{message}」（`locales.ts:27`）
   /// - 某个 provider 分组失败：`warning.groupLoad`「{name} 加载失败：{message}」
   ///   （`:30`），右侧按钮文案 `retry`「重试」（`:18` / `dsh-client-locale/src/locales/zh.ts:18`）。
   final String? failureText;
+
+  /// 逐 provider 的分组失败文案，一行一条（原版 `ModelSelect.tsx:624-629`）。
+  ///
+  /// 画在整次失败带之后、分组列表之前，每行右端同样给「重试」；行容器取原版
+  /// `.warning` 的底色 `bg-module-platform` 与墨色 `state-warn-label`
+  /// （`ModelSelect.module.css:144-158` 的 `.error, .warning` 与 `:159-162` 的 `.warning`）。
+  final List<String> groupFailures;
 
   /// 「重试」回调；null 表示本宿主没有重拉目录的入口（此时不画重试按钮）。
   final VoidCallback? onRetry;
@@ -1857,7 +1873,7 @@ class _ModelSelectMenuState extends State<ModelSelectMenu> {
   final TextEditingController _search = TextEditingController();
   final FocusNode _searchFocus = FocusNode();
 
-  /// 原版 showSearch（ModelSelect.tsx:115）：choices.length > 4。
+  /// 原版 showSearch（ModelSelect.tsx:135）：choices.length > 4。
   bool get _showSearch => widget.models.length > 4;
 
   @override
@@ -1867,7 +1883,7 @@ class _ModelSelectMenuState extends State<ModelSelectMenu> {
     super.dispose();
   }
 
-  /// 原版 rankByName（ModelSelect.tsx:116-118 在 groups 上按
+  /// 原版 rankByName（ModelSelect.tsx:136-141 在 groups 上按
   /// showSearch ? query.trim() : '' 过滤）：大小写不敏感的**有序子序列**匹配，
   /// 排序三段 —— 前缀命中优先 → 对齐分数高优先 → 目录顺序稳定。
   /// 空查询 / 不显示搜索时原样返回整个列表。
@@ -1907,7 +1923,7 @@ class _ModelSelectMenuState extends State<ModelSelectMenu> {
   /// 有序子序列打分；匹配不上返回 null。
   ///
   /// **逐条复刻原版** `rankByName` 的打分核（ui-primitives，由
-  /// `ModelSelect.tsx:116-118` 的 `rankByName(group.models, query)` 消费；
+  /// `ModelSelect.tsx:136-141` 的 `rankByName(group.models, query)` 消费；
   /// 该核的实现在本机前端产物
   /// `@deepseek-ai/dsh-web-frontend/dist/assets/index-*.js` 里的
   /// `dB(e,t)` + `E7(e,t)`，是压缩后的同一份代码）：
@@ -2011,7 +2027,10 @@ class _ModelSelectMenuState extends State<ModelSelectMenu> {
             children: <Widget>[
               if (_showSearch) _searchRow(pal),
               if (widget.failureText != null) _failureRow(pal),
-              // 原版「无匹配」只在 status === 'ready' 时画（ModelSelect.tsx:613）；
+              // 逐分组失败：原版把 `state.failures` 一行一条画在这里（:624-629）。
+              for (final String message in widget.groupFailures)
+                _groupFailureRow(pal, message),
+              // 原版「无匹配」只在 status === 'ready' 时画（ModelSelect.tsx:681）；
               // 失败态由上面那条错误带独占，不再叠一句「暂无可用模型」。
               if (filtered.isEmpty && widget.failureText == null) _emptyRow(pal),
               ..._groupedRows(pal, filtered, current, locale),
@@ -2096,7 +2115,7 @@ class _ModelSelectMenuState extends State<ModelSelectMenu> {
     );
   }
 
-  /// 搜索行：输入框 + 有查询时的清除按钮（ModelSelect.tsx:518-546）。
+  /// 搜索行：输入框 + 有查询时的清除按钮（ModelSelect.tsx:586-616）。
   ///
   /// 触屏字号 16（ModelSelect.module.css:231-235 的 pointer: coarse 分支），
   /// 桌面 12（:225-229）。这里按本机是否触屏选同两档。
@@ -2150,7 +2169,7 @@ class _ModelSelectMenuState extends State<ModelSelectMenu> {
           if (_search.text.isNotEmpty)
             // 清除按钮：24×24 圆形，aria-label search.clear「清除搜索」
             // （locales.ts:32），点完**恢复整个列表并把焦点还给搜索框**
-            // （ModelSelect.tsx:532-545）。
+            // （ModelSelect.tsx:204-208 的 showSearch 收尾）。
             Semantics(
               button: true,
               label: modelSearchClearLabel,
@@ -2179,7 +2198,7 @@ class _ModelSelectMenuState extends State<ModelSelectMenu> {
     );
   }
 
-  /// 目录加载失败的重试条（原版 ModelSelect.tsx:550-561）。
+  /// 目录加载失败的重试条（原版 ModelSelect.tsx:618-622）。
   ///
   /// 原版两条形状不同，本仓只区分「有失败信息」这一件事：
   /// - .error：整次加载失败，底 interactive-bg-hover-danger、字
@@ -2222,8 +2241,8 @@ class _ModelSelectMenuState extends State<ModelSelectMenu> {
           ),
           if (widget.onRetry != null) ...<Widget>[
             const SizedBox(width: 6),
-            // retry 按钮：font: inherit; font-weight: 600（.retry，
-            // ModelSelect.module.css:160-169）。
+            // retry 按钮：font: inherit; font-weight: 600（`.retry`，
+            // ModelSelect.module.css:164-171）。
             Semantics(
               button: true,
               label: modelRetryLabel,
@@ -2239,6 +2258,62 @@ class _ModelSelectMenuState extends State<ModelSelectMenu> {
                       height: 16 / 11,
                       fontWeight: FontWeight.w600,
                       color: tone,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  /// 一条「某个 provider 分组加载失败」（原版 `ModelSelect.tsx:624-629`）。
+  ///
+  /// 容器几何与 [_failureRow] 同一组（`.error, .warning` 共享那条规则：
+  /// margin-bottom 3、padding 6 7、圆角 `--dsw-radius-md`），只有配色不同：
+  /// `.warning` 用 `bg-module-platform` 底 + `state-warn-label` 墨
+  /// （`ModelSelect.module.css:159-162` 的 `.warning`；几何取同文件 `:144-158`）。
+  Widget _groupFailureRow(DshPalette pal, String text) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 3),
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 6),
+      decoration: BoxDecoration(
+        color: pal.modulePlatform,
+        borderRadius: BorderRadius.circular(DshRadius.md),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Expanded(
+            child: Text(
+              text,
+              style: TextStyle(
+                fontSize: 11,
+                height: 16 / 11,
+                // --dsw-alias-state-warn-label：amber-600（design-platform.css:294 / :446）。
+                color: DshColors.warn,
+              ),
+            ),
+          ),
+          if (widget.onRetry != null) ...<Widget>[
+            const SizedBox(width: 6),
+            Semantics(
+              button: true,
+              label: modelRetryLabel,
+              child: GestureDetector(
+                onTap: widget.onRetry,
+                behavior: HitTestBehavior.opaque,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 2),
+                  child: Text(
+                    modelRetryLabel,
+                    style: TextStyle(
+                      fontSize: 11,
+                      height: 16 / 11,
+                      fontWeight: FontWeight.w600,
+                      color: DshColors.warn,
                     ),
                   ),
                 ),
@@ -2443,6 +2518,7 @@ class _ModelTrigger extends StatelessWidget {
     required this.compact,
     this.onChanged,
     this.modelsFailure,
+    this.groupFailures = const <String>[],
     this.onReloadModels,
     this.badgeLocale = '',
   });
@@ -2459,6 +2535,9 @@ class _ModelTrigger extends StatelessWidget {
 
   /// 模型目录加载失败的文案；null = 没有失败（见 [ModelSelectMenu.failureText]）。
   final String? modelsFailure;
+
+  /// 逐 provider 分组失败文案（见 [ModelSelectMenu.groupFailures]）。
+  final List<String> groupFailures;
 
   /// 重拉模型目录（见 [ModelSelectMenu.onRetry]）。
   final VoidCallback? onReloadModels;
@@ -2487,7 +2566,13 @@ class _ModelTrigger extends StatelessWidget {
     // 目录空但**有失败**：触发器必须还在——原版此时 `available` 为真，
     // 触发器照常渲染，失败条与「重试」就在菜单里（ModelSelect.tsx:547-561），
     // 否则「坏了用户不知道」正是本条缺陷。
-    if (models.isEmpty && modelsFailure == null) return const SizedBox.shrink();
+    // 分组失败也要让触发器在：原版此时目录整体可用、只是某个 provider 读不到
+    // （`ModelSelect.tsx:76-79` 只在 records 为空且不是 error 时才不挂）。
+    if (models.isEmpty &&
+        modelsFailure == null &&
+        groupFailures.isEmpty) {
+      return const SizedBox.shrink();
+    }
     final ModelOption? current = _current;
     final String label = current?.label ?? (models.isEmpty ? '' : (value ?? ''));
     return ModelSelectMenu(
@@ -2497,6 +2582,7 @@ class _ModelTrigger extends StatelessWidget {
       currentLabel: label,
       onChanged: onChanged,
       failureText: modelsFailure,
+      groupFailures: groupFailures,
       onRetry: onReloadModels,
       locale: badgeLocale,
       // 原版触发器：16px 图标 + 名字（+ 可选 badge）+ chevron 14；

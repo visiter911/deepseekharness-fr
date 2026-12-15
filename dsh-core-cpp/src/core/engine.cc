@@ -924,6 +924,11 @@ Status Engine::Start() {
 
   RegisterEndpoints();
 
+  // 会话自动续跑（rc2 session-auto-resume）：必须在会话已加载、端点已注册之后。
+  // 原版 init 的顺序见 index.ts:129-167（注册投影 -> 开存储 -> 写 settled=false ->
+  // 扫描标记 -> publish -> pump）。
+  StartAutoResume();
+
   // 调度线程必须在端点注册之后再启动：fire 回调会走 RunPrompt。
   //
   // 三种 target 的投递语义逐条对齐原版 dsh-schedule/src/runtime.ts:417-451
@@ -1168,6 +1173,10 @@ void Engine::Stop() {
     }
   }
 
+  // 会话自动续跑先停：它有存储写入与恢复 worker，必须在本对象拆解之前 join 完
+  // （原版 :132-140 的 teardown effect 同一纪律：停下来之后不再写存储）。
+  StopAutoResume();
+
   // attachWait 的登记与挂接一并丢弃：Stop 之后不再有流，也不再发帧。
   questions::WaitAttachHub::Instance().DropAll();
   // answered 的心态表同理：Stop 之后没有 agent 可投递，留着只会让客户端以为
@@ -1321,6 +1330,20 @@ SessionRuntime* Engine::CreateSession(const std::string& workspace_id,
   return raw;
 }
 
+Status Engine::RunPromptWithMessage(SessionRuntime* session, const Json& message,
+                                    const std::string& text_for_pending) {
+  if (session == nullptr) {
+    return Status::Error(ErrorCode::kSessionNotFound, "session is null");
+  }
+  if (stopped_.load()) return Status::Error(ErrorCode::kGatewayInternal, "engine is stopping");
+  // pending_user_message 是**本翻译单元**的 thread_local：这个函数只负责把消息
+  // 放进当前线程的运行体并直接跑一轮，调用方（auto_resume_ops）已经在自己的线程
+  // 里，绝不跨线程赋值。与 SessionPrompt 的交接点相同。
+  t_pending_user_message = message;
+  RunPrompt(session, text_for_pending);
+  return Status();
+}
+
 void Engine::AppendEvent(SessionRuntime* session, SessionEvent event) {
   if (session == nullptr) return;
   // surfaceOp 兜底：五种表面事件在**落盘的唯一汇聚点**补上 "append"。
@@ -1343,6 +1366,10 @@ void Engine::AppendEvent(SessionRuntime* session, SessionEvent event) {
   // 判定必须在 Apply 之前做：Apply 会把 blank_ 置假，之后就看不出
   // 「这条事件是不是第一条内容事件」了。
   const bool content_before = session->folder.has_content();
+  // 会话自动续跑观察（原版 session-auto-resume :227-247 的 observe）：必须在折叠
+  // **之前**调用 —— turn/start 时要写的是「本轮开始时」的标题（原版 :239 读投影里的
+  // 当前值，折叠前它就是本轮开始时的值）。
+  ObserveAutoResume(session, event);
   session->folder.Apply(event);
   const Json wire = SessionEventToJson(event);
   // ---- 落盘判定：只有「装饰事件 + 尚未物化 + 还没有对话内容」才暂存 ----
@@ -2035,6 +2062,11 @@ Status Engine::HandleStreamOpen(const std::string& connection_key, StreamSink* s
     out["streamId"] = Json(stream_id);
     out["value"] = std::move(value);
     return sink->SendText(out.dump());
+  }
+  if (endpoint == "sessionAutoResume/watch") {
+    // 原版 index.ts:175-195 的 @Remote({mode:'stream'}) watch：打开先给一帧完整
+    // 视图，之后每次 publish 推一帧；流保持打开（不发 end）。
+    return OpenAutoResumeWatch(connection_key, sink, stream_id);
   }
   if (endpoint == "userQuestions/attachWait") {
     // 本函数已在上面放掉了 mu_（见「锁纪律」），这里本来就不持锁。
@@ -7490,6 +7522,34 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
     // dsh-user-approval/src/index.ts:73-76，等该字段落地再接。
     return BuildRuntimeContextSections(facts);
   };
+  // 工作目录的 system prompt 供体（rc2 working-directory-context）。
+  // 与上面快照**同一个取值口径**（SessionRuntime::cwd，缺省回落到部署 cwd），
+  // 保证模型在系统提示里看到的目录与实际执行工具的目录不分叉。
+  cb.working_directory = [this, session]() -> std::string {
+    std::string cwd;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      cwd = session->cwd;
+    }
+    if (cwd.empty()) cwd = config_.cwd;
+    return cwd;
+  };
+
+  // 最新提醒的语言段（rc2 latest-reminder):原版用 Host 进程语言，手机端等价物是
+  // 用户界面语言（settings `language.locale`，见本文件 endpoints.cc:313-317 的枚举，
+  // 与 Flutter 侧 DshClient.uiLocale 同一来源）。缺省 zh。
+  cb.client_locale = [this]() -> std::string {
+    if (settings_ == nullptr) return std::string("zh");
+    const settings::NamespaceView* language = settings_->Find("language");
+    if (language != nullptr) {
+      const std::string value = language->value.get_string("locale");
+      if (!value.empty()) return value;
+    }
+    return std::string("zh");
+  };
+  // 时区：本内核没有线上 clientTimeZone 字段（原版从 user/message 的 source 取），
+  // 取设备本地时区作为等价物 —— 返回值留空即「本地时区」，由 RenderReminder 处理。
+  cb.client_time_zone = []() -> std::string { return std::string(); };
 
   // ---- 模型请求重试（原版 dsh-llm-retry 的执行器，挂在 loop 的 step 边界上）----
   //

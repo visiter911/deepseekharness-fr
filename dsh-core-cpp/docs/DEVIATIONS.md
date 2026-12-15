@@ -4,7 +4,7 @@
 
 ## D-001 会话存储布局
 
-**原版**（实测 `dsh-e2e-home/sessions/--G-deepseekharness_promote--/`）：
+**原版**（实测 `<e2e-home>/sessions/--<sanitized-cwd>--/`）：
 ```
 sessions/
   --<sanitized-cwd>--/

@@ -61,12 +61,14 @@ int RetryDelayMs(const RetryBackoff& backoff, int retry, double random_unit) {
 }
 
 std::vector<std::string> DefaultRetryableCodeNames() {
-  // retry-policy.ts:19-25 DEFAULT_RETRYABLE_CODES 的 wire 名，**按字典序**
-  // （对应 index.ts:72 的 [...policy.retryableCodes].sort()）：
-  //   EMPTY_RESPONSE / RATE_LIMIT / SERVER / TIMEOUT / TRANSPORT
-  // 字典序即这个顺序本身（E < R < S < T），仍显式排一次以防将来加码。
-  std::vector<std::string> codes = {"EMPTY_RESPONSE", "RATE_LIMIT", "SERVER",
-                                    "TIMEOUT", "TRANSPORT"};
+  // rc2 retry-policy.ts:19-26 DEFAULT_RETRYABLE_CODES 的 wire 名，**按字典序**
+  // （对应 index.ts 的 [...policy.retryableCodes].sort()）：
+  //   EMPTY_RESPONSE / INVALID_TOOL_ARGUMENTS / RATE_LIMIT / SERVER / TIMEOUT / TRANSPORT
+  // rc2 相对 0.2.2 多出 INVALID_TOOL_ARGUMENTS（error.ts:50 标 retryChoice，
+  // 并进默认重试集合）。字典序即这个顺序本身，仍显式排一次以防将来加码。
+  std::vector<std::string> codes = {"EMPTY_RESPONSE", "INVALID_TOOL_ARGUMENTS",
+                                    "RATE_LIMIT", "SERVER", "TIMEOUT",
+                                    "TRANSPORT"};
   std::sort(codes.begin(), codes.end());
   return codes;
 }

@@ -58,3 +58,22 @@ if(WIN32)
   target_link_libraries(dsh_idle_timeout_probe PRIVATE ws2_32 bcrypt)
 endif()
 
+# latest_reminder_probe：rc2 latest-reminder 行的渲染与消息形状（tools/r2d_latest_reminder_probe.cc）。
+# 纯函数探针：只链 dsh_loop（不需要 Engine、不需要 quickjs），MSVC/Android 都能编。
+add_executable(dsh_latest_reminder_probe r2d_latest_reminder_probe.cc)
+target_include_directories(dsh_latest_reminder_probe PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/loop/include
+)
+target_compile_features(dsh_latest_reminder_probe PRIVATE cxx_std_20)
+target_link_libraries(dsh_latest_reminder_probe PRIVATE dsh_loop)
+
+# r2h_auto_resume_probe：批次3 会话自动续跑的纯逻辑对拍（src/autoresume/）。
+# 只链 dsh_autoresume（不碰 Engine、不需要 quickjs），MSVC/Android 都能编。
+add_executable(dsh_r2h_auto_resume_probe r2h_auto_resume_probe.cc)
+target_include_directories(dsh_r2h_auto_resume_probe PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/autoresume/include
+)
+target_compile_features(dsh_r2h_auto_resume_probe PRIVATE cxx_std_20)
+target_link_libraries(dsh_r2h_auto_resume_probe PRIVATE dsh_autoresume)

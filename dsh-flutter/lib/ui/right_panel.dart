@@ -15,6 +15,7 @@ import 'motion.dart';
 import 'pty_terminal.dart';
 import 'w4_files_menu.dart';
 import 'w4_widgets.dart';
+import 'w6_tab_strip.dart';
 
 /// 右侧栏覆盖层：窄屏下铺满视口（原版 `autoFullscreen`）。
 ///
@@ -92,7 +93,7 @@ class _RightPanelState extends State<RightPanel> {
       _entries = list;
       _loading = false;
       // 「空」有两种，原版分开提示（`FileTree.tsx:289-293` 的 hidden-only 与
-      // empty 两条 note，文案见 sidebar-files locales.ts:27-29）：
+      // empty 两条 note，文案见 sidebar-files locales.ts:28-29）：
       //   * 这一层**确实没有**条目 -> 「空目录」（`empty`）；
       //   * 有条目但全被判成隐藏、而开关是关的 -> 「隐藏项未显示」
       //     （`emptyHidden`，FileTree.tsx:291 的 `state.omitted === 'hidden'`）。
@@ -156,11 +157,16 @@ class _RightPanelState extends State<RightPanel> {
                 ),
                 const SizedBox(width: 8),
               ],
-              for (var i = 0; i < _tabs.length; i++) ...[
-                _tabButton(pal, i),
-                const SizedBox(width: 20),
-              ],
-              const Spacer(),
+              // 页签条（原版 `.stripTabs`，`ui-dockkit/.../dockkit.module.css:296-331`）：
+              // chip 盒是整条里**唯一可压缩的部分**，压到 80px 底线后横向滚动，
+              // 两侧各 24px 滚动渐隐；标题不加省略号。
+              W6TabStrip(
+                pal: pal,
+                labels: _tabs,
+                selected: _tab,
+                onSelect: (int i) => setState(() => _tab = i),
+              ),
+              const SizedBox(width: 8),
               // 显示隐藏项开关 —— 原版 `DirectoryBrowser.tsx:976-992` 的
               // `showHiddenToggle`：`aria-pressed = showHidden`、按下态换 active 配色、
               // 旁边跟一个对勾（:991 的 `{showHidden && <IconCheckOutlineRegular size={14} />}`）。
@@ -232,38 +238,6 @@ class _RightPanelState extends State<RightPanel> {
         ),
       ),
       body: SafeArea(child: _body(pal)),
-    );
-  }
-
-  Widget _tabButton(DshPalette pal, int index) {
-    final active = _tab == index;
-    return Pressable(
-      scale: 0.95,
-      child: GestureDetector(
-        onTap: () => setState(() => _tab = index),
-        behavior: HitTestBehavior.opaque,
-        child: Container(
-          height: 36,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            border: Border(
-              bottom: BorderSide(
-                color: active ? pal.businessPrimary : Colors.transparent,
-                width: 2,
-              ),
-            ),
-          ),
-          child: Text(
-            _tabs[index],
-            style: TextStyle(
-              fontSize: 13,
-              height: 16 / 13,
-              fontWeight: FontWeight.w500,
-              color: active ? pal.businessPrimary : pal.labelSecondary,
-            ),
-          ),
-        ),
-      ),
     );
   }
 

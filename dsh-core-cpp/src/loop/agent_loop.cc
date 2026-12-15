@@ -8,6 +8,9 @@
 #include <utility>
 #include <vector>
 
+#include "dsh/loop/latest_reminder.h"
+#include "dsh/loop/runtime_context.h"
+
 namespace dsh {
 namespace {
 
@@ -32,6 +35,13 @@ bool IsBlank(const std::string& text) {
     if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\f' && c != '\v') return false;
   }
   return true;
+}
+
+/// 一条消息的 source.kind；两种承载形状都认（与 runtime_context.cc:32-42 同口径）。
+std::string MessageSourceKind(const Json& message) {
+  const Json* source = message.find("source");
+  if (source == nullptr || !source->is_object()) return std::string();
+  return source->get_string("kind");
 }
 
 /// OpenAI 形状把 name/arguments 包在 function 里；扁平形状直接放在条目上。
@@ -98,6 +108,18 @@ Json MakeReasoningBlock(const std::string& text, const std::string& signature) {
 ///   < deployment:persona-suffix(10200)
 /// 也就是插件作者的本意：预设的前缀/后缀夹住内核正文。
 constexpr double kFallbackSectionOrder = 1000;
+
+/// 「当前工作目录」在 system prompt 里的位置。
+///
+/// 原版 rc2 `packages/core/system-prompt/src/index.ts:235` 的
+/// `CONTEXT_ORDERS.WORKING_DIRECTORY = 100`；条目名与文本见
+/// `packages/context/working-directory-context/src/index.ts:18,35-40,41-47`：
+///   name = 'working-directory:current'，required: true，interpolate: false，
+///   text = `Current working directory: ${JSON.stringify(path)}.`
+/// 本内核把它作为一条**隐式**段落参与排序（同兜底段落的做法），于是它永远
+/// 排在所有默认段落（≥ kFallbackSectionOrder）之前，且不与插件段落撞名。
+constexpr double kWorkingDirectorySectionOrder = 100;
+constexpr char kWorkingDirectorySectionName[] = "working-directory:current";
 
 /// 一条待拼接的系统提示段落（已求值）。
 struct PromptPiece {
@@ -1164,6 +1186,20 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
         plugin_pieces.push_back(std::move(piece));
       }
     }
+    // 工作目录段落（rc2 `working-directory-context/src/index.ts:41-59`）：原版把它
+    // 注册成 system prompt 的 required context（order 100）、**不进**运行时快照。
+    // 本内核没有 systemPrompt 的 context 半边，由 AgentLoop 就地并进系统提示文本；
+    // 值与运行时快照的 cwd 同源（引擎回调 cb_.working_directory）。
+    if (cb_.working_directory) {
+      const std::string cwd = cb_.working_directory();
+      if (!cwd.empty()) {
+        PromptPiece piece;
+        piece.name = kWorkingDirectorySectionName;
+        piece.order = kWorkingDirectorySectionOrder;
+        piece.text = RenderWorkingDirectorySection(cwd);
+        plugin_pieces.push_back(std::move(piece));
+      }
+    }
     if (!tools.empty() || !plugin_pieces.empty()) {
       std::string names;
       for (const auto& t : tools) {
@@ -1327,8 +1363,24 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
     // 历史与日志同源：这条消息就是 surface 节点（deriveMessages 从日志投影
     // 得到的就是它），所以先 push_back 进 history_ 再发请求，位置在
     // BuildRequest 之前，模型本轮就能看到自己的输入。
+    const bool is_user_input = message.get_string("role") == "user" &&
+                                MessageSourceKind(message) == "user";
     history_.push_back(message);
     EmitEvent("user/message", std::move(message), "append");
+
+    // rc2 latest-reminder（packages/context/latest-reminder/src/index.ts:86-93）：
+    // 本 step 接纳了**人说的话**（source.kind == 'user'）时，紧跟其后追加一行
+    // 「日期,星期,,App,语言」。工具结果 step 没有用户消息，因此天然不加 ——
+    // 与 CommitUserMessage 一样只在首个 step 提交一次（原版 findLast 只看
+    // decision.messages，重试的同一个 step 不会重复追加）。
+    if (!is_user_input) return;
+    const std::string language = ReminderLanguageOf(cb_.client_locale ? cb_.client_locale() : std::string());
+    const std::string timezone = cb_.client_time_zone ? cb_.client_time_zone() : std::string();
+    const std::string line = RenderReminder(NowMillis(), timezone, language);
+    if (line.empty()) return;
+    Json reminder = LatestReminderMessage(line, "latest-reminder-" + std::to_string(turn));
+    history_.push_back(reminder);
+    EmitEvent("user/message", std::move(reminder), "append");
   };
 
   // 一条 assistant/message 的 content：思考 -> 正文 -> 工具调用。
@@ -1587,7 +1639,35 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
             }
             return chunks.Consume(chunk);
           });
-      if (model_status.ok()) break;
+      if (model_status.ok()) {
+        // ---- rc2：派发前的参数校验（原版 llm-deepseek/src/translate.ts:91-104）----
+        //
+        // 模型给的 tool-call 参数**必须是单个 JSON 对象**，否则在任何工具运行之前
+        // 以 INVALID_TOOL_ARGUMENTS 失败。原版在**适配器层**抛出，因此它和流错误同属
+        // 「本次 attempt 失败」，走同一条 agent/request-error 重试链（该码标 retryChoice，
+        // error.ts:50，并在默认重试集合里，retry-policy.ts:19-26）。这里在同一个位置
+        // 校验，就能复用下面已有的 assistant/attempt 锚点 + should_retry 逻辑：
+        // 同一个 step 重跑、respect 重试策略与次数上限，不另起一套。
+        //
+        // 与协议违规的分界：流本身不合法才是 MALFORMED_RESPONSE；这里只是参数不是对象，
+        // 属于模型输出错误、可重试。
+        std::string invalid_detail;
+        const std::vector<StepChunks::ToolCall>& produced = chunks.calls();
+        for (const StepChunks::ToolCall& call : produced) {
+          Json parsed;
+          // 空参数串原版按 '{}' 处理（translate.ts 只 reject 非对象）。
+          const Status parse =
+              call.args.empty() ? Status() : Json::Parse(call.args, &parsed);
+          if (parse.ok() && (call.args.empty() || parsed.is_object())) continue;
+          const std::string problem =
+              parse.ok() ? std::string("Tool arguments must be a JSON object") : parse.message();
+          invalid_detail = "Tool call \"" + call.name + "\": " + problem +
+                           "\n\nReceived arguments:\n" + call.args;
+          break;
+        }
+        if (invalid_detail.empty()) break;
+        model_status = Status::Error(ErrorCode::kLlmInvalidToolArguments, invalid_detail);
+      }
       // 取消导致的读中断不在这里重试：下面那条 cancelled() 分支统一按取消收尾
       // （原版 llm-retry/index.ts:196 在 signal.aborted 时直接返回）。
       if (cancelled()) break;
@@ -1775,6 +1855,23 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
                            /*is_error=*/true, &aborted, /*raw_result=*/nullptr);
       }
     };
+
+    // ---- rc2：派发前统一校验本轮全部 tool-call 的参数 ----------------
+    //
+    // 原版 `packages/llm/llm-deepseek/src/translate.ts:91-104` 的
+    // checkToolArguments：模型给的参数**必须是单个 JSON 对象**，否则在任何工具
+    // 运行之前以 `INVALID_TOOL_ARGUMENTS` 失败（错误消息点名工具、原因与收到的
+    // 原文）；该码标 retryChoice（error.ts:50），并进默认重试集合
+    // （retry-policy.ts:19-26），所以本内核走 should_retry -> 重跑同一 step。
+    //
+    // 与协议违规的分界（rc2 llm-deepseek README.zh.md:127）：流本身不合法才是
+    // MALFORMED_RESPONSE；这里只是**参数不是对象**，属于模型输出错误、可重试。
+    //
+    // 一条都不派发：原版在适配器层失败，此时还没有任何 tool/call 进入会话，
+    // 所以这里也不能先给部分调用建 tool/call 行 —— 否则日志里会留下
+    // 参数校验已上移到 attempt 循环之内（见上面「派发前的参数校验」）。
+    // 非法参数的 attempt 在那里就被判失败并走重试链；能走到这里的批次，
+    // chunks.calls() 的参数全部是合法 JSON 对象（或本轮没有重试机会）。
 
     const std::vector<StepChunks::ToolCall>& step_calls = chunks.calls();
     for (std::size_t call_index = 0; call_index < step_calls.size(); ++call_index) {

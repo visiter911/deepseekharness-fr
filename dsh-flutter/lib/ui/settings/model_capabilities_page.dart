@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../dsh/theme.dart';
@@ -41,6 +43,7 @@ class ModelCapabilitiesPage extends StatefulWidget {
     required this.pal,
     required this.models,
     this.protocol = 'openai-chat',
+    this.onSave,
   });
 
   final DshPalette pal;
@@ -51,6 +54,27 @@ class ModelCapabilitiesPage extends StatefulWidget {
   /// 该 provider 的 wire 协议，决定推理等级允许的档位
   /// （原版 protocol-rules.ts:41-44 的收窄）。
   final String protocol;
+
+  /// AppBar「保存」按钮的落盘回调，由外层 provider 卡片注入。
+  ///
+  /// 原版**没有**这个独立页：这些字段是 ModelRow 的展开区
+  /// （ModelRow.tsx:153-186），编辑完随整张 provider 表单一起提交。
+  /// 本页是手机窄屏的拆分（见类注释），所以「点保存」在语义上等价于
+  /// 「在 ModelRow 展开区改完并提交整表单」：
+  /// 先回传草稿（等价于返回箭头的 pop(_models)），再立刻要求外层落盘。
+  ///
+  /// 回传草稿**必须**先于落盘发生 —— 外层要保存的就是回传后的这份列表，
+  /// 所以这里把「交出去的列表」当参数传给外层，外层用它写回草稿再落盘
+  /// （见 [_ModelCapabilitiesPageState._save]）。
+  ///
+  /// 为什么不改成「外层自己改草稿」：草稿的所有权在外层 _draft，但编辑中的
+  /// 值只在本页；让本页把结果交回去，外层就只做「写回 + 落盘」两件事，
+  /// 两个页面之间不会出现「谁的值」的歧义。
+  ///
+  /// null = 调用方不给落盘入口，此时不画「保存」按钮（只留返回箭头）。
+  /// 不允许把「保存」做成只回传不落盘：那与返回箭头没有区别，
+  /// 正是本按钮要消除的「改了没存」问题。
+  final Future<void> Function(List<Map<String, dynamic>> models)? onSave;
 
   @override
   State<ModelCapabilitiesPage> createState() => _ModelCapabilitiesPageState();
@@ -80,11 +104,99 @@ class _ModelCapabilitiesPageState extends State<ModelCapabilitiesPage> {
     ('image', '图片'),
   ];
 
+  /// 正在落盘：按钮变「保存中…」并禁用（外层保存标志的同义物，
+  /// 只是这一份活在能力页上，避免连点发起第二次保存）。
+  bool _saving = false;
+
+  /// 上一次落盘的失败文案；null = 没有失败。
+  String? _failed;
+
+  /// 这一页是被「保存」关掉的：此时不再回传（见 [_save] 与 build 里的 pop 监听）。
+  bool _closedBySave = false;
+
+  /// 与外层 `_commit` 同一条前缀（models_section.dart:251 的 '保存失败：$err'）。
+  static const String saveErrorPrefix = '保存失败：';
+
+  // ------------------------------------------------------------- 保存
+
+  /// 「保存」按钮：先把当前草稿回传给外层，再让外层立刻落盘。
+  ///
+  /// 链路（原版语义 = ModelRow 展开区改完后提交整张表单）：
+  ///   1. 本页把编辑中的模型列表交出去：onSave 的宿主闭包先写回 provider
+  ///      草稿，再调外层的落盘入口；
+  ///   2. 外层落盘 = 一次 `models` namespace 写回；
+  ///   3. 成功后外层拆掉整张 provider 卡片，本页随之被外层 pop 掉；
+  ///   4. 失败：外层弹「保存失败：xxx」，本页留在原地、按钮复位、草稿仍在，
+  ///      不静默吞掉，也不把这一次当已保存。
+  Future<void> _save() async {
+    final Future<void> Function(List<Map<String, dynamic>>)? onSave = widget.onSave;
+    if (onSave == null || _saving) return;
+    setState(() {
+      _saving = true;
+      _failed = null;
+    });
+    try {
+      // 先把当前草稿交出去（等价于返回箭头的 pop(_models)），
+      // 再由外层把它写回 provider 草稿并立刻落盘。
+      await onSave(
+        _models.map((Map<String, dynamic> e) => Map<String, dynamic>.from(e)).toList(),
+      );
+      // 走到这里 = 落盘已结束。外层 _commit 成功会 _closeEditor() 拆卡片、
+      // 本页随之被 pop；这里补一次 pop 只是兜底（外层若换了去处也不至于
+      // 停在能力页），真正生效的那一次在 build 的 pop 监听里挡住回传。
+      _closedBySave = true;
+      if (mounted) Navigator.of(context).pop(_models);
+    } catch (error) {
+      // 外层落盘把失败写进「保存失败：xxx」的 SnackBar（models_section.dart
+      // `_commit`）；但宿主自己失败时这里也不能把异常吞掉——原样贴一行在
+      // AppBar 下方，文案与外层同一条前缀，用户一眼能认出是同一件事。
+      if (!mounted) return;
+      setState(() => _failed = '$saveErrorPrefix$error');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  /// 失败提示行：外层 `_commit` 用的是同一句「保存失败：」（models_section.dart:251）。
+  Widget _failureLine(DshPalette pal) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(16, 6, 16, 6),
+      color: pal.bgLayer2,
+      child: Text(
+        _failed!,
+        maxLines: 3,
+        style: TextStyle(
+          fontSize: 12,
+          height: 18 / 12,
+          color: pal.labelSecondary,
+        ),
+      ),
+    );
+  }
+
   // ------------------------------------------------------------- 渲染
 
   @override
   Widget build(BuildContext context) {
     final pal = widget.pal;
+    // 本页被撤下（外层拆卡片、系统返回、上一页替换）时把当前草稿回传给
+    // 调用方：这条**只回传、不落盘**，与返回箭头同一语义。
+    // 走保存路径先把 _closedBySave 置上，此时调用方已经拿到最新列表
+    // （`onSave(models)` 按引用共享同一批 Map），不再重复回传。
+    return PopScope<Object?>(
+      canPop: true,
+      onPopInvokedWithResult: (bool didPop, Object? result) {
+        if (didPop) return;
+        if (mounted) {
+          Navigator.of(context).pop(_closedBySave ? null : _models);
+        }
+      },
+      child: _page(context, pal),
+    );
+  }
+
+  Widget _page(BuildContext context, DshPalette pal) {
     return Scaffold(
       backgroundColor: pal.bgBase,
       appBar: PreferredSize(
@@ -127,13 +239,23 @@ class _ModelCapabilitiesPageState extends State<ModelCapabilitiesPage> {
                   ),
                 ),
               ),
+              // 「保存」：先在 onSave 里回传草稿，再落盘（见 [_save]）。
+              // 原版没有这一页，也就没有这颗按钮；尺寸与配色沿用本页 AppBar
+              // 的可点区域（高 40）与外层编辑器主按钮的配色（pal.buttonInfoFill
+              // + pal.labelOnColor，models_section.dart `_editorButton` 同源）。
+              if (widget.onSave != null) _saveButton(pal),
             ],
           ),
         ),
       ),
       body: SafeArea(
         top: false,
-        child: _models.isEmpty
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            if (_failed != null) _failureLine(pal),
+            Expanded(
+              child: _models.isEmpty
             ? Center(
                 child: Text(
                   '还没有模型。先在上一步填写模型 ID。',
@@ -153,6 +275,51 @@ class _ModelCapabilitiesPageState extends State<ModelCapabilitiesPage> {
                 ),
                 itemBuilder: (BuildContext context, int i) => _row(pal, i),
               ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// AppBar 右侧的「保存」按钮。
+  ///
+  /// 外观不新增装饰，只借本页与外层已有的东西：
+  ///   * 高 32 + 上下 4 的外边距，正好嵌进 48 高的 AppBar（左侧返回按钮是
+  ///     40×40 的可点区域，本页最大高度以它为准）；
+  ///   * 配色 pal.buttonInfoFill / pal.labelOnColor —— 与外层 provider 编辑器
+  ///     主按钮（models_section.dart `_editorButton`，:1391/:1401）同一组色；
+  ///   * 圆角 DshRadius.md，同外层主按钮。
+  /// 保存期间显示「保存中…」并禁用；禁用时 0.4 透明度，与原版
+  /// `ModelsSection.module.css:216-224` 的 `.primaryButton:disabled` 同档。
+  Widget _saveButton(DshPalette pal) {
+    final bool busy = _saving;
+    return Pressable(
+      scale: 0.97,
+      child: GestureDetector(
+        onTap: busy ? null : () => unawaited(_save()),
+        behavior: HitTestBehavior.opaque,
+        child: Opacity(
+          opacity: busy ? 0.4 : 1,
+          child: Container(
+            height: 32,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            margin: const EdgeInsets.symmetric(vertical: 4),
+            decoration: BoxDecoration(
+              color: pal.buttonInfoFill,
+              borderRadius: BorderRadius.circular(DshRadius.md),
+            ),
+            alignment: Alignment.center,
+            child: Text(
+              busy ? '保存中…' : '保存',
+              style: TextStyle(
+                fontSize: 13,
+                height: 20 / 13,
+                color: pal.labelOnColor,
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

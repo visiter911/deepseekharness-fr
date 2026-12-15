@@ -16,7 +16,8 @@ const vm = require('node:vm');
 const SHIM_DIR = path.join(__dirname, '..', '..');
 const PRIMITIVES_DIR = path.join(__dirname, '..');
 const BUNDLE = path.join(
-  'G:', 'deepseekharness_promote', 'deepseek-harness', 'packages', 'client',
+  __dirname, '..', '..', '..', '..', '..', '..',
+  'deepseek-harness', 'packages', 'client',
   'ui-file-actions', 'lib', 'client.js',
 );
 

@@ -421,11 +421,11 @@ test('runtime-client：上下文投影、失败文案与路径工具', () => {
   assert.equal(runtimeClient.contextForm({ form: 'unknown' }), null);
   assert.equal(runtimeClient.displayFailureMessage({ code: 'AUTH' }), 'API key is invalid');
   assert.equal(runtimeClient.displayFailureMessage({ message: 'boom' }), 'boom');
-  assert.equal(runtimeClient.workspaceTitleOf('C:\\work\\repo\\'), 'repo');
+  assert.equal(runtimeClient.workspaceTitleOf(String.raw`C:\work\repo\`), 'repo');
   assert.equal(runtimeClient.workspaceTitleOf('/home/u/repo'), 'repo');
   assert.equal(runtimeClient.resolveWorkspacePath('/w', 'a/b'), '/w/a/b');
   assert.equal(runtimeClient.resolveWorkspacePath('/w', '/abs'), '/abs');
-  assert.equal(runtimeClient.resolveWorkspacePath('C:\\w', 'D:\\abs'), 'D:\\abs');
+  assert.equal(runtimeClient.resolveWorkspacePath(String.raw`C:\w`, String.raw`D:\abs`), String.raw`D:\abs`);
   assert.equal(runtimeClient.conversationContextKey('turn', '9'), '4:turn9');
 });
 

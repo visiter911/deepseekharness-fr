@@ -2,6 +2,7 @@ import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../dsh/theme.dart';
+import 'markdown_math.dart';
 
 /// Markdown 预览：右侧栏打开 `.md` 文件时用它。
 ///
@@ -25,6 +26,12 @@ class MarkdownPreview extends StatelessWidget {
       child: MarkdownBody(
         data: data,
         selectable: true,
+        // rc2 数学公式（原版 math.ts + katex.tsx）。
+        inlineSyntaxes: const MarkdownMathSyntax().inlineSyntaxes,
+        blockSyntaxes: const MarkdownMathSyntax().blockSyntaxes,
+        builders: mathBuilders(
+          DshMathTheme(color: pal.labelPrimary, inlineFontSize: 13, displayFontSize: 15),
+        ),
         styleSheet: MarkdownStyleSheet(
           p: body,
           h1: body.copyWith(fontSize: 20, height: 28 / 20, fontWeight: FontWeight.w700),

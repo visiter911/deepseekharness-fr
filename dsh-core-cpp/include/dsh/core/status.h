@@ -84,6 +84,13 @@ enum class ErrorCode {
   kLlmInvalidReplayState,          ///< INVALID_REPLAY_STATE（:45）
   kLlmInvalidRequest,              ///< INVALID_REQUEST（:46）
   kLlmInvalidResponse,             ///< INVALID_RESPONSE（:47）
+  // rc2 新增码：原版 0.3.0-rc.2 的 dsh-llm/src/error.ts:50 把
+  // INVALID_TOOL_ARGUMENTS 插在 INVALID_RESPONSE 与 MALFORMED_RESPONSE 之间，
+  // 标 retryChoice（:50），并纳入默认重试集合（retry-policy.ts:19-26）。
+  // 语义：模型给出的工具参数**不是单个 JSON 对象**时，在任何工具执行之前失败
+  // （llm-deepseek/src/translate.ts:91-104 的 checkToolArguments）。
+  // 这是适配器级失败（不是协议违规 MALFORMED_RESPONSE），所以本轮以它收尾。
+  kLlmInvalidToolArguments,        ///< INVALID_TOOL_ARGUMENTS（:50，retryChoice）
   kLlmMalformedResponse,           ///< MALFORMED_RESPONSE（:48，retryChoice）
   kLlmMissingCredential,           ///< MISSING_CREDENTIAL（:49）
   kLlmModelSwitchCompactionFailed, ///< MODEL_SWITCH_COMPACTION_FAILED（:50）

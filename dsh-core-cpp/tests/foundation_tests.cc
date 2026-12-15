@@ -451,6 +451,9 @@ RUN_TEST(LlmErrorCode_RetrySetsMatchOriginal) {
   };
   const Row rows[] = {
       {ErrorCode::kLlmEmptyResponse, true, true},        // error.ts:31
+      // rc2 error.ts:50：新增 INVALID_TOOL_ARGUMENTS，标 retryChoice，
+      // 并进默认重试集合（retry-policy.ts:19-26）。
+      {ErrorCode::kLlmInvalidToolArguments, true, true}, // :50
       {ErrorCode::kLlmMalformedResponse, true, false},   // :48
       {ErrorCode::kLlmQuota, true, false},               // :56
       {ErrorCode::kLlmRateLimit, true, true},            // :57
@@ -473,6 +476,9 @@ RUN_TEST(LlmErrorCode_RetrySetsMatchOriginal) {
   EXPECT_TRUE(!IsLlmFailureCode(ErrorCode::kTransport));
   EXPECT_TRUE(!IsLlmFailureCode(ErrorCode::kOk));
   EXPECT_TRUE(!IsLlmRetryChoiceCode(ErrorCode::kParse));
+  // rc2 码的 wire 名逐字（客户端按它分类可重试/播放按钮）。
+  EXPECT_EQ(dsh::ErrorCodeName(ErrorCode::kLlmInvalidToolArguments),
+            std::string("INVALID_TOOL_ARGUMENTS"));
 }
 
 RUN_TEST(ErrorCodeName_OkIsZeroAndStatusDefaultsOk) {

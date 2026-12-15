@@ -32,7 +32,10 @@ publish_to: 'none'
 # 1.9.12+33：设置页「当前版本」改为运行时读 PackageInfo（package_info_plus），
 #   不再在 general_section.dart 里写死 —— 以前那里写死 1.9.2，界面与包版本脱节。
 #   此后**只改本文件这一行**：界面自动跟随，不用再改第二处。
-version: 1.9.12+33
+# 1.9.13+34：rc2 移植第一批（统计视图、会话自动续跑与恢复卡、Markdown 公式渲染、
+#   设置分组卡片 / 模型行折叠 / 代码预览查找 / 右栏页签条 / 菜单搜索，latest-reminder
+#   与工作目录上下文、models 目录协议、INVALID_TOOL_ARGUMENTS 等）。
+version: 1.9.13+34
 
 environment:
   sdk: ^3.14.0
@@ -55,6 +58,15 @@ dependencies:
   xterm: ^4.0.0
   webview_flutter: ^4.14.1
   pdfx: ^2.11.0
+  # TeX 排版：rc2 的 Markdown 数学公式（原版用 KaTeX，packages/client/ui-primitives/
+  # src/client/markdown/{math.ts,katex.tsx}）。flutter_math_fork 是 KaTeX 兼容的
+  # 纯 Dart/Flutter 实现（自带 KaTeX 字体，经 flutter_svg 渲染），替代「识别定界符
+  # 但只能等宽显示原文」的非等价方案。
+  flutter_math_fork: ^0.7.4
+  # markdown 语法扩展点（InlineSyntax / BlockSyntax / Element）：数学定界符识别
+  # （lib/ui/markdown_math.dart）直接构造 md.Element；它是 flutter_markdown_plus 的
+  # 传递依赖，但直接 import 必须显式声明。版本按已锁定值钉住，不改解析结果。
+  markdown: 7.3.1
   # 字素（grapheme）切分：lib/dsh/process_groups.dart 的 160 字素截断直接用
   # Characters，Flutter SDK 经 flutter 依赖也传递带入，但直接 import 要显式声明。
   # 版本按 pubspec.lock 锁定的 1.4.1 固定，不用 ^ 大范围。

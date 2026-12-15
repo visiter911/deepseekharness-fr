@@ -1,6 +1,7 @@
 add_library(dsh_loop STATIC
   agent_loop.cc
   assistant_stream.cc
+  latest_reminder.cc
   runtime_context.cc
 )
 target_include_directories(dsh_loop PUBLIC

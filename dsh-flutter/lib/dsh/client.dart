@@ -11,6 +11,7 @@ import 'models.dart';
 import 'session_stats.dart';
 // 压缩卡的折叠与数据类型（渲染层提供，数据层只在行里存引用）。
 import '../ui/compaction_card.dart';
+import '../ui/recovery_card.dart';
 import '../ui/turn_failure.dart';
 import 'question.dart';
 import 'session_info.dart';
@@ -144,7 +145,25 @@ class DshRpcError extends StateError {
 
   /// 是否是 [name] 这个目标域子码。
   bool isSubcode(String name) => subcode == name;
+
+  /// 失败是不是「这个端点根本不存在」。
+  ///
+  /// 线上两种形态都算：内核路由的 `kNotFound`（`gateway/not-found`，
+  /// `foundation/status.cc:11`）与原版的「方法未注册」（`gateway/unsupported`）。
+  /// 只有这一族才值得退回旧端点名；其它错误一律原样上抛。
+  bool get isCatalogEndpointMissing =>
+      code == 'gateway/not-found' || code == 'gateway/unsupported';
 }
+/// 一元 RPC 的最终出口：`{endpoint: expected, args: args}` 进、
+/// `{value: ...}` 出；失败抛 [DshRpcError]。
+///
+/// 为什么要留这一层：连通内核时它包着真实的 HTTP [DshClient.rpcResult]，
+/// 单测可以换成假实现来驱动「端点不存在→回退旧名」「端点存在但报错→整次失败」
+/// 这类分支（批次2 验收 M3：新主名与回退路径先前零覆盖）。
+typedef DshRpcTransport = Future<Map<String, dynamic>> Function(
+  String endpoint,
+  Map<String, dynamic> args,
+);
 
 /// 内核侧「数据变了」的一条通知（kernel/dataChanged）。
 ///
@@ -433,6 +452,42 @@ class DshClient extends ChangeNotifier {
   /// 模型目录上次加载失败的原因（原版 `directory.ts:34-35` 的 error）。
   String? _modelCatalogFailure;
 
+  /// 读不到的 provider（rc2 `ModelCatalog.failures`，
+  /// api/settings-controller/src/types.ts:72-77 的 ModelCatalogFailure）。
+  ///
+  /// 原版按 provider 逐个隔离失败：一个 provider 的目录读不到只列进 failures，
+  /// 其余分组照常可用。内核不给这个键（老内核）时为空表。
+  List<ModelCatalogProviderFailure> get modelCatalogFailures =>
+      UnmodifiableListView(_modelCatalogFailures);
+  List<ModelCatalogProviderFailure> _modelCatalogFailures =
+      const <ModelCatalogProviderFailure>[];
+
+  /// 测试用 RPC 替身（见 [DshRpcTransport]）；生产路径恒为 null。
+  DshRpcTransport? _testRpcTransport;
+
+  /// 测试入口：装上替身并重拉一次目录，用来驱动主名/回退两条分支。
+  Future<void> loadModelsWithTransportForTest(DshRpcTransport transport) async {
+    _testRpcTransport = transport;
+    try {
+      await _loadModels();
+    } finally {
+      _testRpcTransport = null;
+    }
+  }
+
+  /// 可路由的 provider（rc2 `ModelCatalog.routableProviders`，
+  /// api/settings-controller/src/types.ts:87-90 的 ModelCatalog / :68 的产出）：至少有一个已加载模型的
+  /// provider id，顺序同分组。
+  ///
+  /// 内核产出（endpoints.cc 的同名字段）；客户端目前只解析进面、不做菜单
+  /// 过滤 —— 本仓的模型菜单按 provider 分组平铺（`models_section` /
+  /// `ModelSelectMenu` 都以 groups 为准），没有「只列可路由 provider」的
+  /// 独立消费者。原版这个字段只在 ui-model-selection 自己的状态里用于判断
+  /// 「当前选择是否还在目录中」（directory.ts:190-200），本仓等价判定直接
+  /// 比对 models，见报告。
+  List<String> get routableProviders => UnmodifiableListView(_routableProviders);
+  List<String> _routableProviders = const <String>[];
+
   /// 「开发者工具」偏好（原版 `ui-settings.enabled`）。
   ///
   /// 默认 **false** —— 这是照原版实测：`dsh-client-ui-settings/src/client/developer-tools.ts:16`
@@ -475,9 +530,14 @@ class DshClient extends ChangeNotifier {
   final List<SessionInfo> _sessions = [];
 
   /// 侧栏真正可见的会话行，逐字照原版 `sessionVisible()`
-  /// （`dsh-client-ui-workspace/src/client/tree.ts:229-248`）：
-  /// 普通会话可见；空白会话**只有当前那一个**可见
-  /// （`if (session.blank && session.id !== current) return false`）。
+  /// （`dsh-client-ui-workspace/src/client/tree.ts:249-256`）：
+  ///   1. `origin === 'subagent' || origin === 'side'` 一律不可见（`:255`）；
+  ///   2. 空白会话**只有当前那一个**可见（`:256`）；
+  ///   3. 归档另有开关（本端归档直接不出现在 [sessions] 里）。
+  ///
+  /// 为什么 side 也藏：rc2 的 side 会话是「从源会话右栏打开的侧边对话」
+  /// （`api/session-controller/src/list.ts:181-183` 与 `core/session` 的 origin 说明），
+  /// 它在侧栏没有行；`rewind` 则是普通会话，照常显示（rc2 的判据里没有它）。
   ///
   /// 服务端现在照原版返回全部未归档会话（`core/endpoints.cc` 的 SessionList），
   /// 空白会话不再被内核过滤，所以显隐必须在这里决定：否则「新建 -> 设目标 ->
@@ -487,7 +547,9 @@ class DshClient extends ChangeNotifier {
     // 从 [sessions] 派生（而不是直接读 _sessions）：子类覆写 sessions（测试里的
     // 假客户端）时显隐规则照样生效，不会因为绕过 getter 而拿到空表。
     return UnmodifiableListView<SessionInfo>(
-      sessions.where((s) => !s.blank || s.id == current),
+      sessions.where(
+        (s) => !s.isSubagent && s.origin != 'side' && (!s.blank || s.id == current),
+      ),
     );
   }
 
@@ -554,6 +616,25 @@ class DshClient extends ChangeNotifier {
   String? _followStreamId;
   bool _closed = false;
   int _rpcId = 0;
+
+  // ---- 会话自动续跑（原版 session-auto-resume 的 `sessionAutoResume` 命名空间）----
+
+  /// 最新一帧视图；null = 卡片不显示（原版 `mount.ts:32` 的 snapshot 初值）。
+  AutoResumeView? _autoResumeView;
+
+  /// watch 流的 streamId；null = 没有打开的流。
+  String? _autoResumeStreamId;
+
+  /// 流断开后的退避重开：已失败次数与定时器（原版 `mount.ts:37-57`）。
+  int _autoResumeFailures = 0;
+  Timer? _autoResumeRetry;
+
+  /// 卡片的最新视图。
+  AutoResumeView? get autoResumeView => _autoResumeView;
+
+  /// 流断开后下一次重开的退避（只有测试与界面提示用）。
+  Duration get autoResumeRetryDelay =>
+      autoResumeBackoff(_autoResumeFailures);
 
   /// 已折叠到的事件序号。
   int _cursor = -1;
@@ -1062,6 +1143,54 @@ class DshClient extends ChangeNotifier {
     }
   }
 
+  /// 登录成功后把默认模型初始化成账户模型（rc2 `models/initializeDefaultModel`，
+  /// api/settings-controller/src/models.ts:116-137（@Remote 在 :121-122）；调用点在同包
+  /// `ui-settings-account/src/client/index.ts:147-160`：只在「刚从未登录变成
+  /// credential-stored 且 attempt.phase === 'succeeded'」那一刻调一次）。
+  ///
+  /// **当前无调用方，等账户流**：本内核 `account/*` 是恒未登录的占位实现
+  /// （`dsh-core-cpp/src/account/endpoints.cc`），登录状态永远不会变成
+  /// 'succeeded'，所以 #[account_section] 的登录按钮走不到这里。
+  /// 先把协议入口准备好：等账户流接上，就在「登录成功」那一刻调它一次。
+  ///
+  /// 返回 null 表示内核认了这个请求；返回错误字符串表示内核拒绝，两种稳定
+  /// 子码按 rc2 语义原样带出：
+  ///   * `models/provider-credentials-unavailable`（settings/凭据服务不可用）
+  ///   * `models/provider-models-unavailable`（账户 provider 没有可用模型）
+  Future<String?> initializeDefaultModel() async {
+    try {
+      final DshRpcTransport call = _testRpcTransport ??
+          (String e, Map<String, dynamic> a) => rpc(e, a);
+      await call('models/initializeDefaultModel', const <String, dynamic>{});
+      return null;
+    } on DshRpcError catch (e) {
+      // 内核把原版 code 放在 message 前缀与 details.subcode（ErrorCode 枚举
+      // 未加值，见报告）；两处都认，避免只认一处时漏掉。
+      final String detail = e.toString();
+      for (final String known in const <String>[
+        'models/provider-credentials-unavailable',
+        'models/provider-models-unavailable',
+      ]) {
+        if (e.isSubcode(known) || detail.contains(known)) return known;
+      }
+      // 旧内核没有这个端点：不算失败，也不该在登录流程里报错。
+      if (e.isCatalogEndpointMissing) return null;
+      return e.message;
+    }
+  }
+
+  /// 测试入口：用替身驱动 [initializeDefaultModel]（见 [DshRpcTransport]）。
+  Future<String?> initializeDefaultModelWithTransportForTest(
+      DshRpcTransport transport) async {
+    final DshRpcTransport? previous = _testRpcTransport;
+    _testRpcTransport = transport;
+    try {
+      return await initializeDefaultModel();
+    } finally {
+      _testRpcTransport = previous;
+    }
+  }
+
   /// 账号资料 / 余额（内核 `account/getProfile` / `account/getBalance`，kFlat）。
   /// 未登录恒为 null（原版 index.ts:230-231、:348-350 的同一分支）。
   Future<Map<String, dynamic>?> accountProfile() async {
@@ -1081,15 +1210,40 @@ class DshClient extends ChangeNotifier {
     }
   }
 
+  /// 读模型目录：先打 rc2 的权威端点 `models/catalog`，只有**端点不存在**时
+  /// 才退回旧名 `session/modelCatalog`。
+  ///
+  /// 为什么只认「端点不存在」这一种失败（B2 验收 M3）：`models/catalog` 存在
+  /// 但调用本身报错（参数/内部错误）时，再打一次别名只会把真实错误掩成
+  /// 「目录没变或整次失败」，诊断信息直接丢掉。旧内核的「没有这个端点」是
+  /// 内核 `wire/router.cc:190-193` 的 `kNotFound`，线上 code 是
+  /// `gateway/not-found`（`foundation/status.cc:11`）；因此只在这一族上回退，
+  /// 其余错误照旧抛给 `.catch` 走整次失败路径（`_modelCatalogFailure`）。
+  Future<Map<String, dynamic>> _loadModelCatalog() async {
+    final DshRpcTransport? transport = _testRpcTransport;
+    final DshRpcTransport call =
+        transport ?? (String e, Map<String, dynamic> a) => rpc(e, a);
+    try {
+      return await call('models/catalog', const <String, dynamic>{});
+    } on DshRpcError catch (e) {
+      if (!e.isCatalogEndpointMissing) rethrow;
+    }
+    // 旧内核：`session/modelCatalog` 与 `models/catalog` 是同一个实现、同一份
+    // 形状（内核 endpoints.cc 的兼容别名），下面的解析两路都成立。
+    return call('session/modelCatalog', const <String, dynamic>{});
+  }
+
   Future<void> _loadModels() async {
     try {
-      final catalog = await rpc('session/modelCatalog', const {});
+      final Map<String, dynamic> catalog = await _loadModelCatalog();
       final groups = catalog['groups'] as List? ?? const [];
       // 必须先清空：重复调用（切模型后会再拉一次）否则会把同一个模型
       // 追加成多条，菜单里出现重复项。
       _models.clear();
       _modelOptions.clear();
       _modelGroups.clear();
+      _modelCatalogFailures = const <ModelCatalogProviderFailure>[];
+      _routableProviders = const <String>[];
 
       // 新内核给扁平 items[]（含 provider/能力），老内核只给 groups。
       // 两条路都走一遍，用 (provider, id) 去重，避免同一个模型出现两次。
@@ -1131,25 +1285,26 @@ class DshClient extends ChangeNotifier {
         }
       }
 
-      final def = asMap(catalog['default']);
-      _selectedModel =
-          def['model'] as String? ??
-          (_models.isNotEmpty ? _models.first : null);
-      // "default" 是内核给旧式单网关配置补的占位 provider，不算真 provider。
-      final defProvider = def['provider'] as String?;
-      if (defProvider != null &&
-          defProvider.isNotEmpty &&
-          defProvider != 'default') {
-        _selectedProvider = defProvider;
+      // 缺省选择与思考等级走共用的解析（与测试入口同一份逻辑）。
+      _applyCatalogDefault(catalog);
+      // rc2 的失败隔离（ModelCatalog.failures）：provider 目录读不到时，原版把该
+      // provider 的 id/name/message 单列出来而不让整份目录失败。内核给了就记下，
+      // 没给（老内核）保持空表——不伪造失败项。
+      final failures = catalog['failures'];
+      if (failures is List) {
+        final rows = failures.map(asMap).toList(growable: false);
+        _modelCatalogFailures = rows
+            .map(ModelCatalogProviderFailure.fromJson)
+            .where((ModelCatalogProviderFailure f) => f.id.isNotEmpty)
+            .toList(growable: false);
       }
-      final effort = catalog['reasoningEffort'] ?? def['reasoningEffort'];
-      if (effort is String && effort.isNotEmpty) _reasoningEffort = effort;
       _modelCatalogFailure = null;
       notifyListeners();
     } catch (e) {
       // 模型目录读不到不影响主流程，但**必须记下失败原因**：
       // 原版 `dsh-client-ui-model-selection/src/client/directory.ts:34-35` 把错误存进
-      // 目录状态，`ModelSelect.tsx:550-555` 据此渲染「{name} 加载失败 / 重试」行。
+      // 目录状态，`ModelSelect.tsx:547-561` 据此渲染「模型操作失败 / 重试」行
+      // （逐分组的 `warning.groupLoad` 行在同文件 :624-629）。
       // 早先这里静默吞掉，于是空目录整块消失、用户坏了也不知道（审计 batch8 #2）。
       _modelCatalogFailure = e.toString();
       notifyListeners();
@@ -1291,6 +1446,70 @@ class DshClient extends ChangeNotifier {
         'payload': {'args': <String, dynamic>{}},
       }),
     );
+    // 会话自动续跑视图流（rc2 `sessionAutoResume/watch`）：接上 WS 就开，
+    // 打开时内核先推一帧完整视图（`auto_resume_ops.cc:251-258` 的
+    // `Engine::OpenAutoResumeWatch` 首帧；原版 `mount.ts:37-43` 的 `open()`）。
+    _autoResumeFailures = 0;
+    _openAutoResumeStream();
+  }
+
+  /// 打开 `sessionAutoResume/watch`（原版 `mount.ts:37-45` 的 `open()`）。
+  ///
+  /// 帧形状：`{"type":"item","streamId":id,"value":{"type":"session-auto-resume","view":{…}}}`。
+  ///
+  /// 内核侧有两处构造同样的帧（以 r2n 工作树 `dsh-core-cpp/src/core/auto_resume_ops.cc` 为准）：
+  ///   * `Engine::PublishAutoResume` :187-206（每次视图变化整帧推给订阅者）；
+  ///   * `Engine::OpenAutoResumeWatch` :236-259（打开时先发一帧完整视图）。
+  /// 服务没开（或已停）时 `OpenAutoResumeWatch` 只回一帧 `end`，见同一函数
+  /// :243-248（`auto_resume_stopping_ || auto_resume_ == nullptr` 分支），
+  /// 本端把它当流断开处理，按原版退避重开。
+  void _openAutoResumeStream() {
+    _autoResumeRetry?.cancel();
+    _autoResumeRetry = null;
+    final WebSocket? ws = _ws;
+    if (ws == null || _closed) return;
+    final String id =
+        'autoresume-${DateTime.now().microsecondsSinceEpoch}';
+    _autoResumeStreamId = id;
+    ws.add(
+      jsonEncode({
+        'type': 'open',
+        'streamId': id,
+        'endpoint': 'sessionAutoResume/watch',
+        'payload': {'args': <String, dynamic>{}},
+      }),
+    );
+  }
+
+  /// 流结束/失败后的退避重开（原版 `mount.ts:50-57`）：
+  /// 先清空视图（卡片隐藏），再按 `1s、2s、4s … 最长 30s` 重开。
+  void _autoResumeStreamEnded() {
+    _autoResumeStreamId = null;
+    _autoResumeView = null;
+    notifyListeners();
+    if (_closed || _ws == null) return;
+    final Duration delay = autoResumeBackoff(_autoResumeFailures);
+    _autoResumeFailures = _autoResumeFailures + 1;
+    _autoResumeRetry?.cancel();
+    _autoResumeRetry = Timer(delay, () {
+      _autoResumeRetry = null;
+      if (!_closed) _openAutoResumeStream();
+    });
+  }
+
+  /// 发送一次决定（原版 `RecoveryCard.tsx:268-276` + `mount.ts:62-66`）。
+  ///
+  /// 端点内核侧：`sessionAutoResume/decide` 注册在 `dsh-core-cpp/src/core/endpoints.cc:240`，
+  /// 处理函数 `Engine::SessionAutoResumeDecide`（声明见 `engine.h:328`）；r2n 工作树里
+  /// 它**只有声明没有定义**（待并入 Decide 之后再补实现行号）。
+  /// 效果由 watch 流的下一帧体现；调用失败时返回 false，卡片据此恢复控件。
+  Future<bool> decideAutoResume(AutoResumeDecision decision) async {
+    try {
+      await rpc('sessionAutoResume/decide', decision.toJson());
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<void> _openFollowStream(String sid) async {
@@ -1388,6 +1607,17 @@ class DshClient extends ChangeNotifier {
           if (rem is num) _onWaitRemaining(rem.toInt());
           break;
         }
+        // 会话自动续跑视图：`{type:'session-auto-resume', view:{…}}`
+        // （原版 `mount.ts:45-48`：每帧整份替换 view 并 accept）。
+        if (frame['streamId'] == _autoResumeStreamId) {
+          final value = asMap(frame['value']);
+          if (value['type'] == 'session-auto-resume') {
+            _autoResumeFailures = 0;
+            _autoResumeView = AutoResumeView.fromJson(value);
+            notifyListeners();
+          }
+          break;
+        }
         _onItem(asMap(frame['value']));
         break;
       case 'error':
@@ -1399,6 +1629,11 @@ class DshClient extends ChangeNotifier {
           // 切换会话失败时 streamId 是 follow-*，必须让用户看到原因，
           // 否则界面停在空会话上「点了没反应」。
           final streamId = frame['streamId'] as String? ?? '';
+          // 自动续跑视图流出错同样按「流断开」处理（退避重开）。
+          if (streamId == _autoResumeStreamId) {
+            _autoResumeStreamEnded();
+            break;
+          }
           if (streamId.startsWith('follow')) {
             _switching = false;
             _rows.add(
@@ -1426,6 +1661,11 @@ class DshClient extends ChangeNotifier {
           _questionTick = null;
           _questionRemainingMs = null;
           notifyListeners();
+        }
+        // sessionAutoResume/watch 的收尾（服务停/没开，内核 `auto_resume_ops.cc`
+        // `Engine::OpenAutoResumeWatch` :243-248 的 end 帧）。
+        if (frame['streamId'] == _autoResumeStreamId) {
+          _autoResumeStreamEnded();
         }
         break;
       default:
@@ -2164,6 +2404,10 @@ class DshClient extends ChangeNotifier {
         _turnEndReasonKind = reasonKind is String && reasonKind.isNotEmpty
             ? reasonKind
             : null;
+        // 原版 rc2 `retry.ts:40-50` 的 `finallyFailed` 只看轮次是不是 error 收尾；
+        // 重试行把它画成失败态（A5）。标记必须在 `closeBoundary()` 之后再给，
+        // 因为 `failed` 读的是「最后一次重试 + 本轮 error 收尾」两个事实。
+        if (reasonKind == 'error') _retryChain.markTurnFailed();
         // 结算本轮的 token 用量：窗口先折进 turn/end 再整轮重算。
         // 原版 turn-tail.ts:90-92 就是拿「含 turn/end 的整段轮事件」调
         // `deriveTurnTokenUsage`；结算器要求末尾看到 turn/end 才给结果
@@ -2635,6 +2879,17 @@ class DshClient extends ChangeNotifier {
     _models.clear();
     _modelOptions.clear();
     _modelGroups.clear();
+    // rc2 failures / routableProviders 与生产路径同口径：先清空再解析（不累积）。
+    _modelCatalogFailures = const <ModelCatalogProviderFailure>[];
+    _routableProviders = const <String>[];
+    final failures = catalog['failures'];
+    if (failures is List) {
+      final rows = failures.map(asMap).toList(growable: false);
+      _modelCatalogFailures = rows
+          .map(ModelCatalogProviderFailure.fromJson)
+          .where((ModelCatalogProviderFailure f) => f.id.isNotEmpty)
+          .toList(growable: false);
+    }
     final seen = <String>{};
     void consider(Map<String, dynamic> raw, String fallbackProvider) {
       final probe = ModelOption.fromJson(raw);
@@ -2663,7 +2918,35 @@ class DshClient extends ChangeNotifier {
         consider(asMap(m), provider);
       }
     }
+    _applyCatalogDefault(catalog);
     notifyListeners();
+  }
+
+  /// 把目录的 default（provider/model/reasoningEffort）落到当前选择上。
+  ///
+  /// 生产路径 [_loadModels] 与测试入口 [applyModelCatalogForTest] 共用，
+  /// 免得两条路在「缺省如何解析」上漂移（老内核没有 default 时保持原选择）。
+  void _applyCatalogDefault(Map<String, dynamic> catalog) {
+    // rc2 routableProviders：只收字符串，缺键=空表（老内核），不伪造。
+    final routable = catalog['routableProviders'];
+    _routableProviders = routable is List
+        ? routable
+            .whereType<String>()
+            .where((String id) => id.isNotEmpty)
+            .toList(growable: false)
+        : const <String>[];
+    final Map<String, dynamic> def = asMap(catalog['default']);
+    _selectedModel = def['model'] as String? ??
+        (_models.isNotEmpty ? _models.first : null);
+    // 'default' 是内核给旧式单网关配置补的占位 provider，不算真 provider。
+    final defProvider = def['provider'] as String?;
+    if (defProvider != null &&
+        defProvider.isNotEmpty &&
+        defProvider != 'default') {
+      _selectedProvider = defProvider;
+    }
+    final effort = catalog['reasoningEffort'] ?? def['reasoningEffort'];
+    if (effort is String && effort.isNotEmpty) _reasoningEffort = effort;
   }
 
   /// 测试入口：把一条瀑布帧直接喂给分发器（问答/审批同一条通道）。
@@ -2674,42 +2957,57 @@ class DshClient extends ChangeNotifier {
     _onWaterfall(frame);
   }
 
+  /// assistant-stream 帧的 acceptance 规则（逐帧）。
+  ///
+  /// **revision 是 attempt 内的计数，不是会话级游标。** 内核 `dsh-core-cpp/src/
+  /// core/engine.cc:5599-5608` 每次 RunPrompt 都新建 `revision = 0` 与新的
+  /// attemptId，start 帧的 revision 恒为 0；chunk 帧 `:6027-6028` 的
+  /// revision = ++revision、index = revision-1。跟随快照的 baseline
+  /// (`:2206-2210`) 只给 `revision: 0` 且**从不下发 activeAttempt**。
+  ///
+  /// 所以每个新 attempt（start 帧的 attemptId 与当前不同）都要**重新锚定**
+  /// revision 基准；同一 attempt 内仍要求 +1 稠密，乱序/重放帧照旧丢弃。
+  /// 原版对「跳号」的处理见 `packages/api/session-controller/src/client/
+  /// transport.ts:242-248`（`expected = (assistantRevision ?? 0) + 1`），其基准
+  /// 同样在 `assistantRevision = frame.assistantStream.revision`（:228）处随
+  /// 新快照重建 —— 锚点属于「一次流」，不属于整条会话。
   void _onAssistantStream(Map<String, dynamic> frame) {
     final type = frame['type'] as String? ?? '';
     final revision = asInt(frame['revision']);
-    final first = _revision == 0;
-
-    // 内核的 revision 是会话级单调计数，起步可能几千；
-    // 本地首帧一律当基线接受，之后才严格按 +1 判稠密。
-    if (!first && revision != _revision + 1) {
-      // 非稠密：放弃当前 attempt，等下一次 start。
-      _attemptRowId = null;
-      _reasoningRowId = null;
-      _attemptId = '';
-      _revision = revision;
-      return;
-    }
-    _revision = revision;
 
     if (type == 'start') {
-      _attemptId = frame['attemptId'] as String? ?? '';
+      final attemptId = frame['attemptId'] as String? ?? '';
+      // 新 attempt 的起点：锚定 revision 基准并重置稠密序号。
+      // 旧实现把 revision 当成会话级 +1 计数，第二轮（revision 从 0 重开）
+      // 的第一帧就被判「非稠密」→ 丢掉整帧并清空 attemptId，之后再无 start
+      // 帧可等，整轮流式内容全部进不了 rows，界面只能等 turn/end 的
+      // assistant/message 一次性落地（这就是「第二轮起对话页不流式」）。
+      _revision = revision;
       _attemptIndex = 0;
-      _attemptRowId = 'as:$_attemptId';
-      _reasoningRowId = 'rs:$_attemptId';
+      _attemptId = attemptId;
+      _attemptRowId = 'as:$attemptId';
+      _reasoningRowId = 'rs:$attemptId';
     } else if (type == 'chunk') {
       final attempt = frame['attemptId'] as String? ?? '';
       final index = asInt(frame['index'], -1);
-      if (attempt != _attemptId || index != _attemptIndex) {
-        // index 不稠密：同样放弃。
-        _attemptRowId = null;
-        _reasoningRowId = null;
-        _attemptId = '';
+      // 串话防护：不是当前 attempt 的帧一律不收（不落到别人的行上）。
+      if (attempt != _attemptId) {
         return;
       }
+      // 同一 attempt 内：revision 必须 +1、index 必须接上，否则是乱序/重放，
+      // 丢弃但不打断当前 attempt（行还在，后续正常帧可以继续接上）。
+      if (revision != _revision + 1 || index != _attemptIndex) {
+        return;
+      }
+      _revision = revision;
       _attemptIndex++;
       final (text, isReasoning) = chunkText(asMap(frame['chunk']));
       if (text.isNotEmpty) _appendDelta(text, isReasoning);
     } else if (type == 'end') {
+      // 串话防护：只认当前 attempt 的 end。旧 attempt 迟到的 end 不能把
+      // 新 attempt 的流式行摘掉（否则新一轮刚开始就被标成「已结束」）。
+      final attempt = frame['attemptId'] as String? ?? '';
+      if (_attemptId.isNotEmpty && attempt != _attemptId) return;
       // 收尾：把本次 attempt 的思考行/正文行从「运行中」摘下来。
       //
       // 为什么必须在这里清：_appendDelta 新建的行 running=true，而旧实现
@@ -3631,6 +3929,9 @@ class DshClient extends ChangeNotifier {
     // 先关两条推送流：slot 宿主的订阅会在它之后被取消。
     unawaited(_needsRender.close());
     unawaited(_dataChanged.close());
+    // 自动续跑的退避定时器随连接一起停（原版 `mount.ts:72-77` 的 disposer）。
+    _autoResumeRetry?.cancel();
+    _autoResumeRetry = null;
     _ws?.close();
     _http?.close(force: true);
     super.dispose();

@@ -33,6 +33,7 @@ import 'chat_row.dart';
 import 'composer_controls.dart';
 import 'context_meter.dart';
 import 'queue_dock.dart';
+import 'recovery_card_view.dart';
 import 'turn_navigator.dart';
 import 'stats_pills.dart';
 import 'turn_failure.dart';
@@ -42,6 +43,7 @@ import 'onboarding_page.dart';
 import 'goal_bar.dart';
 import 'jobs_panel.dart';
 import 'menu.dart';
+import 'model_badge_row.dart' show ModelGroupFailure;
 import 'motion.dart';
 import 'plugin_slot_host.dart';
 import 'process_group_view.dart';
@@ -60,8 +62,11 @@ import 'skill_slash_menu.dart';
 import 'session_drawer.dart';
 import 'skill_view.dart' show decodeSkillsList;
 import 'sliding_sidebar.dart';
+import 'stats_view.dart';
 import 'trajectory_view.dart';
 import 'view_tabs.dart';
+
+import '../dsh/stats_fold.dart' show StatsFolder;
 
 /// 输入法组合态守卫：原版 dsh-client-ui-conversation/src/client/input/editor/keymap.ts:52-56
 /// 的 isComposingEvent 在 Flutter 侧的等价物。
@@ -246,10 +251,9 @@ class _ChatPageState extends State<ChatPage> {
   /// 启动后由 [_loadAgentPreset] 从服务端拉一次覆盖。
   String _currentPreset = 'standard';
 
-  /// 当前视图 tab：0 = 对话，1 = 轨迹。
+  /// 当前视图 tab：0 = 对话，1 = 轨迹，2 = 统计（rc2 `client-ui-stats` 的会话视图）。
   ///
   /// 原版 header 下方就是这条 tab 条（.viewTabs gap 32、25px 高）。
-  /// 目前只实现「对话」，轨迹页留待后续接会话事件流。
   int _viewTab = 0;
 
   /// 是否已选定工作区。
@@ -1064,7 +1068,7 @@ class _ChatPageState extends State<ChatPage> {
                                 Padding(
                                   padding: const EdgeInsets.only(top: 10),
                                   child: ViewTabs(
-                                    labels: const ['对话', '轨迹'],
+                                    labels: const ['对话', '轨迹', '统计'],
                                     active: _viewTab,
                                     pal: pal,
                                     onSelect: (i) => setState(() => _viewTab = i),
@@ -1080,17 +1084,19 @@ class _ChatPageState extends State<ChatPage> {
                               Positioned.fill(
                                 child: rows.isEmpty
                                     ? _hero(pal, metrics)
-                                    // 视图 tab：0 = 对话，1 = 轨迹。
-                                    // 原版是同一会话的两个视图，共用 header 与
+                                    // 视图 tab：0 = 对话，1 = 轨迹，2 = 统计。
+                                    // 原版是同一会话的多个视图，共用 header 与
                                     // composer，只换中间内容。
                                     : (_viewTab == 0
                                         ? _list(rows, pal, metrics,
                                             running: _client.streaming)
-                                        : TrajectoryView(
-                                            rows: _client.trajectoryRows,
-                                            pal: pal,
-                                            metrics: metrics,
-                                          )),
+                                        : _viewTab == 1
+                                            ? TrajectoryView(
+                                                rows: _client.trajectoryRows,
+                                                pal: pal,
+                                                metrics: metrics,
+                                              )
+                                            : _statsView(pal)),
                               ),
                               _toBottom(pal),
                               // 轮次导航轨道 —— 原版 TurnNavigator 是 transcript 的
@@ -1202,6 +1208,26 @@ class _ChatPageState extends State<ChatPage> {
                 },
                 ),
               ),
+              // 会话恢复卡（原版 `session-auto-resume` 的 `shell.overlay` 条目，
+              // `RecoveryCard.module.css:1-33`：窗口右上、标题栏下 84px，
+              // 窄屏 <480px 横跨窗口）。只覆盖右上角，不吃侧栏手势。
+              Positioned(
+                top: 0,
+                right: 0,
+                bottom: 0,
+                width: double.infinity,
+                child: IgnorePointer(
+                  ignoring: (_client.autoResumeView?.isEmpty ?? true),
+                  child: Align(
+                    alignment: Alignment.topRight,
+                    child: RecoveryCard(
+                      view: _client.autoResumeView,
+                      onDecide: _client.decideAutoResume,
+                      onOpenSession: _openAutoResumeSession,
+                    ),
+                  ),
+                ),
+              ),
               // hero 态（没有会话内容）时，原版顶栏是 headerBlank：高度 0，
               // 但侧栏/右栏按钮仍然要能点到。所以这里单独铺一条 44 高的
               // 点击条，只有这两个按钮，不画标题也不画 tab。
@@ -1226,6 +1252,22 @@ class _ChatPageState extends State<ChatPage> {
           ),
         ),
       ),
+    );
+  }
+
+  /// 恢复卡上点会话名：打开它（原版 `mount.ts:67` 的
+  /// `ctx.uiWorkspace.openSession(sessionId)`）。
+  ///
+  /// 本端等价物是聊天页既有的「切到某个会话」路径（与侧栏点会话同一个入口）；
+  /// 找不到该会话时什么都不做，不弹假错误。
+  ///
+  /// 与面包屑点会话同一入口（[DshClient.switchSession]），失败提示同款。
+  Future<void> _openAutoResumeSession(String sessionId) async {
+    if (sessionId == _client.sessionId) return;
+    final err = await _client.switchSession(sessionId);
+    if (!mounted || err == null) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('打开会话失败: $err')),
     );
   }
 
@@ -1347,7 +1389,7 @@ class _ChatPageState extends State<ChatPage> {
   ///
   /// 原版形状逐条照抄：
   ///   * 容器 `nav` 的 `aria-label = t('session.hierarchy')`，中文 **「会话层级」**
-  ///     （`conversation/src/client/locales.ts:83`）；
+  ///     （`conversation/src/client/locales.ts:84`）；
   ///   * 祖先链由 `deriveAncestry` 推出（:75-93），逐段 `displayTitle`；
   ///   * 段间分隔符是 **`/`**（`crumbSep`，14px、`label-caption` 灰，
   ///     `ConversationRoot.module.css:136-141`），只在 `index > 0` 时出现；
@@ -2163,6 +2205,16 @@ class _ChatPageState extends State<ChatPage> {
     );
   }
 
+  /// 「统计」会话视图（rc2 `client-ui-stats`）：在客户端从会话事件现折
+  /// 「轮 → 步」计量后交 [StatsView] 渲染。原版同样在客户端折叠，没有服务端投影。
+  Widget _statsView(DshPalette pal) {
+    final StatsFolder folder = StatsFolder();
+    for (final event in _client.sessionEvents) {
+      folder.add(event);
+    }
+    return StatsView(turns: folder.turns(), pal: pal);
+  }
+
   Widget _list(List<ChatRow> rows, DshPalette pal, ChatMetrics metrics,
       {bool running = false}) {
     // 过程组的两路结果（原版 process-groups.ts:94-96 的 roots + snapshots）。
@@ -2239,7 +2291,13 @@ class _ChatPageState extends State<ChatPage> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
                 if (retry != null) ...[
-                  RetryTrace(attempt: retry),
+                  // A5：rc2 把 inFlight / failed 两个投影喂给重试行
+                  // （原版 `RetryChatData`，`chat-nodes.ts:65-70` + `retry.ts:40-50,95-107`）。
+                  RetryTrace(
+                    attempt: retry,
+                    inFlight: _client.retryChain.inFlight,
+                    failed: _client.retryChain.failed,
+                  ),
                   const SizedBox(height: 2),
                 ],
                 RunningStatus(startTime: _client.turnStartedAt),
@@ -2270,6 +2328,10 @@ class _ChatPageState extends State<ChatPage> {
                     ? _client.changesOf(row.turnId)
                     : null,
                 client: _client,
+                // A34：Verbose 档（transcriptView === 'verbose'）的程序调用头行强制展开
+                // 且不可折叠（原版 `ToolCallTree.tsx:190-210` 的 `programCallsOpen`）。
+                programCallsForcedOpen:
+                    _transcriptView == TranscriptViewMode.verbose,
                 // 动作行只在**本轮收尾的那条助手行**上挂，和原版 turn-tail 一致
                 // （见 ChatRowView.isTurnTail 的注释）。
                 isTurnTail: tail,
@@ -2733,6 +2795,18 @@ class _ChatPageState extends State<ChatPage> {
                 permission: DshClientPermissionAccess(_client),
                 // 运行中且草稿为空 -> 主按钮变「停止」。
                 running: _client.streaming,
+                // rc2 模型目录的逐 provider 失败文案（g3 报告：UI 侧已就绪，只差这一行）。
+                // 文案由 `ModelGroupFailure.warningText()` 出
+                // （`model_badge_row.dart:126`），这里只做数据源接线：
+                // 内核目录的 `failures[]`（`DshClient.modelCatalogFailures`）
+                // 逐条转成 `ModelGroupFailure` 后再取整句文案。
+                groupFailures: _client.modelCatalogFailures
+                    .map((f) => ModelGroupFailure(
+                          id: f.id,
+                          name: f.name,
+                          message: f.message,
+                        ).warningText())
+                    .toList(),
                 // 原版 `+` 是「添加文件或调用指令」入口，打开的是命令菜单
                 // （`InputBar.tsx:506-518`，`aria-label = input.commands`）。
                 // 早期实现让它开侧栏抽屉，语义完全错位：用户点加号没有「添加」路径。
@@ -2892,27 +2966,27 @@ abstract final class _TodoGlyph {
   static const List<double> checklistVb = <double>[0, 0, 16, 16];
 }
 
-/// 原版文案（`conversation/src/client/locales.ts:85-91`，逐字照抄）。
+/// 原版文案（`conversation/src/client/locales.ts:86-92`，逐字照抄）。
 abstract final class TodoStrings {
-  /// `todo.title`（locales.ts:85）。
+  /// `todo.title`（locales.ts:86）。
   static const String title = '任务';
 
-  /// `todo.status.completed`（locales.ts:89）。
+  /// `todo.status.completed`（locales.ts:90）。
   static const String statusCompleted = '已完成';
 
-  /// `todo.status.inProgress`（locales.ts:90）。
+  /// `todo.status.inProgress`（locales.ts:91）。
   static const String statusInProgress = '进行中';
 
-  /// `todo.status.pending`（locales.ts:91）。
+  /// `todo.status.pending`（locales.ts:92）。
   static const String statusPending = '待处理';
 
-  /// `todo.progress.done`（locales.ts:86）：`{done} 已完成`。
+  /// `todo.progress.done`（locales.ts:87）：`{done} 已完成`。
   static String progressDone(int done) => '$done 已完成';
 
-  /// `todo.progress.active`（locales.ts:87）：`{active} 进行中`。
+  /// `todo.progress.active`（locales.ts:88）：`{active} 进行中`。
   static String progressActive(int active) => '$active 进行中';
 
-  /// `todo.progress.pending`（locales.ts:88）：`{pending} 待处理`。
+  /// `todo.progress.pending`（locales.ts:89）：`{pending} 待处理`。
   static String progressPending(int pending) => '$pending 待处理';
 
   /// 原版 `progressLabel` 的段间分隔符：**en space (U+2002) + `·` + en space**

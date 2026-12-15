@@ -54,6 +54,9 @@ set(DSH_MODULES
   session
   llm
   loop
+  # autoresume：rc2 会话自动续跑（SessionAutoResume）的内核等价物。只依赖
+  # foundation；存储/恢复/推帧由 core 注入（见 src/autoresume/scheduler.h）。
+  autoresume
   tools
   # workflow：原版 dsh-tool-workflow / dsh-workflow 的内核等价物（工具声明 + 四条
   # tool-workflow/* durable 事件 + 记录器）。执行引擎缺口见 src/workflow/tool.h。

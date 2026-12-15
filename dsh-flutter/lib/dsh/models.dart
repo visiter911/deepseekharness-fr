@@ -653,7 +653,37 @@ class ModelBadge {
   String toString() => 'ModelBadge($tone)';
 }
 
-/// 模型目录里的一条（内核 `session/modelCatalog` 的 items[]）。
+/// 模型目录里读不到的 provider（rc2 `ModelCatalog.failures[]`，
+/// api/settings-controller/src/types.ts:72-77 的 ModelCatalogFailure）。
+///
+/// 原版对每个 provider 的 `listModels` 单独 try/catch，失败只进这张表，
+/// 其余 provider 的分组照常可用；客户端据此在模型菜单里标出「读不到」。
+class ModelCatalogProviderFailure {
+  const ModelCatalogProviderFailure({
+    required this.id,
+    required this.name,
+    this.message = '',
+  });
+
+  final String id;
+  final String name;
+
+  /// Host 侧给的诊断（原版是 error.message 原文）；空串表示内核没给原因。
+  final String message;
+
+  factory ModelCatalogProviderFailure.fromJson(Map<String, dynamic> json) =>
+      ModelCatalogProviderFailure(
+        id: (json['id'] as String?) ?? '',
+        name: (json['name'] as String?) ?? (json['id'] as String?) ?? '',
+        message: (json['message'] as String?) ?? '',
+      );
+
+  @override
+  String toString() => 'ModelCatalogProviderFailure($id)';
+}
+
+/// 模型目录里的一条（内核 `models/catalog` 的 items[]；兼容别名
+/// `session/modelCatalog` 给的是同一份形状）。
 ///
 /// 兼容性约定：内核给的是「id/name 老字段 + 能力新字段」的并集，这里把
 /// 新字段都设了缺省值，老内核（只回 id/name）也能解析成一条纯文本模型。

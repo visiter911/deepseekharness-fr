@@ -109,7 +109,7 @@ struct InstalledPlugin {
 ///                 —— 解包到暂存目录，再走与 npm 相同的 package.json / 入口
 ///                    选择流程。只支持 stored / deflate 两种压缩方法；
 ///                    加密、zip64、bzip2/lzma/zstd 一律明确拒绝。
-///   两种本地形态都要求**绝对路径**（Windows 盘符形式如 G:\\pkg 也可以），
+///   两种本地形态都要求**绝对路径**（Windows 盘符形式如 <盘符>:\pkg 也可以），
 ///   路径本身不做规范化，交给 std::filesystem；不存在时返回 kNotFound。
 ///
 /// 四种形态在解包/复制之后完全汇合：读 package.json -> 选入口（dsh.client /

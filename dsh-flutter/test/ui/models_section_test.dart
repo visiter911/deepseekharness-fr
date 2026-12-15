@@ -135,7 +135,10 @@ Future<_FakeClient> _pump(
 }) async {
   // 编辑器展开后是一长列字段（密钥/自定义设置折叠区/模型目录…），
   // 默认 800×600 会让底部行不被 ListView 构建，断言就找不到它们。
-  tester.view.physicalSize = const Size(900, 2600);
+  // rc2 把原来的「自定义设置」拆成「模型」（默认展开）+「高级设置」（折叠）两段
+  // （B-10），编辑器因此更长；测试视口相应加高，让「模型」「高级设置」「保存」
+  // 三处都在屏上（否则 tap/enterText 会先滚动，滚动又会换掉被点的控件）。
+  tester.view.physicalSize = const Size(900, 4200);
   tester.view.devicePixelRatio = 1.0;
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
@@ -174,6 +177,65 @@ Future<void> _settle(WidgetTester tester) async {
 }
 
 void main() {
+  // ---------------------------------------------------------------- B-10 两段折叠
+
+  testWidgets('B-10：折叠「高级设置」不丢草稿；保存写出折叠期间改的值', (WidgetTester tester) async {
+    final _FakeClient fake = await _pump(
+      tester,
+      describe: _describe(
+        providers: <Map<String, dynamic>>[_provider(id: 'acme', name: 'Acme')],
+        keySet: true,
+      ),
+      responses: <String, Map<String, dynamic>>{
+        'settings/update': _updatedModels(<Map<String, dynamic>>[
+          _provider(id: 'acme', name: 'Acme Renamed'),
+        ]),
+      },
+    );
+
+    await tester.tap(find.text('编辑'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
+
+    // 「模型」段默认展开、「高级设置」段默认折叠（B-10 的两段形态）。
+    expect(_texts(tester).contains('模型目录'), isTrue);
+    expect(_texts(tester).contains('自定义请求头'), isFalse);
+
+    await _tapVisible(tester, find.text('高级设置'));
+    await _settle(tester);
+    expect(_texts(tester).contains('自定义请求头'), isTrue);
+
+    // 在「高级设置」里改 API 地址，再把这一段折起来。
+    final Finder baseUrlField = find.byWidgetPredicate(
+      (Widget w) => w is TextField && w.controller?.text == 'https://gateway.example/v1',
+    );
+    expect(baseUrlField, findsOneWidget,
+        reason: '展开「高级设置」后应看到 API 地址输入框');
+    await tester.enterText(baseUrlField, 'https://gateway.example/v2');
+    await tester.pump();
+    await _tapVisible(tester, find.text('高级设置'));
+    await _settle(tester);
+    expect(_texts(tester).contains('自定义请求头'), isFalse, reason: '折叠后字段区应隐藏');
+
+    // 草稿还在：展开回来显示的是折起来之前写的值。
+    await _tapVisible(tester, find.text('高级设置'));
+    await _settle(tester);
+    final Finder kept = find.byWidgetPredicate(
+      (Widget w) => w is TextField && w.controller?.text == 'https://gateway.example/v2',
+    );
+    expect(kept, findsOneWidget, reason: '折叠不该销毁草稿（字段都是 TextEditingController）');
+
+    // 保存：写出的就是折叠期间改的这一份。
+    await _tapVisible(tester, find.text('保存'));
+    await _settle(tester);
+    expect(fake.countOf('settings/update'), 1);
+    final Map<String, dynamic> patch =
+        fake.calls.firstWhere((c) => c.$1 == 'settings/update').$2['patch'] as Map<String, dynamic>;
+    final Map<String, dynamic> provider =
+        Map<String, dynamic>.from((patch['providers'] as List<dynamic>).first as Map);
+    expect(provider['base_url'], 'https://gateway.example/v2');
+  });
+
   // ---------------------------------------------------------------- 纯规则
 
   test('协议显示名照原版 protocol-label.ts:25-28（认识给产品名，不认识原样）', () {
@@ -328,7 +390,8 @@ void main() {
     // 编辑已有 provider 时 route 只读展示在卡头，不在输入框里。
     final String text = _texts(tester);
     expect(text.contains('API 密钥'), isTrue);
-    expect(text.contains('自定义设置'), isTrue);
+    // rc2 把「自定义设置」拆成「模型 / 高级设置」两段折叠（locales.ts:276-279）。
+    expect(text.contains('高级设置'), isTrue);
 
     // 填一把密钥再保存。
     await tester.enterText(find.byType(TextField).first, 'sk-new-key');
@@ -361,8 +424,8 @@ void main() {
     await tester.tap(find.text('添加模型提供商'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 16));
-    // 展开自定义设置才能填 Provider ID。
-    await _tapVisible(tester, find.text('自定义设置'));
+    // 展开「高级设置」才能填 Provider ID（rc2 的拆段见 locales.ts:276-279）。
+    await _tapVisible(tester, find.text('高级设置'));
     await tester.pump(const Duration(milliseconds: 16));
 
     final String text = _texts(tester);
@@ -391,30 +454,54 @@ void main() {
     await tester.tap(find.text('添加模型提供商'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 16));
-    await _tapVisible(tester, find.text('自定义设置'));
+    await _tapVisible(tester, find.text('高级设置'));
     await tester.pump(const Duration(milliseconds: 16));
 
     final List<EditableText> fields = tester
         .widgetList<EditableText>(find.byType(EditableText))
         .toList();
-    // 顺序：Provider ID / 显示名称 / API 地址 / 自定义请求头
-    // （API 密钥在最前，索引 0）。
+    // rc2 把原来的「自定义设置」拆成「模型」（默认展开）与「高级设置」
+    // （默认折叠）两段（B-10）。这里按**标签之前的输入框**取字段，而不是按
+    // 下标——下标会随折叠状态变化，标签不会。
     expect(fields.length >= 4, isTrue);
-    await tester.enterText(find.byType(TextField).at(0), 'sk-new');
-    await tester.enterText(find.byType(TextField).at(1), 'acme-gw');
-    await tester.enterText(find.byType(TextField).at(2), 'Acme');
-    await tester.enterText(find.byType(TextField).at(3), 'https://a.example/v1');
+    // rc2 的「模型」段默认展开、排在「高级设置」**之前**，所以「高级设置」展开
+    // 后，这一段的输入框下标是：密钥 0 / 显示名称 1 / API 地址 2 / 模型行 3、4 …
+    // 关键顺序：**显示名称必须在 Provider ID 之前填**（Provider ID 一变，
+    // 显示名称的 hint 就从「显示名称」变成路由名）；而 API 地址只能在添加模型
+    // **之前**填（新增模型行会把「模型选项」按钮顶出屏，地址行随之滚出视口，
+    // enterText 会先把它滚回来，结果落到别的框上）。
+    await tester.enterText(
+      find.byWidgetPredicate((Widget w) =>
+          w is TextField && w.decoration?.hintText == '显示名称' &&
+          w.controller?.text == ''),
+      'Acme',
+    );
+    await tester.pump();
+    await tester.enterText(
+      find.byWidgetPredicate((Widget w) =>
+          w is TextField && w.decoration?.hintText == 'acme-gateway'),
+      'acme-gw',
+    );
+    await tester.pump();
+    await tester.enterText(
+      find.byWidgetPredicate((Widget w) =>
+          w is TextField &&
+          w.decoration?.hintText == protocolBaseUrlPlaceholder('openai-chat')),
+      'https://a.example/v1',
+    );
     await tester.pump();
 
+    // API 地址写在「添加模型」**之后**：新增一行会把「模型选项」按钮顶到下一行，
+    // 这个按钮正是「高级设置」的展开状态保持者（点它等于重新确认折叠态）。
     await _tapVisible(tester, find.text('添加模型'));
     await tester.pump();
-    // 模型行有两个框（模型 ID / 显示名称），排在最后两位。
-    final int fieldCount =
-        tester.widgetList<EditableText>(find.byType(EditableText)).length;
-    final Finder modelIdField = find.byType(TextField).at(fieldCount - 2);
-    await tester.ensureVisible(modelIdField);
+    // rc2 的模型行默认折叠成一行文字（B-09）；**新增行**按原版以展开态出现
+    // （README「a row added with Add model starts unfolded」），所以两个框仍在。
+    final Finder modelIdBox = find.byWidgetPredicate((Widget w) =>
+        w is TextField && w.controller?.text == '' && w.decoration?.hintText == '模型 ID');
+    await tester.ensureVisible(modelIdBox);
     await tester.pump();
-    await tester.enterText(modelIdField, 'acme-model');
+    await tester.enterText(modelIdBox, 'acme-model');
     // onSubmitted 才写回模型行的 id（原版 ModelRow.tsx:74-78 的 onChange 是
     // 逐字写，手机这边用 SettingsTextField 的提交时机）。
     await tester.testTextInput.receiveAction(TextInputAction.done);
@@ -529,7 +616,7 @@ void main() {
     await tester.tap(find.text('编辑'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 16));
-    await _tapVisible(tester, find.text('自定义设置'));
+    await _tapVisible(tester, find.text('高级设置'));
     await tester.pump(const Duration(milliseconds: 16));
     await tester.tap(find.text('获取可用模型'));
     await _settle(tester);
@@ -538,7 +625,10 @@ void main() {
     final String text = _texts(tester);
     expect(text.contains('拉到 2 个模型，新增 1 个'), isTrue);
     // 已存在的那条保留 high 上限（原版 ModelListEditor.tsx:262-267 同一口径）。
-    expect(text.contains('推理 高'), isTrue);
+    // rc2 的模型行默认折叠（B-09），能力摘要只在展开后才画，所以先展开那一行。
+    await tester.tap(find.bySemanticsLabel('模型选项 1'));
+    await tester.pump();
+    expect(_texts(tester).contains('推理 高'), isTrue);
   });
 
   // ---------------------------------------------------------------- 能力页
@@ -572,7 +662,7 @@ void main() {
     await tester.tap(find.text('编辑'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 16));
-    await _tapVisible(tester, find.text('自定义设置'));
+    await _tapVisible(tester, find.text('高级设置'));
     await tester.pump(const Duration(milliseconds: 16));
     await _tapVisible(tester, find.text('模型选项'));
     await tester.pumpAndSettle();
@@ -634,7 +724,7 @@ void main() {
     await tester.tap(find.text('编辑'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 16));
-    await _tapVisible(tester, find.text('自定义设置'));
+    await _tapVisible(tester, find.text('高级设置'));
     await tester.pump(const Duration(milliseconds: 16));
     await _tapVisible(tester, find.text('模型选项'));
     await tester.pumpAndSettle();
@@ -715,15 +805,13 @@ void main() {
 
     await _tapVisible(tester, find.text('编辑'));
     await _settle(tester);
-    await _tapVisible(tester, find.text('自定义设置'));
+    await _tapVisible(tester, find.text('高级设置'));
     await _settle(tester);
     await _tapVisible(tester, find.text('获取可用模型'));
     await _settle(tester);
     await _tapVisible(tester, find.text('保存'));
     await _settle(tester);
 
-    debugPrint("UPDATES=" + fake.countOf('settings/update').toString());
-    debugPrint("CALLS=" + fake.calls.map((c) => c.$1).join(","));
     expect(
       fake.countOf('settings/update'),
       greaterThan(0),
@@ -744,5 +832,4 @@ void main() {
         reason: '写回的模型必须带正的 max_output');
   });
 }
-
 

@@ -6,7 +6,7 @@
 /// * 文案清洗 — `conversation-nodes/event-projection.ts:149-160 displayFailure()`；
 /// * 行布局 — `chat/MessageItem.module.css:268-306`；
 /// * 重试五态 — `MessageItem.tsx:99-106` 的 label 链式选择 +
-///   `locale.ts:175-182` 的五条 `message.retry.*` 文案；
+///   `locale.ts:187-197` 的五条 `message.retry.*` 文案；
 /// * 重试链折叠 — `conversation-nodes/retry.ts`（建链 / started / cancelled）；
 /// * 词条 — `dsh-client-ui-chat/src/client/locale.ts` 的 zh 字典。
 library;
@@ -62,7 +62,9 @@ Widget hostNotice(TurnNotice notice, {Brightness brightness = Brightness.light,
 /// 挂一个 `RetryTrace`；[clock] 缺省给一个固定时钟，倒计时可预测。
 Widget hostRetry(RetryAttempt attempt,
     {DateTime Function()? clock,
-    Brightness brightness = Brightness.light}) {
+    Brightness brightness = Brightness.light,
+    bool inFlight = false,
+    bool failed = false}) {
   return MaterialApp(
     theme: buildDshTheme(brightness),
     home: Scaffold(
@@ -72,7 +74,12 @@ Widget hostRetry(RetryAttempt attempt,
           width: 320,
           child: Align(
             alignment: Alignment.topLeft,
-            child: RetryTrace(attempt: attempt, clock: clock),
+            child: RetryTrace(
+              attempt: attempt,
+              clock: clock,
+              inFlight: inFlight,
+              failed: failed,
+            ),
           ),
         ),
       ),
@@ -461,7 +468,7 @@ void main() {
   });
 
   // ==========================================================================
-  // 5) 重试五态文案（MessageItem.tsx:99-106 + locale.ts:175-182）
+  // 5) 重试五态文案（MessageItem.tsx:99-106 + locale.ts:187-197）
   // ==========================================================================
   group('5) 重试五态', () {
     test('五条文案逐字对应 message.retry.*', () {
@@ -501,7 +508,7 @@ void main() {
       expect(retryTraceStateOf(weird), RetryTraceState.scheduled);
     });
 
-    test('状态行文案：{label}（{retry}/{maximum}） · {seconds}s 逐字（locale.ts:180）', () {
+    test('状态行文案：{label}（{retry}/{maximum}） · {seconds}s 逐字（locale.ts:192）', () {
       const RetryAttempt a = RetryAttempt(
         retry: 2, mode: 'normal', delayMs: 2000, retryState: 'scheduled',
         maxRetries: 5,
@@ -544,7 +551,7 @@ void main() {
       expect(retrySecondsOf(-5000), 1, reason: '过期也夹到 1 秒');
     });
 
-    test('duration.milliseconds 文案（locale.ts:83）', () {
+    test('duration.milliseconds 文案（locale.ts:84）', () {
       expect(formatMilliseconds(2000), '2000毫秒');
       expect(formatMilliseconds(0), '0毫秒');
     });
@@ -656,7 +663,9 @@ void main() {
   // 7) RetryTrace 渲染（.retryRow / .retrySummary / .retryDetails）
   // ==========================================================================
   group('7) RetryTrace 渲染', () {
-    testWidgets('scheduled：显示「正在重试模型请求（1/5） · 3s」并带倒计时',
+    // rc2（A5）：可见文案拆成两段 —— 标题「{label}（{retry}/{max}）」+ 圆点 + 倒计时
+    // 「{seconds}s」（MessageItem.tsx:132-133），整串 status 降级为读屏公告（:131,137）。
+    testWidgets('scheduled：可见「正在重试模型请求（1/5）」+「3s」两段，整串进读屏',
         (WidgetTester tester) async {
       // 固定时钟：delayMs 3000 → ceil(3000/1000) = 3 秒。
       final DateTime fixed = DateTime(2026, 1, 1, 12);
@@ -668,7 +677,15 @@ void main() {
         clock: () => fixed,
       ));
       await tester.pump();
-      expect(find.text('正在重试模型请求（1/5） · 3s'), findsOneWidget);
+      expect(find.text('正在重试模型请求（1/5）'), findsOneWidget);
+      expect(find.text('3s'), findsOneWidget);
+      // 读屏公告：原版把整串 status 放进 visuallyHidden role="status"（rc2 :131,137），
+      // 本端用 Semantics(label:) 承载；语义树里能找到这段文字。
+      expect(
+        find.bySemanticsLabel(RegExp(r'正在重试模型请求（1/5） · 3s')),
+        findsOneWidget,
+        reason: 'message.retry.status 整串仍是读屏公告',
+      );
     });
 
     testWidgets('cancelled：文案换成「模型请求重试已取消」，且不再 shimmer',
@@ -682,7 +699,8 @@ void main() {
         clock: () => fixed,
       ));
       await tester.pump();
-      expect(find.text('模型请求重试已取消（2/5） · 3s'), findsOneWidget);
+      expect(find.text('模型请求重试已取消（2/5）'), findsOneWidget);
+      expect(find.text('3s'), findsOneWidget);
       expect(find.byType(ShaderMask), findsNothing,
           reason: '只有 active 才 shimmer（MessageItem.tsx:112 的 TextShimmer active）');
     });
@@ -697,7 +715,28 @@ void main() {
         clock: () => fixed,
       ));
       await tester.pump();
-      expect(find.text('已重试模型请求（1/5） · 1s'), findsOneWidget);
+      expect(find.text('已重试模型请求（1/5）'), findsOneWidget);
+      expect(find.text('1s'), findsOneWidget);
+    });
+
+    testWidgets('inFlight：请求在飞时仍读作「正在重试模型请求」并保持 shimmer',
+        (WidgetTester tester) async {
+      // 原版 rc2 :121 的 retrying = active || inFlight（retry.ts:95-107）。
+      final DateTime fixed = DateTime(2026, 1, 1, 12);
+      await tester.pumpWidget(hostRetry(
+        const RetryAttempt(
+          retry: 1, mode: 'normal', delayMs: 1000, retryState: 'started',
+          maxRetries: 5,
+        ),
+        clock: () => fixed,
+        inFlight: true,
+      ));
+      await tester.pump();
+      expect(find.text('正在重试模型请求（1/5）'), findsOneWidget);
+      // 标题与倒计时两段各套一层 shimmer，所以是 2 个 ShaderMask。
+      expect(find.byType(ShaderMask), findsNWidgets(2),
+          reason: 'inFlight 也走 shimmer（rc2 :140 的 running={retrying}）');
+      await tester.pumpWidget(const SizedBox.shrink());
     });
 
     testWidgets('点一下展开详情：重试延迟与失败原因（MessageItem.tsx:117-126）',
@@ -744,7 +783,7 @@ void main() {
       expect(find.textContaining('invalid api key'), findsNothing);
     });
 
-    testWidgets('行本体：tertiary 色 + 次级轴 13/20（.retryRow）',
+    testWidgets('行本体：tertiary 色 + 次级轴 13/24（rc2 .retryRow min-height）',
         (WidgetTester tester) async {
       final DateTime fixed = DateTime(2026, 1, 1, 12);
       await tester.pumpWidget(hostRetry(
@@ -756,11 +795,12 @@ void main() {
       ));
       await tester.pump();
       final Text text = tester.widget<Text>(
-          find.text('模型请求重试已取消（1/5） · 1s'));
+          find.text('模型请求重试已取消（1/5）'));
       final DshPalette pal = DshPalette.byBrightness(Brightness.light);
       expect(text.style!.color, pal.labelTertiary);
       expect(text.style!.fontSize, 13);
-      expect(text.style!.height! * 13, closeTo(20, 1e-9));
+      // rc2 行高从 20 变成 24（MessageItem.module.css:196-206 的 min-height: 24）。
+      expect(text.style!.height! * 13, closeTo(24, 1e-9));
     });
 
     testWidgets('倒计时随真实时间推进（active 时每 250ms 刷新）',
@@ -775,12 +815,12 @@ void main() {
         clock: () => now,
       ));
       await tester.pump();
-      expect(find.text('正在重试模型请求（1/5） · 3s'), findsOneWidget);
+      expect(find.text('3s'), findsOneWidget);
       now = now.add(const Duration(milliseconds: 1100));
       // 推进 250ms 的定时器一拍（连走 6 拍 = 1.5 秒虚拟时间）。
       await tester.pump(const Duration(milliseconds: 250));
       await tester.pump(const Duration(milliseconds: 250));
-      expect(find.text('正在重试模型请求（1/5） · 2s'), findsOneWidget);
+      expect(find.text('2s'), findsOneWidget);
       // 收尾：清掉仍在跑的定时器，避免「A Timer is still pending」告警。
       await tester.pumpWidget(const SizedBox.shrink());
     });

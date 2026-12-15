@@ -108,12 +108,49 @@ void main() {
       );
     });
 
-    test('没有 checkpoint 的压缩组不产卡片（原版 buildViewNode 返回 null）', () {
+    // rc2 改判（A3）：没有 checkpoint 的压缩组**不再**「不产卡片」，
+    // 而是按 compaction/start|end 与轮次是否关闭画一条进度行
+    // （原版 compaction.ts:59-80 的 compaction-progress）。
+    test('没有 checkpoint 但有 compaction/end：产一条 ended 进度行', () {
       final List<SessionEvent> events = <SessionEvent>[
         _event('compaction/start', 1, <String, dynamic>{'compactionId': 'c9', 'turn': null}),
         _event('compaction/end', 2, <String, dynamic>{'compactionId': 'c9', 'turn': null}),
       ];
-      expect(foldCompactionCards(events), isEmpty);
+      final List<CompactionCardData> cards = foldCompactionCards(events);
+      expect(cards.length, 1);
+      final CompactionProgress progress = cards.single.progress!;
+      expect(progress.status, CompactionProgressStatus.ended);
+      expect(progress.error, isNull);
+      expect(progress.anchorSeq, 1, reason: '锚点是 compaction/start 的 seq（compaction.ts:80）');
+    });
+
+    test('没有 checkpoint 也没有 end：窗口里没有 turn/end → running', () {
+      final List<SessionEvent> events = <SessionEvent>[
+        _event('compaction/start', 1, <String, dynamic>{'compactionId': 'c9', 'turn': null}),
+      ];
+      expect(foldCompactionCards(events).single.progress!.status,
+          CompactionProgressStatus.running);
+    });
+
+    test('没有 checkpoint、没有 end、但窗口里已出现 turn/end → interrupted', () {
+      final List<SessionEvent> events = <SessionEvent>[
+        _event('compaction/start', 1, <String, dynamic>{'compactionId': 'c9', 'turn': null}),
+        _event('turn/end', 2, <String, dynamic>{'turn': 1}),
+      ];
+      expect(foldCompactionCards(events).single.progress!.status,
+          CompactionProgressStatus.interrupted);
+    });
+
+    test('compaction/end 带 error → ended(error)', () {
+      final List<SessionEvent> events = <SessionEvent>[
+        _event('compaction/start', 1, <String, dynamic>{'compactionId': 'c9', 'turn': null}),
+        _event('compaction/end', 2, <String, dynamic>{
+          'compactionId': 'c9',
+          'turn': null,
+          'error': '摘要生成失败',
+        }),
+      ];
+      expect(foldCompactionCards(events).single.progress!.error, '摘要生成失败');
     });
 
     test('compactionId 非字符串或空串时不产卡片（compaction.ts:43-44）', () {
@@ -148,7 +185,12 @@ void main() {
           surfaceOp: 'append',
         ),
       ];
-      expect(foldCompactionCards(events), isEmpty);
+      // 追加来源的 user/message 不是 checkpoint；但该组的 compaction/start 仍在，
+      // 所以 rc2 下它落成一条「进行中」进度行（A3），没有 checkpoint 的标记卡。
+      final List<CompactionCardData> cards = foldCompactionCards(events);
+      expect(cards.length, 1);
+      expect(cards.single.progress, isNotNull);
+      expect(cards.single.compaction, isNull);
     });
 
     testWidgets('渲染：24px 行、标题「上下文已压缩」+ 圆点 + 计数摘要；默认折叠', (WidgetTester tester) async {

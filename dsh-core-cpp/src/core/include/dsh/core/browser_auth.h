@@ -12,8 +12,8 @@
 //
 // ---- 原版依据（逐条抄，不自创）----
 // 全部出自 @deepseek-ai/dsh-client-connection/src/browser-auth.ts
-// （安装路径：C:\\Users\\cheny\\AppData\\Local\\Programs\\DeepSeek Harness\\
-//   resources\\app\\dsh\\node_modules\\@deepseek-ai\\dsh-client-connection\\src\\browser-auth.ts）
+// （路径相对 `deepseek-harness/`（仓库根）：
+//   packages/client/connection/src/browser-auth.ts）
 //
 // 1) 签名算法（:142-149）：
 //      signature(secret, body) = HMAC-SHA256(secret, body)          // :142-144

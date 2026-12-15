@@ -290,7 +290,7 @@ void main() {
       await tester.tap(find.text('编辑'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 16));
-      await tester.tap(find.text('自定义设置'));
+      // B-10 后折叠区改名「高级设置」，模型目录已移入上方默认展开的「模型」段。
       await tester.pump();
       final String text = _texts(tester);
       expect(text.contains(ModelCatalogCopy.title), isTrue, reason: '标题条在模型列表正上方');
@@ -316,7 +316,7 @@ void main() {
       await tester.tap(find.text('编辑'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 16));
-      await tester.tap(find.text('自定义设置'));
+      // B-10 后折叠区改名「高级设置」，模型目录已移入上方默认展开的「模型」段。
       await tester.pump();
       final String text = _texts(tester);
       expect(text.contains(ModelCatalogCopy.customized), isTrue);
@@ -337,7 +337,7 @@ void main() {
       await tester.tap(find.text('编辑'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 16));
-      await tester.tap(find.text('自定义设置'));
+      // B-10 后折叠区改名「高级设置」，模型目录已移入上方默认展开的「模型」段。
       await tester.pump();
       expect(find.byType(ModelRowMoveControl), findsOneWidget);
       final ModelRowMoveControl move = tester.widget<ModelRowMoveControl>(

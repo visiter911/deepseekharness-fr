@@ -13,6 +13,9 @@
 /// 它背后是宿主的 plugin-market-index 索引服务。本机内核没有该服务，
 /// 因此本页**不发任何网络请求**，索引与分页结果全部由调用方注入 [PluginMarketSource]。
 /// 详见报告「没做 / 做不到」一节。
+///
+/// 状态点（原版 StateDot）已挪进独立库 state_dot.dart：rc2 新增了
+/// `appearance='step'` 与共享相位时钟。这里重新导出，旧调用点与测试的 import 不变。
 library;
 
 import 'dart:async';
@@ -27,12 +30,13 @@ import '../dsh/icons.dart';
 import '../dsh/theme.dart';
 import 'menu.dart';
 import 'motion.dart';
+import 'state_dot.dart' show DshStateDot, DshStateDotState;
 
 // ---------------------------------------------------------------------------
 // 文案字典
 // ---------------------------------------------------------------------------
 
-/// 原版中文文案，逐条照抄 dsh-client-ui-plugin-market/src/client/locales.ts:4-94 的 zh 字典。
+/// 原版中文文案，逐条照抄 dsh-client-ui-plugin-market/src/client/locales.ts:4-99 的 zh 字典。
 ///
 /// 键名与原文完全一致，便于核对；取值时用 [_copy] 做 {name} 这类占位符替换。
 class MarketCopy {
@@ -126,7 +130,7 @@ class MarketCopy {
   static const footnotes = '脚注';
 
   /// 安装失败面：原版由 ui-plugin-manager 的安装流程承担，
-  /// 文案取 dsh-client-ui-plugin-manager/src/client/locales.ts:185（installFailedTitle）
+  /// 文案取 dsh-client-ui-plugin-manager/src/client/locales.ts:190（installFailedTitle）
   /// 与 :242（installFailureGeneric）。本页把注入的安装回调失败落到这一行。
   static const installFailedTitle = '插件安装失败';
   static const installFailureGeneric = '安装命令失败，原因见安装详情';
@@ -1700,51 +1704,6 @@ class _DshInputFieldState extends State<DshInputField> {
             ),
           ),
         ],
-      ),
-    );
-  }
-}
-
-/// 状态点：原版 StateDot.tsx:44-77 与 StateDot.module.css:1-32。
-/// 实心档占 10px 槽、画 6px 同色核心；ongoing 是 14px 的转圈环。
-enum DshStateDotState { done, warning, ongoing, error, idle }
-
-class DshStateDot extends StatelessWidget {
-  const DshStateDot({super.key, required this.state, this.size});
-
-  final DshStateDotState state;
-  final double? size;
-
-  @override
-  Widget build(BuildContext context) {
-    final DshPalette pal = DshPalette.of(context);
-    if (state == DshStateDotState.ongoing) {
-      final double edge = size ?? 14;
-      return SizedBox(
-        width: edge,
-        height: edge,
-        child: CircularProgressIndicator(
-          strokeWidth: 2,
-          color: pal.labelTertiary,
-        ),
-      );
-    }
-    final double edge = size ?? 10;
-    final Color color = switch (state) {
-      DshStateDotState.done => DshColors.success,
-      DshStateDotState.warning => DshColors.warn,
-      DshStateDotState.error => DshColors.error,
-      DshStateDotState.idle || DshStateDotState.ongoing => pal.labelCaption,
-    };
-    return SizedBox(
-      width: edge,
-      height: edge,
-      child: Center(
-        child: Container(
-          width: edge * 0.6,
-          height: edge * 0.6,
-          decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-        ),
       ),
     );
   }

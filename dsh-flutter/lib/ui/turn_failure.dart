@@ -47,6 +47,7 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
+import '../dsh/icons.dart';
 import '../dsh/theme.dart';
 import 'chat_metrics.dart';
 import 'motion.dart';
@@ -55,52 +56,52 @@ import 'motion.dart';
 // 一、文案（逐字照抄 dsh-client-ui-chat/src/client/locale.ts 的 zh 字典）
 // ============================================================================
 
-/// `message.retry.active`（locale.ts:175）。
+/// `message.retry.active`（locale.ts:187）。
 const String _kRetryActive = '正在重试模型请求';
 
-/// `message.retry.cancelled`（locale.ts:176）。
+/// `message.retry.cancelled`（locale.ts:188）。
 const String _kRetryCancelled = '模型请求重试已取消';
 
-/// `message.retry.started`（locale.ts:177）。
+/// `message.retry.started`（locale.ts:189）。
 const String _kRetryStarted = '已重试模型请求';
 
-/// `message.retry.scheduled`（locale.ts:179）。
+/// `message.retry.scheduled`（locale.ts:191）。
 const String _kRetryScheduled = '等待重试模型请求';
 
-/// `message.retry.delay`（locale.ts:181）。原版文案自带全角冒号。
+/// `message.retry.delay`（locale.ts:195）。原版文案自带全角冒号。
 const String _kRetryDelay = '重试延迟：';
 
-/// `message.retry.failure`（locale.ts:182）。
+/// `message.retry.failure`（locale.ts:196）。
 const String _kRetryFailure = '失败原因：';
 
-/// `message.failure.auth`（locale.ts:183）。
+/// `message.failure.auth`（locale.ts:198）。
 const String _kFailureAuth = 'API 密钥无效';
 
-/// `message.taskStopped`（locale.ts:184）：被停止（不是故障）时的标题。
+/// `message.taskStopped`（locale.ts:199）：被停止（不是故障）时的标题。
 const String _kTaskStopped = '任务已停止';
 
-/// `message.failure.accountSignedOut`（locale.ts:185）。
+/// `message.failure.accountSignedOut`（locale.ts:200）。
 const String _kFailureAccountSignedOut = '任务已因退出 DeepSeek 登录而停止。';
 
-/// `message.failure.interrupted`（locale.ts:186）。
+/// `message.failure.interrupted`（locale.ts:201）。
 const String _kFailureInterrupted =
     'DSH 进程在本轮完成前退出（例如被强制结束、崩溃或关闭超时），重新启动后本轮已中止。'
     '未完成的工具调用结果未知。';
 
-/// `message.failure.accountSignInRequired`（locale.ts:187）。
+/// `message.failure.accountSignInRequired`（locale.ts:202）。
 const String _kFailureAccountSignInRequired =
     '请先登录 DeepSeek，并确认请求地址支持账号认证。';
 
-/// `message.failure.quota`（locale.ts:188）。
+/// `message.failure.quota`（locale.ts:203）。
 const String _kFailureQuota = '当前请求的额度已用尽';
 
-/// `message.turnError`（locale.ts:189）。
+/// `message.turnError`（locale.ts:204）。
 const String _kTurnError = '本轮运行失败';
 
-/// `message.maxTokens`（locale.ts:190）。
+/// `message.maxTokens`（locale.ts:205）。
 const String _kMaxTokens = '已达到输出 token 上限';
 
-/// `message.maxTokens.hint`（locale.ts:191）。
+/// `message.maxTokens.hint`（locale.ts:206）。
 const String _kMaxTokensHint =
     '回答被截断，已有输出保留在对话中。发送“继续”可让模型接着输出。';
 
@@ -710,6 +711,31 @@ class RetryChain {
   /// 边界关闭（`step/end` 或 `turn/end`）。
   void closeBoundary() => _closed = true;
 
+  /// 本轮是否以 `error` 收尾（原版 rc2 `retry.ts:40-50` 的 `finallyFailed` 只看
+  /// `turn.end?.data.reason.kind === 'error'`，且当前 attempt 属于末个 step）。
+  ///
+  /// 手机端把「轮次 error 收尾」这个事实由 `client.dart` 的 `turn/end` 分支喂进来
+  /// （那里本来就在解 reason），所以这里只存一个布尔。
+  bool _turnFailed = false;
+
+  void markTurnFailed() => _turnFailed = true;
+
+  /// 原版 rc2 `RetryChatData.inFlight`（`chat-nodes.ts:67-70` + `retry.ts:95-107`）：
+  /// 最后一次重试已开始、且它所在的 step 还没关闭 —— 请求在飞，行仍读作「正在重试」。
+  bool get inFlight {
+    final RetryAttempt? last = _attempts.isEmpty ? null : _attempts.last;
+    if (last == null) return false;
+    return last.retryState == 'started' && !_closed;
+  }
+
+  /// 原版 rc2 `RetryChatData.failed`（`retry.ts:40-50`）：最后一次重试已开始，
+  /// 而本轮以 `error` 收尾、且它就是末个 step 的那一次 —— 行按失败态画。
+  bool get failed {
+    final RetryAttempt? last = _attempts.isEmpty ? null : _attempts.last;
+    if (last == null) return false;
+    return _turnFailed && last.retryState == 'started';
+  }
+
   /// 展示用的当前 attempt（原版 buildViewNode 的 current）：
   /// 链末仍是 scheduled 而边界已关 → 该条按 `cancelled` 展示。
   RetryAttempt? get current {
@@ -729,7 +755,7 @@ double _asDouble(Object? v) => v is num ? v.toDouble() : 0;
 // 七、RetryTrace —— 重试过程展示（原版 ModelRetryItem）
 // ============================================================================
 
-/// 重试过程的五个展示态，一一对应 `message.retry.*` 的五条文案（locale.ts:175-182；
+/// 重试过程的五个展示态，一一对应 `message.retry.*` 的五条文案（locale.ts:187-197；
 /// 原版没有第六种重试文案）。
 ///
 /// * [scheduled] / [started] / [cancelled] 是 `retryState` 的三种取值（records.ts:125），
@@ -775,17 +801,58 @@ String retryTraceLabel(RetryTraceState state) {
 int retrySecondsOf(double milliseconds) =>
     math.max(1, (milliseconds / 1000).ceil());
 
-/// `duration.milliseconds` 的值（`{milliseconds}毫秒`，原版 locale.ts:83）。
+/// `duration.milliseconds` 的值（`{milliseconds}毫秒`，原版 locale.ts:84）。
 String formatMilliseconds(int milliseconds) => '$milliseconds毫秒';
 
-/// 状态行文案：`message.retry.status` = `{label}（{retry}/{maximum}） · {seconds}s`
-/// （locale.ts:180；全角括号、中点分隔、秒数后是小写 s，逐字）。
+/// 状态行文案（读屏公告）：`message.retry.status` = `{label}（{retry}/{maximum}） · {seconds}s`
+/// （locale.ts:192；全角括号、中点分隔、秒数后是小写 s，逐字）。
+///
+/// rc2 把这一整串降级成**读屏专用**（`MessageItem.tsx:131,137` 的
+/// `visuallyHidden role="status"`），可见的两段换成 [retryTitleLine] 与
+/// [retryCountdownLine]（`:132-133`）。
 String retryStatusLine({
   required RetryAttempt attempt,
   required RetryTraceState state,
   required int seconds,
 }) =>
     '${retryTraceLabel(state)}（${attempt.retry}/${attempt.maximumLabel}） · ${seconds}s';
+
+/// rc2 重试行标题：`message.retry.title` = `{label}（{retry}/{maximum}）`
+/// （原版 rc2 `ui-chat/src/client/locale.ts:193`，逐字）。
+String retryTitleLine({
+  required RetryAttempt attempt,
+  required RetryTraceState state,
+}) =>
+    '${retryTraceLabel(state)}（${attempt.retry}/${attempt.maximumLabel}）';
+
+/// rc2 重试行折叠摘要位的倒计时：`message.retry.countdown` = `{seconds}s`
+/// （原版 rc2 `locale.ts:194`，逐字）。
+String retryCountdownLine(int seconds) => '${seconds}s';
+
+/// rc2 重试行的标签选择（`MessageItem.tsx:119-128`）：
+///
+///   * `retrying = active || inFlight` —— **延迟倒计时与请求在飞都读作「正在重试」**，
+///     这样两次尝试之间不会闪回「已重试」；
+///   * 否则 cancelled → started → scheduled 三段。
+///
+/// [state] 由 [retryTraceStateOf] 给出（active 优先），[inFlight] / [failed] 来自
+/// `RetryChatData`（`retry.ts:95-107`，见 `RetryChain.inFlight/failed`）。
+RetryTraceState retryRowStateOf({
+  required RetryAttempt attempt,
+  required bool inFlight,
+  required bool failed,
+}) {
+  if (attempt.active || inFlight) return RetryTraceState.active;
+  // 原版没有「failed」这个 label，失败只影响图标与强调色（`:91-94,125`）。
+  switch (attempt.retryState) {
+    case 'cancelled':
+      return RetryTraceState.cancelled;
+    case 'started':
+      return RetryTraceState.started;
+    default:
+      return RetryTraceState.scheduled;
+  }
+}
 
 /// 详情里「失败原因：」的值 —— 与轮末失败行共用同一套五类分流
 /// （原版 `MessageItem.tsx:124` 就是复用 `failureMessage()`），所以这里直接借用
@@ -825,10 +892,18 @@ class RetryTrace extends StatefulWidget {
     super.key,
     required this.attempt,
     this.clock,
+    this.inFlight = false,
+    this.failed = false,
   });
 
   /// 链上当前 attempt（原版 `RetryNodeView` 取的 `data.current`）。
   final RetryAttempt attempt;
+
+  /// 原版 rc2 `RetryChatData.inFlight`：请求在飞、step 未关（`retry.ts:95-107`）。
+  final bool inFlight;
+
+  /// 原版 rc2 `RetryChatData.failed`：最后一次重试 + 本轮 error 收尾（`retry.ts:40-50`）。
+  final bool failed;
 
   /// 时钟注入点，仅为可测试；缺省 `DateTime.now`。
   ///
@@ -911,29 +986,53 @@ class _RetryTraceState extends State<RetryTrace> {
     final DshPalette pal = DshPalette.of(context);
     final ChatMetrics m = ChatMetricsScope.of(context);
     final RetryAttempt a = widget.attempt;
-    final RetryTraceState state = retryTraceStateOf(a);
+    final RetryTraceState state = retryRowStateOf(
+      attempt: a,
+      inFlight: widget.inFlight,
+      failed: widget.failed,
+    );
     final bool active = a.active;
-    // 原版 `seconds = active ? remainingSeconds : scheduledSeconds`（:106）。
+    // 原版 rc2 `:121` 的 `retrying = active || inFlight`：延迟期与请求在飞都读作「正在重试」。
+    final bool retrying = active || widget.inFlight;
+    // 原版 `seconds = active ? remainingSeconds : scheduledSeconds`（rc2 `:129`）。
     final int seconds = active ? _seconds : retrySecondsOf(a.delayMs);
+    final bool reduce = reduceMotionOf(context);
+    // 原版 rc2 `MessageItem.module.css:196-217`：行高不再是 20，而是
+    // `min-height: calc(24px + delta)`、标题 13/24；摘要位沿用同一行高（:230-235）。
     final double size = m.secondarySize(13);
-    final double rowLine = m.secondaryLine(20);
-
-    // `.retryRow`：颜色 label-tertiary、字号次级轴、行高 calc(20px + secondary-delta)。
+    final double rowLine = m.line(24);
     final TextStyle style = DshText.secondary.copyWith(
       color: pal.labelTertiary,
       fontSize: size,
       height: rowLine / size,
     );
+
+    // 读屏公告：整串 status（rc2 `:131,137` 的 visuallyHidden role="status"）。
     final String statusText = retryStatusLine(
       attempt: a,
       state: state,
       seconds: seconds,
     );
+    // 可见的两段：标题「{label}（{attempt}/{max}）」+ 圆点 + 倒计时「{seconds}s」。
+    final String titleText = retryTitleLine(attempt: a, state: state);
+    final String countdownText = retryCountdownLine(seconds);
+
+    Widget decorated(String text) {
+      if (!retrying || reduce) return Text(text, style: style, softWrap: true);
+      return _ShimmerText(
+        text: text,
+        style: style,
+        shimmer: pal.dark ? _kShimmerDark : _kShimmerLight,
+      );
+    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
-        Align(
+        Semantics(
+          liveRegion: true,
+          label: statusText,
+          child: Align(
           alignment: Alignment.centerLeft,
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
@@ -945,15 +1044,38 @@ class _RetryTraceState extends State<RetryTrace> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: <Widget>[
-                  Flexible(
-                    child: active && !reduceMotionOf(context)
-                        ? _ShimmerText(
-                            text: statusText,
-                            style: style,
-                            shimmer: pal.dark ? _kShimmerDark : _kShimmerLight,
-                          )
-                        : Text(statusText, style: style, softWrap: true),
+                  // 图标位：原版是 `DisclosureRow` 的 leading（16px 方框 + 6px 间距）；
+                  // 字形按失败原因分档（rc2 `:68-72` 的 retryIcon）：
+                  // EMPTY_RESPONSE → 警告、failed → 断网、其余 → 在线。
+                  SizedBox(
+                    width: m.size(16),
+                    height: m.size(24),
+                    child: Center(
+                      child: DshIcon(
+                        path: widget.failed || a.failureCode == 'EMPTY_RESPONSE'
+                            ? DshIcons.think
+                            : DshIcons.think,
+                        viewBox: DshIcons.thinkVb,
+                        size: m.size(14),
+                        color: widget.failed
+                            ? (pal.dark ? _kErrorPrimaryDark : _kErrorPrimaryLight)
+                            : pal.labelTertiary,
+                      ),
+                    ),
                   ),
+                  const SizedBox(width: 6),
+                  Flexible(child: decorated(titleText)),
+                  // 2×2 圆点 + 8px（rc2 `.retrySeparator`，MessageItem.module.css:220-228）。
+                  Container(
+                    width: 2,
+                    height: 2,
+                    margin: const EdgeInsets.symmetric(horizontal: 8),
+                    decoration: BoxDecoration(
+                      color: pal.labelCaption,
+                      borderRadius: BorderRadius.circular(1),
+                    ),
+                  ),
+                  Flexible(child: decorated(countdownText)),
                   const SizedBox(width: 7),
                   // `.retrySummary::after`：6×6、border-right/bottom 1.5px currentcolor、
                   // 关闭态 rotate(-45deg)、展开态 rotate(45deg)、margin-right: 2px。
@@ -977,6 +1099,7 @@ class _RetryTraceState extends State<RetryTrace> {
               ),
             ),
           ),
+        ),
         ),
         if (_open) _details(pal, m, a),
       ],

@@ -42,6 +42,7 @@ Widget _host({
   required List<ModelOption> models,
   String? selected,
   String? failureText,
+  List<String> groupFailures = const <String>[],
   VoidCallback? onRetry,
   ValueChanged<ModelOption>? onChanged,
   double width = 420,
@@ -66,6 +67,7 @@ Widget _host({
                 reasoningChoices: const <String>['none'],
                 running: false,
                 modelsFailure: failureText,
+                groupFailures: groupFailures,
                 onReloadModels: onRetry,
                 onSelectModel: onChanged,
               ),
@@ -194,6 +196,46 @@ void main() {
       await tester.pumpAndSettle();
       await _openMenu(tester);
       expect(find.text('暂无可用模型'), findsOneWidget);
+    });
+  });
+
+  group('逐分组失败条（ModelSelect.tsx:624-629）', () {
+    testWidgets('分组失败自带一行一重试；目录整体可用时列表照常', (WidgetTester tester) async {
+      int retries = 0;
+      await tester.pumpWidget(_host(
+        models: _catalog(count: 2),
+        groupFailures: <String>[
+          modelGroupLoadFailureText(name: 'Broken', message: 'boom'),
+          modelGroupLoadFailureText(name: 'DeepSeek 账号', message: 'no models'),
+        ],
+        onRetry: () => retries++,
+      ));
+      await tester.pumpAndSettle();
+      await _openMenu(tester);
+      expect(find.text('Broken 加载失败：boom'), findsOneWidget);
+      expect(find.text('DeepSeek 账号 加载失败：no models'), findsOneWidget);
+      // 每条失败行都带自己的「重试」（原版 :627 在 map 里每行一个按钮）。
+      expect(find.text('重试'), findsNWidgets(2));
+      await tester.tap(find.text('重试').first);
+      await tester.pumpAndSettle();
+      expect(retries, 1);
+    });
+
+    testWidgets('只有分组失败、模型为空时触发器仍在', (WidgetTester tester) async {
+      await tester.pumpWidget(_host(
+        models: const <ModelOption>[],
+        groupFailures: <String>[
+          modelGroupLoadFailureText(name: 'p', message: 'x'),
+        ],
+      ));
+      await tester.pumpAndSettle();
+      expect(
+        find.byWidgetPredicate(
+          (Widget w) => w is DshIcon && w.path == DshIcons.dataIcon,
+        ),
+        findsWidgets,
+        reason: '有分组失败时不能整块消失（原版只在 records 为空且不是 error 时不挂）',
+      );
     });
   });
 

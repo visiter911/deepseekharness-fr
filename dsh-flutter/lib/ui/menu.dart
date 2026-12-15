@@ -43,6 +43,7 @@ class DshMenuPanel extends StatelessWidget {
     this.minWidth = 144,
     this.maxWidth = 360,
     this.maxHeight,
+    this.scrollable = true,
   });
 
   final DshPalette pal;
@@ -50,6 +51,10 @@ class DshMenuPanel extends StatelessWidget {
   final double minWidth;
   final double maxWidth;
   final double? maxHeight;
+
+  /// 外层是否自带滚动（原版只有 `.scrollable .viewport` 才 overflow-y:auto）。
+  /// 菜单内搜索时行区自己滚动，这里传 false，避免两个滚动视图嵌套。
+  final bool scrollable;
 
   @override
   Widget build(BuildContext context) {
@@ -77,7 +82,10 @@ class DshMenuPanel extends StatelessWidget {
           const BoxShadow(color: Color(0x0D000000), blurRadius: 20),
         ],
       ),
-      child: SingleChildScrollView(child: child),
+      // 原版 `.scrollable .viewport` 只给「视口」限高滚动；菜单有搜索框时，
+      // 滚动区是行区（见 `_menuRows` 的 ConstrainedBox + SingleChildScrollView），
+      // 外层再套一个无约束的滚动视图会让触屏滚动落空。
+      child: scrollable ? SingleChildScrollView(child: child) : child,
     );
   }
 }
@@ -211,6 +219,7 @@ class DshMenuAnchor extends StatelessWidget {
     this.minWidth = 144,
     this.maxWidth = 360,
     this.maxHeight,
+    this.search,
   });
 
   final DshPalette pal;
@@ -222,6 +231,113 @@ class DshMenuAnchor extends StatelessWidget {
   final double minWidth;
   final double maxWidth;
   final double? maxHeight;
+
+  /// 菜单内搜索（原版 `Menu.search`，tsx:208-235 的 prop）。缺省 = 不带搜索框。
+  final DshMenuSearch? search;
+
+  /// 菜单行区：按搜索词过滤后的行 + 空态提示。
+  ///
+  /// 原版由调用方持有 `search.value` 并自行过滤（README「调用方负责筛选菜单项」）；
+  /// [DshMenuSearch.filter] 给出同一过滤的默认实现，避免每个菜单各写一份。
+  Widget _menuRows() {
+    final DshMenuSearch? search = this.search;
+    final List<DshMenuEntry> rows =
+        search == null ? items : items.where((it) => search.matches(it)).toList();
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // 原版 TSX:656：无结果时在行区上方画「没有匹配项」。
+        if (search != null && rows.isEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            child: Text(
+              search.emptyMessage,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                height: 18 / 12,
+                color: pal.labelTertiary,
+              ),
+            ),
+          ),
+        // 原版 TSX:596：maxVisibleRows 把行区限高在 N 行、超出滚动。
+        ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: _visibleRowsHeight(),
+          ),
+          child: SingleChildScrollView(
+            // 行区是独立滚动层（原版 `.viewport` 自己的 overflow），
+            // 不接管页面的 PrimaryScrollController。
+            primary: false,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                for (final it in rows) ...[
+                  if (it.dividerBefore)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      child: Container(height: 0.5, color: pal.borderL1),
+                    ),
+                  DshMenuItem(
+                    pal: pal,
+                    label: it.label,
+                    description: it.description,
+                    selected: it.selected,
+                    onTap: it.onTap,
+                    iconPath: it.iconPath,
+                    iconViewBox: it.iconViewBox,
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 原版「输入框内按 Enter 激活滚动区里第一个可用结果」。
+  ///
+  /// 先失焦让输入法收起，再执行该行的 onTap；没有可见行时什么都不做。
+  void _activateFirstRow() {
+    final DshMenuSearch? search = this.search;
+    if (search == null) return;
+    final DshMenuEntry? first =
+        items.where((DshMenuEntry it) => search.matches(it)).firstOrNull;
+    if (first == null) return;
+    search.focusNode?.unfocus();
+    first.onTap();
+  }
+
+  /// 行区最大高度：原版 `--dsh-menu-visible-rows × --dsh-menu-row-height`
+  /// （Menu.module.css 的 `max-height: calc(...)`），行高即 [DshMenuStyle.rowMinHeight]。
+  double _visibleRowsHeight() {
+    // 原版 maxVisibleRows 是行数（int），与行高相乘得到像素上限。
+    final int? rows = search?.maxVisibleRows;
+    if (rows == null) return maxHeight ?? double.infinity;
+    final double capped = rows * DshMenuStyle.rowMinHeight;
+    if (maxHeight == null) return capped;
+    return capped < maxHeight! ? capped : maxHeight!;
+  }
+
+  /// 打开时把焦点移进搜索框（原版 TSX:388-396 的 effect）。
+  ///
+  /// 原版只在 `open && positioned && exiting === undefined && hasSearch` 时聚焦；
+  /// Flutter 的 [MenuAnchor] 由 controller 表达同一状态，这里用 post-frame 回调在
+  /// 面板挂载后执行一次，二次进入（已聚焦）不重复请求。
+  void _focusSearchOnOpen(BuildContext context, MenuController controller) {
+    if (search == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!context.mounted) return;
+      if (!controller.isOpen) return;
+      final FocusNode? node = search!.focusNode;
+      if (node == null || node.hasFocus) return;
+      node.requestFocus();
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -244,31 +360,27 @@ class DshMenuAnchor extends StatelessWidget {
           minWidth: minWidth,
           maxWidth: maxWidth,
           maxHeight: maxHeight,
+          // 有搜索框时滚动的只有行区（原版 `.viewport { overflow-y:auto }`）。
+          scrollable: search == null,
+          // 原版 TSX:647-660：有 search 时先画 SearchField，再画行区。
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              for (final it in items) ...[
-                if (it.dividerBefore)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 4),
-                    child: Container(height: 0.5, color: pal.borderL1),
-                  ),
-                DshMenuItem(
+              if (search != null)
+                DshMenuSearchField(
                   pal: pal,
-                  label: it.label,
-                  description: it.description,
-                  selected: it.selected,
-                  onTap: it.onTap,
-                  iconPath: it.iconPath,
-                  iconViewBox: it.iconViewBox,
+                  search: search!,
+                  onSubmit: _activateFirstRow,
                 ),
-              ],
+              _menuRows(),
             ],
           ),
         ),
       ],
       builder: (context, controller, _) {
+        // 原版 TSX:386-396：菜单打开且有搜索框时把焦点移进搜索框。
+        _focusSearchOnOpen(context, controller);
         return GestureDetector(
           onTap: () {
             // 原版触发器再点一次是收起。
@@ -319,4 +431,184 @@ class DshMenuEntry {
 
   /// 在这一行上方画分隔线。
   final bool dividerBefore;
+}
+
+/// 菜单内搜索的数据（原版 `Menu.search` 的 prop 形状，Menu.tsx:220-235）。
+class DshMenuSearch {
+  const DshMenuSearch({
+    required this.value,
+    required this.onChange,
+    required this.label,
+    this.clearLabel,
+    this.emptyMessage = '没有匹配项',
+    this.maxVisibleRows,
+    this.focusNode,
+  });
+
+  /// 当前输入值（调用方持有）。
+  final String value;
+
+  /// 输入变化回调（原版 `onChange(value)`）。
+  final ValueChanged<String> onChange;
+
+  /// 本地化搜索标签（原版 `label`，同时作 placeholder 与 aria-label）。
+  final String label;
+
+  /// 清除键的本地化标签；null = 不出清除键（原版 `clearLabel`）。
+  final String? clearLabel;
+
+  /// 无结果时的提示（原版 `emptyMessage`）。
+  final String emptyMessage;
+
+  /// 行区最多可见行数（原版 `maxVisibleRows`）；null = 不限。
+  final int? maxVisibleRows;
+
+  /// 搜索框焦点节点；传入后菜单打开时会聚焦它（原版 TSX:388-396）。
+  final FocusNode? focusNode;
+
+  /// 这一行是否匹配当前搜索词：标签与说明都参与（大小写不敏感）。
+  ///
+  /// 原版把过滤交给调用方；这里给出默认实现，调用方仍可通过 [DshMenuAnchor.items]
+  /// 预过滤结果，或直接用 [matches]。
+  bool matches(DshMenuEntry entry) {
+    final String query = value.trim().toLowerCase();
+    if (query.isEmpty) return true;
+    if (entry.label.toLowerCase().contains(query)) return true;
+    final String? description = entry.description;
+    return description != null && description.toLowerCase().contains(query);
+  }
+}
+
+/// 菜单顶部固定的搜索框（原版 `SearchField`，SearchField.tsx:12-40，
+/// 尺寸见 SearchField.module.css：高度 = 行高 + 3px + 0.5px，底部 0.5px 分隔线）。
+class DshMenuSearchField extends StatefulWidget {
+  const DshMenuSearchField({
+    super.key,
+    required this.pal,
+    required this.search,
+    this.onSubmit,
+  });
+
+  final DshPalette pal;
+  final DshMenuSearch search;
+
+  /// 输入框里按 Enter：原版是「激活滚动区首个可用结果」（README 的 Menu.search 段）。
+  final VoidCallback? onSubmit;
+
+  @override
+  State<DshMenuSearchField> createState() => _DshMenuSearchFieldState();
+}
+
+class _DshMenuSearchFieldState extends State<DshMenuSearchField> {
+  late final TextEditingController _controller =
+      TextEditingController(text: widget.search.value);
+
+  @override
+  void didUpdateWidget(DshMenuSearchField oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final String next = widget.search.value;
+    if (_controller.text != next) {
+      // 受控输入框：调用方改了值（例如清除键）时把文本同步过去。
+      _controller.value = TextEditingValue(
+        text: next,
+        selection: TextSelection.collapsed(offset: next.length),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final DshPalette pal = widget.pal;
+    final DshMenuSearch search = widget.search;
+    // CSS：height: calc(var(--dsh-search-field-height, 32px) + 3px + 0.5px)，
+    // 菜单内 `--dsh-search-field-height` 取行高 34。
+    const double fieldHeight = 34;
+    return Container(
+      height: fieldHeight + 3 + 0.5,
+      padding: const EdgeInsets.only(left: 8, right: 8, bottom: 3),
+      decoration: BoxDecoration(
+        border: Border(
+          bottom: BorderSide(color: pal.borderL2, width: 0.5),
+        ),
+      ),
+      child: Row(
+        children: [
+          // 前置放大镜 14px（CSS `.leading { width: 14px }`）。
+          SizedBox(
+            width: 14,
+            height: 14,
+            child: Center(
+              child: DshIcon(
+                path: DshIcons.search,
+                viewBox: DshIcons.searchVb,
+                size: 14,
+                color: pal.labelTertiary,
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: TextField(
+              focusNode: search.focusNode,
+              controller: _controller,
+              // 原版 `@media (pointer: coarse) { .input { font-size: 16px } }`：
+              // 触屏防缩放；桌面档 13/20。
+              style: TextStyle(
+                fontSize: 13,
+                height: 20 / 13,
+                color: pal.labelPrimary,
+              ),
+              decoration: InputDecoration.collapsed(
+                hintText: search.label,
+                hintStyle: TextStyle(
+                  fontSize: 13,
+                  height: 20 / 13,
+                  color: pal.labelTertiary,
+                ),
+              ),
+              onChanged: search.onChange,
+              onSubmitted: (_) => widget.onSubmit?.call(),
+            ),
+          ),
+          if (search.clearLabel != null) ...<Widget>[
+            const SizedBox(width: 6),
+            // CSS `.clear { width: 24px; height: 24px }`。
+            SizedBox(
+              width: 24,
+              height: 24,
+              child: Semantics(
+                button: true,
+                label: search.clearLabel,
+                child: Tooltip(
+                  message: search.clearLabel!,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: () {
+                      // 原版 clearSearch：先清空、再把焦点还给搜索框（TSX:601-604）。
+                      search.onChange('');
+                      search.focusNode?.requestFocus();
+                    },
+                    child: Center(
+                      child: DshIcon(
+                        path: DshIcons.close,
+                        viewBox: DshIcons.closeVb,
+                        size: 12,
+                        color: pal.labelSecondary,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
 }

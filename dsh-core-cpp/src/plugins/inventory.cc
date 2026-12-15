@@ -39,7 +39,8 @@ const std::vector<CatalogRow>& Catalog() {
        "@deepseek-ai/dsh-client-ui-model-selection",
        "模型选择",
        "模型目录与当前模型切换",
-       {"session/modelCatalog", "session/selectModel", "models/fetch"}},
+       {"models/catalog", "models/initializeDefaultModel", "session/modelCatalog",
+        "session/selectModel", "models/fetch"}},  // rc2：目录移到 models 命名空间，旧名保留
       {"workspace-controller",
        "@deepseek-ai/dsh-api-workspace-controller",
        "工作区",

@@ -24,7 +24,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const SHIM_DIR = path.join(__dirname, '..');
-const CLIENT_DIR = path.join('G:', 'deepseekharness_promote', 'deepseek-harness', 'packages', 'client');
+const CLIENT_DIR = path.join(__dirname, '..', '..', '..', '..', '..', 'deepseek-harness', 'packages', 'client');
 
 /// 与 QuickJS 宿主一致的内嵌顺序（见 shims/embed_shims.cmake）。
 const ORDER = [

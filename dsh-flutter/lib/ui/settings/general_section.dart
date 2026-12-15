@@ -9,6 +9,7 @@ import '../../main.dart';
 import 'developer_tools_row.dart';
 import 'font_settings_group.dart';
 import 'settings_rows.dart';
+import 'settings_group_card.dart';
 import 'session_log_section.dart';
 import 'settings_data.dart';
 
@@ -68,7 +69,7 @@ class _GeneralSectionState extends State<GeneralSection> {
   /// settings/describe 顶层的 writable（与 ShellSection 同一口径）。
   ///
   /// 原版只读部署下每一颗控件都 disabled（dsh-client-ui-settings-models/src/client/
-  /// locales.ts:215 的 readOnly 就是这层语义）。describe 没回该字段时按 true 读——
+  /// locales.ts:216 的 readOnly 就是这层语义）。describe 没回该字段时按 true 读——
   /// 内核在 settings/endpoints.cc:193 恒发 true，缺省 false 会把整页误判成只读。
   bool get _writable => _data.viewOf('settings').containsKey('writable')
       ? _data.boolOf('settings', 'writable', true)
@@ -125,16 +126,61 @@ class _GeneralSectionState extends State<GeneralSection> {
         ),
       );
     }
+    // 原版 rc2 的通用设置 = 分组卡片：`GeneralSection.tsx:28-36` 按
+    // `settings.general.group` 的 order 画「组标题 + 卡片」，空组整组不画。
     return ListView(
-      padding: EdgeInsets.zero,
-      children: _rows(pal),
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      children: _groups(pal),
     );
   }
 
-  List<Widget> _rows(DshPalette pal) {
+  /// 一行的归属组（原版 rc2 的分组注册表，以下几处是本批核过的注册点）：
+  ///  `ui-action-cards/src/client/mount.ts:60`   → display / order 13（本移植无该行）
+  ///  `ui-chat/src/client/apply.ts:202`          → display / order 30 `performance-usage`
+  ///  `ui-chat/src/client/apply.ts:213`          → display / order 12 `transcript-view`
+  ///  `ui-settings-general/src/client/index.ts:89` → display / order 15 `developer-tools`
+  ///  `packages/client/locale/src/client/index.ts:621` → 旧 `settings.general.item`（默认组）/ order 0
+  ///  `ui-conversation/src/client/apply.ts:198`  → interaction / order 0 `composer-enter`
+  ///  `ui-chat/src/client/apply.ts:175`          → interaction / order 10 `link-opening`（本移植无该行）
+  ///  `ui-shortcuts/src/client/index.ts:42`      → interaction / order 20 `shortcuts`（本移植无该行）
+  ///  `ui-settings-session-log/src/client/index.ts:37` → data / order 90
+  ///  `ui-settings-general/src/client/index.ts:107` → updates / order 101 `current-version`
+  ///
+  /// 原版「常规」组渲染的是旧 `settings.general.item` 插槽（rc2 的
+  /// `GeneralSection.tsx:14-19` 只有这一个插槽；组/组内插槽体系不在本批的
+  /// 核验源里，那份 `settings.general.group*` 声明在本仓 `deepseek-harness`
+  /// 里搜不到）。本移植没有 slot 运行时，所以按同一归属把行直接排进对应组。
+  List<Widget> _groups(DshPalette pal) {
+    final List<Widget> generalRows = _generalRows(pal);
+    final List<Widget> displayRows = _displayRows(pal);
+    final List<Widget> interactionRows = _interactionRows(pal);
+    // 「通知」组在 rc2 里没有任何内置注册者（组仍注册，但没有行），
+    // 因此按 `.group:has(…:empty)` 的同一判据整组不画——不补一个空卡。
+    final List<Widget> dataRows = _dataRows(pal);
+    final List<Widget> updatesRows = _updatesRows(pal);
+
+    final List<Widget> cards = <Widget>[];
+    for (final (String title, List<Widget> rows) in <(String, List<Widget>)>[
+      (SettingsGeneralCopy.general, generalRows),
+      (SettingsGeneralCopy.display, displayRows),
+      (SettingsGeneralCopy.interaction, interactionRows),
+      (SettingsGeneralCopy.notifications, const <Widget>[]),
+      (SettingsGeneralCopy.data, dataRows),
+      (SettingsGeneralCopy.updates, updatesRows),
+    ]) {
+      if (rows.isEmpty) continue;
+      if (cards.isNotEmpty) cards.add(const SizedBox(height: 28));
+      cards.add(SettingsGroupCard(pal: pal, title: title, children: rows));
+    }
+    return cards;
+  }
+
+  /// 「常规」组（原版 `GeneralGroup` → 旧 `settings.general.item`）。
+  List<Widget> _generalRows(DshPalette pal) {
     final rows = <Widget>[];
 
-    // ---- 权限（order -20）----
+    // ---- 权限（原版 rc2 的权限行不属于「常规」组：组归属未在本次核验清单里，
+    //      按 addendum 记为「常规」组内的首个可选行，排在最前）----
     if (_data.hasNs('permission')) {
       rows.add(SettingsRow(
         pal: pal,
@@ -154,7 +200,9 @@ class _GeneralSectionState extends State<GeneralSection> {
       ));
     }
 
-    // ---- 语言（order 0）----
+    // ---- 语言行（原版 rc2 里由 packages/client/locale/src/client/index.ts:621
+    // 注册进旧 `settings.general.item`，归属默认组「常规」，order 0）。
+    // 本内核没有 language namespace 时整行不画（原版 whileServed 同口径）。
     if (_data.hasNs('language')) {
       rows.add(SettingsRow(
         pal: pal,
@@ -178,7 +226,15 @@ class _GeneralSectionState extends State<GeneralSection> {
       ));
     }
 
-    // ---- 外观（order 10）：三宫格，撑满整行 ----
+    return rows;
+  }
+
+  /// 「会话偏好」组（原版 `DisplayGroup`，`GeneralGroup.tsx:18`）：
+  /// 外观 / 字号 / 工作步骤展示 / 显示代码工作视图，按各插件注册的 order 排。
+  List<Widget> _displayRows(DshPalette pal) {
+    final rows = <Widget>[];
+
+    // ---- 外观（ui-theme，order 10）：三宫格，撑满整行 ----
     rows.add(SettingsRow(
       pal: pal,
       title: '外观',
@@ -249,7 +305,19 @@ class _GeneralSectionState extends State<GeneralSection> {
       onChanged: (_) {},
     ));
 
-    // ---- 繁忙时的发送行为（order 20）----
+    // 同属 display 组、order 30 的「性能与用量」在 [_displayTailRows] 里；
+    // 两段拼在一起才是原版这一组的完整顺序（12 → 15 → 30）。
+    rows.addAll(_displayTailRows(pal));
+    return rows;
+  }
+
+  /// 「交互与快捷键」组（原版 `InteractionGroup`，`GeneralGroup.tsx:26`）：
+  /// 繁忙时的发送行为（ui-conversation order 0；rc2 另有 link-opening 10 与
+  /// shortcuts 20 两行，本移植没有对应实现，故本组只有一行）。
+  List<Widget> _interactionRows(DshPalette pal) {
+    final rows = <Widget>[];
+
+    // ---- 繁忙时的发送行为（ui-conversation order 0）----
     if (_data.hasNs('ui-conversation')) {
       rows.add(SettingsRow(
         pal: pal,
@@ -268,7 +336,16 @@ class _GeneralSectionState extends State<GeneralSection> {
       ));
     }
 
-    // ---- 性能与用量（order 30）----
+    return rows;
+  }
+
+  /// 「会话偏好」组续（order 30 的性能与用量也是 display 组的一行，见
+  /// `ui-chat/src/client/apply.ts:202`）——它必须排在 [[_displayRows]] 里，
+  /// 不能被拆到别的组，所以这里用一个独立方法把两处拼回去。
+  List<Widget> _displayTailRows(DshPalette pal) {
+    final rows = <Widget>[];
+
+    // ---- 性能与用量（ui-chat order 30）----
     if (_data.hasNs('ui-chat')) {
       rows.add(SettingsRow(
         pal: pal,
@@ -287,7 +364,15 @@ class _GeneralSectionState extends State<GeneralSection> {
       ));
     }
 
-    // ---- 会话日志上传（原版 order 90，见 settings-session-log/src/client/index.ts:25-41）----
+    return rows;
+  }
+
+  /// 「数据管理」组（原版 `DataGroup`，`GeneralGroup.tsx:28`）：
+  /// 只有会话日志上传一行（ui-settings-session-log order 90）。
+  List<Widget> _dataRows(DshPalette pal) {
+    final rows = <Widget>[];
+
+    // ---- 会话日志上传（原版 data 组 order 90，见 settings-session-log/src/client/index.ts:25-41）----
     //
     // 原版这一行编译在 configForms.whileServed(['session-log-deepseek']) 上：
     // 宿主没服务该 namespace 时**整行不画**（client/index.ts:36）。
@@ -298,7 +383,7 @@ class _GeneralSectionState extends State<GeneralSection> {
       pal: pal,
       client: widget.client,
       // 原版把结局弹在 shell.overlay 的 Toast 上；本仓没有那层浮层，
-      // 用 SnackBar 承接同语义（文案由 sessionLogNoticeText 给，逐字照 locales.ts:5-7）。
+      // 用 SnackBar 承接同语义（文案由 sessionLogNoticeText 给，逐字照 locales.ts:13-14）。
       onNotice: (notice) {
         final messenger = ScaffoldMessenger.maybeOf(context);
         if (messenger != null) {
@@ -309,7 +394,16 @@ class _GeneralSectionState extends State<GeneralSection> {
       },
     ));
 
-    // ---- 当前版本（order 100）：纯文本行 ----
+    return rows;
+  }
+
+  /// 「版本与更新」组（原版 `UpdatesGroup`，`GeneralGroup.tsx:36`）：
+  /// 当前版本一行（ui-settings-general order 101，`client/index.ts:107`；
+  /// rc2 另有 order 100 的桌面更新渠道行，仅桌面，本移植不接）。
+  List<Widget> _updatesRows(DshPalette pal) {
+    final rows = <Widget>[];
+
+    // ---- 当前版本（updates 组 order 101）：纯文本行 ----
     final String? version = _appVersion;
     if (version != null) {
       rows.add(SettingsRow(

@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../dsh/theme.dart';
 import '../dsh/trajectory.dart';
 import 'chat_metrics.dart';
+import 'markdown_math.dart';
 import 'trajectory_extra.dart';
 import 'trajectory_timeline.dart';
 import 'trajectory_toolbar.dart';
@@ -1298,6 +1299,12 @@ class _TrajectoryInspectorState extends State<_TrajectoryInspector> {
     return MarkdownBody(
       data: text.isEmpty ? TrajText.recordNoContent : text,
       selectable: true,
+      // rc2 数学公式：轨迹详情里的正文同样按原版语法识别与排版。
+      inlineSyntaxes: const MarkdownMathSyntax().inlineSyntaxes,
+      blockSyntaxes: const MarkdownMathSyntax().blockSyntaxes,
+      builders: mathBuilders(
+        DshMathTheme(color: pal.labelPrimary, inlineFontSize: 13, displayFontSize: 15),
+      ),
       styleSheet: MarkdownStyleSheet(
         p: body,
         pPadding: EdgeInsets.zero,

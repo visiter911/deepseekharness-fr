@@ -132,9 +132,15 @@ bool SessionHeaderFromJson(const Json& value, SessionHeader* out) {
   if (!ReadOptionalString(value, "agentPreset", &header.agent_preset, nullptr)) return false;
   bool has_origin = false;
   if (!ReadOptionalString(value, "origin", &header.origin, &has_origin)) return false;
-  // 原版 format.ts:181-182：origin 存在时取值只能是 "subagent"，别的值判非法
-  // （不是「当没写」，原版就是拒绝这份 header）。
-  if (has_origin && header.origin != "subagent") return false;
+  // 原版 rc2 dsh-session/src/validation.ts:46-48：origin 存在时取值只能是
+  // "subagent" / "side" / "rewind"，别的值判非法（不是「当没写」，原版就是
+  // 拒绝这份 header）。rc2 types.ts:131-139 的 SessionOrigin 三值说明：
+  //   subagent = 子智能体子级；side = 由另一会话分出的侧会话；
+  //   rewind = 撤回消息后顶替源会话的子级（它在侧栏里当普通会话列出与使用）。
+  if (has_origin && header.origin != "subagent" && header.origin != "side" &&
+      header.origin != "rewind") {
+    return false;
+  }
 
   *out = std::move(header);
   return true;

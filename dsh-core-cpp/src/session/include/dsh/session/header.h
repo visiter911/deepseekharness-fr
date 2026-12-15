@@ -54,8 +54,12 @@ struct SessionHeader {
   /// 是否含 fork 继承的事件前缀（原版 :113-117）。精确前缀长度不在 header 里，
   /// 而在最后一条带标记的 session/end-seed 事件上（format.ts:79-82）。
   bool is_seeded = false;
-  /// 只有 subagent 子级写，取值只能是 "subagent"（原版 :118-122；读侧校验见
-  /// format.ts:181-182）。空串 = 省略（顶层会话）。
+  /// 由另一会话产生的会话分类，取值只能是 "subagent" / "side" / "rewind"
+  /// （原版 rc2 types.ts:131-139 的 SessionOrigin；读侧校验见 validation.ts:46-48）。
+  ///   * subagent —— 子智能体子级（0.2.2 时代只有这一种）；
+  ///   * side     —— 从另一会话分出的侧会话（不进侧栏列表，list.ts:181-183）；
+  ///   * rewind   —— 撤回消息后顶替源会话的子级（在侧栏按普通会话列出）。
+  /// 空串 = 省略（普通会话）。
   std::string origin;
   /// 委派深度：顶层 0，子级 = 父 depth + 1（原版 :123-128）。
   ///
@@ -88,7 +92,8 @@ bool LooksLikeSessionHeader(const Json& value);
 /// 校验并解析一条 header 行（形状校验照 format.ts:159-186 的 isHeaderLine）。
 ///
 /// required 键必须齐全；type 必须等于 "session"；createdAt / delegationDepth 必须是
-/// 非负整数；isSeeded 必须是 bool；origin 存在时必须是 "subagent"。
+/// 非负整数；isSeeded 必须是 bool；origin 存在时必须是 "subagent" / "side" /
+/// "rewind" 之一（rc2 validation.ts:46-48）。
 ///
 /// **读侧有意放宽的两处**（写清楚，免得后来人以为是漏了）：
 ///   1. 不校验 cwd 是否绝对路径。原版 format.ts:175-177 用 isAbsolute 强校验；本内核

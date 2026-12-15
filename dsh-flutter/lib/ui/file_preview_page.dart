@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
@@ -10,6 +11,7 @@ import '../dsh/w4_document_preview.dart';
 import 'markdown_preview.dart';
 import 'pdf_preview.dart';
 import 'w4_widgets.dart';
+import 'w6_source_search.dart';
 
 /// Markdown 查看器在本页的注册 id。
 ///
@@ -388,6 +390,83 @@ class _PlainTextBodyState extends State<_PlainTextBody>
   /// 不再重放（`TextPreview.tsx:160-183`），重挂载只恢复滚动位置、不再画带。
   bool _pendingReveal = true;
 
+  // ---- 「在文件中查找」（B-33）+ 复制（B-34）----
+  //
+  // 原版是 CodeMirror 的搜索面板（`source/editor.ts` 的 `search({ top: true })`
+  // 与 `SourceBody.module.css` 的 `.cm-panels-top`：浮在右上角、宽 400/屏宽-32、
+  // r-lg、bg-layer-1）。这里用同一组开关 + 浮层，命中用 [SelectableText] 的
+  // [TextSpan] 高亮纸实现（原版 `.cm-searchMatch` 用 selection 底色）。
+
+  /// 浮层是否打开。
+  bool _findOpen = false;
+
+  final TextEditingController _findQuery = TextEditingController();
+
+  bool _matchCase = false;
+  bool _wholeWord = false;
+  bool _regexp = false;
+
+  /// 当前那一处（0 起）；命中表变了就回到第一处。
+  int _currentMatch = 0;
+
+  /// 复制结果的短提示（已复制 / 复制失败），1 秒后清（原版 `source-preview.tsx:52-56`）。
+  String? _copyNotice;
+  Timer? _copyTimer;
+
+  W6FindQuery get _find => W6FindQuery(
+        text: widget.text,
+        query: _findQuery.text,
+        matchCase: _matchCase,
+        wholeWord: _wholeWord,
+        regexp: _regexp,
+      );
+
+  List<({int start, int end})> get _matches => _find.matches();
+
+  void _toggleFind() {
+    setState(() => _findOpen = !_findOpen);
+  }
+
+  /// 换到下一处 / 上一处（原版 Enter / Shift+Enter 且首尾环绕）。
+  void _step(int delta) {
+    final List<({int start, int end})> all = _matches;
+    if (all.isEmpty) return;
+    setState(() {
+      _currentMatch = (_currentMatch + delta) % all.length;
+      if (_currentMatch < 0) _currentMatch += all.length;
+    });
+    _revealMatch(all[_currentMatch]);
+  }
+
+  /// 把当前命中滚到可见处（粗口径：按命中起始行滚动，同 `scrollToLine`）。
+  void _revealMatch(({int start, int end}) match) {
+    if (!_scroll.hasClients) return;
+    final TextPainter painter = TextPainter(
+      text: TextSpan(
+        text: widget.text.substring(0, match.start),
+        style: const TextStyle(fontFamily: DshFonts.code, fontSize: _fontSize),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout(maxWidth: math.max(1, _scroll.position.viewportDimension - _inset * 2));
+    final double top = painter.getOffsetForCaret(
+      TextPosition(offset: widget.text.substring(0, match.start).length),
+      Rect.zero,
+    ).dy;
+    painter.dispose();
+    final double target = math.max(0, math.min(_scroll.position.maxScrollExtent, top));
+    _scroll.animateTo(target, duration: const Duration(milliseconds: 160), curve: Curves.easeOut);
+  }
+
+  Future<void> _copy() async {
+    final bool ok = await w6CopyText(widget.text);
+    if (!mounted) return;
+    setState(() => _copyNotice = ok ? W6SourceCopy.copied : W6SourceCopy.copyFailed);
+    _copyTimer?.cancel();
+    _copyTimer = Timer(const Duration(seconds: 1), () {
+      if (mounted) setState(() => _copyNotice = null);
+    });
+  }
+
   /// 正文每一行首个字符的下标（1 起算的行号 → 下标 `_lineStarts[line - 1]`）。
   /// 原版 `linesOf(page)` 就是把一页按 `\n` 拆成行（`lines.ts:12-14`）。
   late final List<int> _lineStarts = _lineStartOffsets(widget.text);
@@ -511,7 +590,7 @@ class _PlainTextBodyState extends State<_PlainTextBody>
         // （`.body`，`position: relative`）的绝对定位子元素，坐标取该行的
         // `offsetTop`（内容坐标），所以它跟着正文一起滚（`lines.ts:70-72`）；
         // 宽度取 `body.scrollWidth` 的整条（同文件 :72），即整行到底。
-        return SingleChildScrollView(
+        final Widget scroller = SingleChildScrollView(
           controller: _scroll,
           child: Padding(
             padding: const EdgeInsets.all(_inset),
@@ -519,9 +598,16 @@ class _PlainTextBodyState extends State<_PlainTextBody>
               children: [
                 // `.line` 的 `padding: 0 10px`（TextPreview.module.css:130-132）
                 // 落在每一行上；这里行宽 = 整条，与带子同宽，左对齐。
+                // 搜索命中时改用 [TextSpan] 着色（原版 `.cm-searchMatch` 用选区底色，
+                // 当前那处再用 `state-business-primary` 描边）。
                 SizedBox(
                   width: double.infinity,
-                  child: SelectableText(widget.text, style: style),
+                  child: SelectableText.rich(
+                    TextSpan(
+                      style: style,
+                      children: _matchSpans(pal, style),
+                    ),
+                  ),
                 ),
                 if (bandValid && _markHeight != null)
                   Positioned(
@@ -549,7 +635,216 @@ class _PlainTextBodyState extends State<_PlainTextBody>
             ),
           ),
         );
+        // 正文外层：正文 + 右上角浮层（查找面板 + 通知条）+ 顶部工具条上的两颗按钮。
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            _sourceToolbar(pal),
+            Expanded(
+              child: Stack(
+                children: <Widget>[
+                  Positioned.fill(child: scroller),
+                  if (_findOpen)
+                    Positioned(top: 8, right: 16, child: _findPanel(pal)),
+                  if (_copyNotice != null || (_matches.length > W6FindQuery.selectionLimit))
+                    Positioned(
+                      top: _findOpen ? 200 : 8,
+                      left: 16,
+                      right: 16,
+                      child: _notices(pal),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        );
       },
+    );
+  }
+
+  /// 命中着色：非命中段原样、命中段用选区底色、当前那一处再加深。
+  List<InlineSpan> _matchSpans(DshPalette pal, TextStyle style) {
+    final List<({int start, int end})> all = _matches;
+    if (all.isEmpty) return <InlineSpan>[TextSpan(text: widget.text, style: style)];
+    final List<InlineSpan> spans = <InlineSpan>[];
+    int at = 0;
+    for (int i = 0; i < all.length; i++) {
+      final ({int start, int end}) m = all[i];
+      if (m.start > at) {
+        spans.add(TextSpan(text: widget.text.substring(at, m.start)));
+      }
+      final bool current = i == _currentMatch;
+      spans.add(TextSpan(
+        text: widget.text.substring(m.start, m.end),
+        style: TextStyle(
+          // 原版 `.cm-searchMatch` 用 `--dsw-alias-bg-document-selection`，
+          // 当前那处再用 `state-business-primary` 描边（`SourceBody.module.css`）。
+          backgroundColor: current
+              ? pal.businessPrimary.withValues(alpha: 0.28)
+              : (pal.dark ? const Color(0x33FFFFFF) : const Color(0x1F263148)),
+          color: pal.labelPrimary,
+        ),
+      ));
+      at = m.end;
+    }
+    if (at < widget.text.length) {
+      spans.add(TextSpan(text: widget.text.substring(at)));
+    }
+    return spans;
+  }
+
+  /// 顶部工具条（原版 `.toolbar`：左语言名、右两颗 24×24 动作）。
+  Widget _sourceToolbar(DshPalette pal) {
+    return Container(
+      // `.toolbar` padding: 10px 18px 8px 22px、字 11/18（`SourceBody.module.css`）。
+      padding: const EdgeInsets.fromLTRB(22, 10, 18, 8),
+      child: Row(
+        children: <Widget>[
+          Expanded(
+            child: Text(
+              // 原版左端是 languageForPath(path) 的语言名；本页拿不到路径，
+              // 用 sidebarSourcePreview 的 editor 键（「代码」）作同一处的标签。
+              W6SourceCopy.editor,
+              style: TextStyle(
+                fontFamily: DshFonts.code,
+                fontSize: 11,
+                height: 18 / 11,
+                color: pal.labelTertiary,
+              ),
+            ),
+          ),
+          W6SourceActions(
+            pal: pal,
+            onSearch: _toggleFind,
+            onCopy: () => unawaited(_copy()),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 查找浮层（原版 `.cm-panels-top`：top 8、right 16、宽 min(400, 100%-32)、
+  /// r-lg、bg-layer-1、内边距 8 16）。
+  Widget _findPanel(DshPalette pal) {
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints c) => Container(
+        width: math.min(400, math.max(200, c.maxWidth - 32)),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        decoration: BoxDecoration(
+          color: DshColors.nb00,
+          borderRadius: BorderRadius.circular(DshRadius.lg),
+          border: Border.all(color: pal.borderL2, width: 0.5),
+          boxShadow: const <BoxShadow>[
+            BoxShadow(color: Color(0x14000000), blurRadius: 12, offset: Offset(0, 2)),
+          ],
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: Container(
+                    height: 28,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    decoration: BoxDecoration(
+                      border: Border.all(color: pal.borderL2, width: 0.5),
+                      borderRadius: BorderRadius.circular(DshRadius.sm),
+                    ),
+                    child: TextField(
+                      controller: _findQuery,
+                      autofocus: true,
+                      cursorColor: pal.businessPrimary,
+                      style: TextStyle(fontSize: 16, height: 22 / 16, color: pal.labelPrimary),
+                      decoration: InputDecoration.collapsed(
+                        hintText: W6SourceCopy.find,
+                        hintStyle: TextStyle(fontSize: 14, color: pal.labelCaption),
+                      ),
+                      onChanged: (_) => setState(() => _currentMatch = 0),
+                      onSubmitted: (_) => _step(1),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                _findButton(pal, W6SourceCopy.previous, () => _step(-1)),
+                const SizedBox(width: 4),
+                _findButton(pal, W6SourceCopy.next, () => _step(1)),
+                const SizedBox(width: 4),
+                _findButton(pal, W6SourceCopy.close, _toggleFind),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              children: <Widget>[
+                _findToggle(pal, W6SourceCopy.matchCase, _matchCase,
+                    (bool v) => setState(() { _matchCase = v; _currentMatch = 0; })),
+                _findToggle(pal, W6SourceCopy.wholeWord, _wholeWord,
+                    (bool v) => setState(() { _wholeWord = v; _currentMatch = 0; })),
+                _findToggle(pal, W6SourceCopy.regexp, _regexp,
+                    (bool v) => setState(() { _regexp = v; _currentMatch = 0; })),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _findButton(DshPalette pal, String label, VoidCallback onTap) {
+    return Semantics(
+      button: true,
+      label: label,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 28),
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          alignment: Alignment.center,
+          child: Text(label,
+              style: TextStyle(fontSize: 12, height: 18 / 12, color: pal.labelSecondary)),
+        ),
+      ),
+    );
+  }
+
+  Widget _findToggle(DshPalette pal, String label, bool value, ValueChanged<bool> onChanged) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => onChanged(!value),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Icon(value ? Icons.check_box_outlined : Icons.check_box_outline_blank,
+              size: 14,
+              color: value ? pal.businessPrimary : pal.labelTertiary),
+          const SizedBox(width: 4),
+          Text(label, style: TextStyle(fontSize: 12, height: 18 / 12, color: pal.labelSecondary)),
+        ],
+      ),
+    );
+  }
+
+  /// 通知条（原版 `<p class=notice>`：padding 0 16px 8px、label-secondary）。
+  Widget _notices(DshPalette pal) {
+    final List<String> lines = <String>[
+      ?_copyNotice,
+      if (_matches.length > W6FindQuery.selectionLimit)
+        (W6SourceCopy.selectionLimited
+                .replaceAll('{count}', '${W6FindQuery.selectionLimit}')),
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        for (final String line in lines)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: Text(line,
+                style: TextStyle(fontSize: 12, height: 18 / 12, color: pal.labelSecondary)),
+          ),
+      ],
     );
   }
 

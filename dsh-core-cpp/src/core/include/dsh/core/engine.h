@@ -14,13 +14,17 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
+#include "dsh/autoresume/scheduler.h"
+#include "dsh/autoresume/storage.h"
 #include "dsh/core/json.h"
 #include "dsh/core/status.h"
 #include "dsh/plugins/inventory.h"
@@ -205,6 +209,16 @@ struct SessionRuntime {
 
 class Engine final {
  public:
+  /// 这条会话的 origin 是否属于「不进列表」的两类（rc2 的 list 语义）。
+  ///
+  /// 依据 rc2 `api/session-controller/src/list.ts:181-183`：
+  /// subagent 与 side 不是侧栏行，rewind 是普通行。判据取持久化的会话头：
+  /// 热会话看运行期缓存的 header，冷会话读盘（只读首行）。
+  ///
+  /// 为什么放在 public：`src/core/endpoints.cc` 的 SessionList 与单测都要用；
+  /// 实现本身只读，不改变任何会话状态。
+  bool SessionOriginUnlisted(const std::string& session_id) const;
+
   explicit Engine(EngineConfig config);
   ~Engine();
 
@@ -283,6 +297,69 @@ class Engine final {
   /// 追加一条持久事件：写盘 + 折叠 + 广播给 followers。
   void AppendEvent(SessionRuntime* session, SessionEvent event);
 
+  // ---- 会话自动续跑（rc2 session-auto-resume 的内核等价物）----
+  //
+  // 原版是 Host 插件：storageDomain 三张表 + host-only 投影 + typert Remote
+  // 命名空间（sessionAutoResume/watch 流与 decide）。本内核没有那三套机制，
+  // 等价实现是：一份 JSON 存储（src/autoresume/storage.h）、重放日志现算投影
+  // （src/autoresume/log_scan.h）、WS stream 端点 + 一元端点（本文件下面两个
+  // Op* 函数）。状态机本身在 src/autoresume/scheduler.cc，不碰 IO。
+
+  /// 启动时读存储、判定上次运行是否 settled、扫描标记并按策略排队恢复。
+  /// @returns 恢复失败不影响引擎启动（原版 index.ts:160-165 的 try/catch 同一口径）。
+  void StartAutoResume();
+
+  /// 停止：不再写存储，也不再恢复（原版 :132-140 的 stopped 语义）。
+  void StopAutoResume();
+
+  /// 一个会话事件对续跑标记的影响（原版 index.ts:227-247 的 observe）。
+  void ObserveAutoResume(SessionRuntime* session, const SessionEvent& event);
+
+  /// 把当前状态落盘（原版 :425-447 的 write/store：停止之后一律不写）。
+  void PersistAutoResume();
+
+  /// 推一帧完整视图给所有订阅者（原版 :449-455 的 publish）。
+  void PublishAutoResume();
+
+  /// 当前完整视图（原版 types.ts:74-84 的 SessionAutoResumeView）。
+  Json AutoResumeView();
+
+  /// `sessionAutoResume/decide` 端点（原版 :204-225）。
+  static Status SessionAutoResumeDecide(const Json& args, Json* value, void* user);
+
+  /// `sessionAutoResume/watch` 流端点（原版 :175-195）。
+  Status OpenAutoResumeWatch(const std::string& connection_key, StreamSink* sink,
+                             const std::string& stream_id);
+
+  /// 按并发上限启动恢复 worker（原版 :275-285 / :287-356）。
+  void PumpAutoResume();
+
+  /// 恢复一个会话：确认被中断 -> 守「未稳定」标志 -> 注入续跑消息 -> 等持久化确认。
+  void ResumeOneAutoResume(const std::string& session_id);
+
+  /// 读取会话日志事件（供 log_scan 用）；读不到返回 false。
+  bool ReadAutoResumeEvents(const std::string& session_id, std::vector<Json>* out);
+
+  /// 读配置（原版 :88-99 的 Config；本内核读设置层同名命名空间，读不到用原版默认值）。
+  autoresume::Config ResolveAutoResumeConfig() const;
+
+  /// 投一条续跑消息并起一轮（原版 :306-309 的 agent.followup）。
+  Status DeliverAutoResumeContinuation(const std::string& session_id);
+
+  /// 把一条现成的 user 消息交给本线程的 RunPrompt（引擎内部的 pending 交接）。
+  ///
+  /// 定义在 engine.cc 里，因为 pending_user_message 是那个翻译单元的 thread_local；
+  /// 其它翻译单元（session_ops / auto_resume_ops）通过它投递消息，与 SessionPrompt
+  /// 走同一条「消息体 + 纯文本」入口。
+  Status RunPromptWithMessage(SessionRuntime* session, const Json& message,
+                              const std::string& text_for_pending);
+
+  /// settle 到点：把 settled 写回 true（原版 :368-370）。
+  void MarkAutoResumeSettled();
+
+  /// 已持 auto_resume_mu_ 的落盘（内部使用）。
+  void PersistAutoResumeLocked();
+
   /// 向所有连接的 $events 流投递一个瀑布事件。
   void BroadcastWaterfall(const questions::PendingEvent& pending);
 
@@ -339,7 +416,20 @@ class Engine final {
   /// 失败六类码照原版（dsh-compaction/src/index.ts:35-41）：busy / cancelled / changed /
   /// summary / commit / persistence，落在 compactError，message 用原版文案逐字。
   static Status SessionCompact(const Json& args, Json* value, void* user);
+  /// `session/modelCatalog`：兼容别名，与 `models/catalog` 同一个实现。
+  /// 旧客户端（bridge/桌面）仍按这个名字读，两条都注册，形状一致。
   static Status SessionModelCatalog(const Json& args, Json* value, void* user);
+  /// `models/catalog`：全局模型目录（原版 rc2 api/settings-controller 的
+  /// `ModelController.catalog`，src/models.ts:169-172；类型在 src/types.ts:41-90）。
+  /// 不依赖 Session；形状叠加本内核既有的字段（items / reasoningEffort /
+  /// 模型能力 contextWindow/maxOutput/inputTypes），见 endpoints.cc 的实现注释。
+  static Status ModelsCatalog(const Json& args, Json* value, void* user);
+  /// `models/initializeDefaultModel`（原版 src/models.ts:79-104）。
+  /// 没有任何 provider API key 时，把默认模型设为首个账户 provider 的模型。
+  /// 本内核没有 DeepSeek 账户模型目录（account 端点恒未登录），所以只在
+  /// 已配置 provider 里找 `deepseek-account`；找不到时按原版语义报
+  /// `models/provider-models-unavailable`。
+  static Status ModelsInitializeDefaultModel(const Json& args, Json* value, void* user);
   static Status SessionSelectModel(const Json& args, Json* value, void* user);
   /// 设置思考等级（args 扁平 {effort}）：写 ui-chat.reasoning_effort 并回生效值。
   static Status SessionSetReasoning(const Json& args, Json* value, void* user);
@@ -406,6 +496,32 @@ class Engine final {
   std::unique_ptr<settings::SettingsStore> settings_;
   std::unique_ptr<schedule::ScheduleStore> schedules_;
   std::unique_ptr<schedule::Scheduler> scheduler_;
+
+  // ---- 会话自动续跑（rc2 session-auto-resume 等价物）----
+  //
+  // auto_resume_mu_ 保护下面整组状态；它同时串行化「标记改写 + 落盘」与
+  // 「恢复 worker 的结局写回」。不要在持有 mu_ 时取它，也不要反过来，
+  // 避免与 AppendEvent / 恢复路径形成锁序环。
+  mutable std::mutex auto_resume_mu_;
+  std::unique_ptr<autoresume::Scheduler> auto_resume_;
+  std::unique_ptr<autoresume::Storage> auto_resume_storage_;
+  /// 定稿的停止位：Stop 之后一律不写存储、不再恢复（原版 :434 的 stopping）。
+  bool auto_resume_stopping_ = true;
+  /// 存储里的 global.settled 镜像（原版 domain.global）。落盘时直接写它。
+  bool auto_resume_settled_ = true;
+  /// settleMs 计时器（原版 :362-372 的 armSettle）。
+  std::atomic<bool> auto_resume_settle_stop_{true};
+  /// settle 线程的唤醒条件（Stop 时 notify 让它立刻退出）。
+  std::condition_variable auto_resume_settle_cv_;
+  std::thread auto_resume_settle_thread_;
+  /// 恢复 worker（原版 workers 集合；数量受 concurrency 限制）。
+  std::vector<std::thread> auto_resume_workers_;
+  /// watch 流订阅者：每条流一个发帧回调（与 questions 的挂接表同一做法）。
+  struct AutoResumeWatcher {
+    std::string connection_key;
+    std::function<void(const std::string&)> send;
+  };
+  std::map<std::string, AutoResumeWatcher> auto_resume_watchers_;
   /// 新模块的端点上下文：必须是成员，生命周期不短于 router_。
   settings::EndpointContext settings_ctx_;
   schedule::EndpointContext schedule_ctx_;

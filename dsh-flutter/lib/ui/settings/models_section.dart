@@ -48,10 +48,11 @@ import 'settings_rows.dart';
 /// （`ProviderEditor.tsx:481-641`）：
 /// 1. API 密钥（`ProviderEditor.tsx:484-518`；可显隐 —— `ApiKeyInput.tsx:29-66`，
 ///    已存密钥只显示掩码占位、可整把清除 —— `ApiKeyInput.tsx:41-49`）；
-/// 2. 「自定义设置」折叠区（`ProviderEditor.tsx:519-524`）：
+/// 2. 「模型」段（默认展开）：模型目录（`ProviderEditor.tsx:617-639`）；
+///    以及「高级设置」段（默认折叠，`ProviderEditor.tsx:519-524`）：
 ///    显示名称（`ProviderEditor.tsx:528-551`，**仅自定义路由**）、
 ///    API 地址（`ProviderEditor.tsx:552-570`）、API 协议（`ProviderEditor.tsx:573-595`，
-///    **仅自定义路由**）、模型目录（`ProviderEditor.tsx:617-639`）。
+///    **仅自定义路由**）。（rc2 把原来单一折叠区拆成这两段，模型目录已移到上方「模型」段。）
 ///
 /// **添加流程**（`ModelsSection.tsx:568-719`）：一个「添加模型提供商」按钮，卡内
 /// 模式切换 `addCatalog`「第三方模型提供商」/ `addCustom`「自定义模型 API」
@@ -411,7 +412,7 @@ class _ModelsSectionState extends State<ModelsSection> {
     final baseUrl = d.baseUrl.text.trim();
     final messenger = ScaffoldMessenger.maybeOf(context);
     if (baseUrl.isEmpty) {
-      // 原版 fetchNeedsBaseUrl（`ui-settings-models/src/client/locales.ts:317`）。
+      // 原版 fetchNeedsBaseUrl（`ui-settings-models/src/client/locales.ts:319`）。
       messenger?.showSnackBar(
         const SnackBar(content: Text('请先填写 API 地址，再获取。')),
       );
@@ -434,7 +435,7 @@ class _ModelsSectionState extends State<ModelsSection> {
       return;
     }
     if (ids.isEmpty) {
-      // 原版 fetchEmpty（`ui-settings-models/src/client/locales.ts:318`）。
+      // 原版 fetchEmpty（`ui-settings-models/src/client/locales.ts:320`）。
       messenger?.showSnackBar(
         const SnackBar(content: Text('该提供商没有列出任何模型，请手动添加。')),
       );
@@ -473,27 +474,54 @@ class _ModelsSectionState extends State<ModelsSection> {
   /// contextWindow / maxTokens / inputTypes / reasoningEfforts），
   /// 手机窄屏放不下那个 5 列 grid，所以整组字段搬到独立页，
   /// 字段集与校验一并在 [ModelCapabilitiesPage] 里。
+  ///
+  /// 两条回来的路径（都与原版「展开区改完 → 提交整表单」同一语义）：
+  ///   * **返回箭头**：只回传草稿（写回 `d.models`），不落盘 —— 用户仍然
+  ///     可以先改多个字段、回到卡片后一次性点外层「保存」；
+  ///   * **能力页「保存」**：`onSave` 先把草稿写回 `d.models`，再立刻调
+  ///     [_applyEdit] 走外层 `_commit` 落盘；成功后本轮 `_commit` 会
+  ///     [_closeEditor] 拆掉整张卡片，能力页随之 pop（[capabilitiesRoute]），
+  ///     所以用户不会停在能力页、也不会出现「存了但卡片还是旧值」。
+  ///
+  /// 为什么在 `then` 里能等到「保存完才 pop」：onSave 返回的 Future 正是
+  /// [_applyEdit] 的 Future（一路 await 到 `_commit` 结束），本页 `_save`
+  /// `await` 它之后才结束，于是能力页关闭发生在落盘之后。
   void _openCapabilities() {
     final d = _draft;
     if (d == null) return;
+    // 能力页自己的 pop 结果单方面决定不了路由的返回值：返回箭头、系统返回、
+    // 保存后的兜底 pop 都可能把结果丢掉。这里用 route.popped 兜住——它能拿到
+    // 那次 pop 的 result（含本页 Navigator.pop(_models)），保证草稿一定会写回。
+    void writeBack(Object? result) {
+      if (result is! List || !mounted) return;
+      setState(() {
+        d.models = result
+            .map((Object? e) => Map<String, dynamic>.from(e as Map))
+            .toList();
+      });
+    }
+
+    final _CapabilitiesRoute capabilitiesRoute = _CapabilitiesRoute(
+      onPopped: writeBack,
+      builder: (_) => ModelCapabilitiesPage(
+        pal: widget.pal,
+        models: d.models,
+        protocol: d.protocol,
+        onSave: (List<Map<String, dynamic>> models) async {
+          // 1) 能力页先把它的列表交回来，这里写回 provider 草稿 —— 落盘读的就是它。
+          if (!mounted) return;
+          setState(() {
+            d.models = models;
+          });
+          // 2) 再让外层立刻落盘（_applyEdit → _commit）。
+          await _applyEdit();
+        },
+      ),
+    );
     Navigator.of(context)
-        .push<Object?>(
-          MaterialPageRoute<Object?>(
-            builder: (_) => ModelCapabilitiesPage(
-              pal: widget.pal,
-              models: d.models,
-              protocol: d.protocol,
-            ),
-          ),
-        )
+        .push<Object?>(capabilitiesRoute)
         .then((Object? result) {
-          if (result is List && mounted) {
-            setState(() {
-              d.models = result
-                  .map((Object? e) => Map<String, dynamic>.from(e as Map))
-                  .toList();
-            });
-          }
+          writeBack(result);
         });
   }
 
@@ -624,7 +652,7 @@ class _ModelsSectionState extends State<ModelsSection> {
     final shownName = (entry['name'] as String).isNotEmpty
         ? entry['name'] as String
         : route;
-    // 原版 savedProvider（`ui-settings-models/src/client/locales.ts:211`）：「已保存 {provider}。」
+    // 原版 savedProvider（`ui-settings-models/src/client/locales.ts:212`）：「已保存 {provider}。」
     await _commit(list, message: '已保存 $shownName。');
   }
 
@@ -1009,21 +1037,27 @@ class _ModelsSectionState extends State<ModelsSection> {
           _fieldLabel(pal, 'API 密钥'),
           const SizedBox(height: 6),
           _apiKeyField(pal, d),
-          const SizedBox(height: 4),
-          Text(
-            _editingKeySet && !isNew
-                ? '留空使用已保存的 API key。'
-                : '若该提供商以其他方式鉴权，可以留空。',
-            style: TextStyle(
-              fontSize: 12,
-              height: 18 / 12,
-              color: pal.labelTertiary,
-            ),
+          const SizedBox(height: 14),
+          // 原版 rc2 把编辑器拆成两段可折叠区（`ProviderEditor.tsx` 的
+          // `Models` 与 `Advanced settings`，文案见 `locales.ts:276-279`
+          // 的 `models`=模型 / `customized`=高级设置）：
+          //   * **模型**：位于密钥下方、默认展开，内容是模型目录（「获取可用模型」
+          //     与逐行模型、添加模型）；
+          //   * **高级设置**：折叠，内容是地址 / 协议 / 关闭思考写法 / 请求头。
+          // 两段各自持有开合态，折叠时草稿仍留在 `_draft` 里（本页字段都是
+          // `TextEditingController`，不随折叠销毁）。
+          _Fold(
+            pal: pal,
+            summary: '模型',
+            initiallyOpen: true,
+            children: <Widget>[
+              _modelCatalog(pal, d),
+            ],
           ),
           const SizedBox(height: 14),
           _Fold(
             pal: pal,
-            summary: '自定义设置',
+            summary: '高级设置',
             children: <Widget>[
               // 显示名称与 API 协议：原版只在自定义路由上出现
               // （ProviderEditor.tsx:413 的 ownsIdentity，:528-551 / :573-595）。
@@ -1118,8 +1152,6 @@ class _ModelsSectionState extends State<ModelsSection> {
                 controller: d.headers,
                 hint: '每行一个，格式 Name: Value',
               ),
-              const SizedBox(height: 12),
-              _modelCatalog(pal, d),
             ],
           ),
           const SizedBox(height: 14),
@@ -1406,6 +1438,27 @@ class _ModelsSectionState extends State<ModelsSection> {
   }
 }
 
+/// 「模型能力」页的路由：只多一件事 —— 记下这一次 pop 的 result。
+///
+/// 原版没有这一页（字段在 ModelRow 的展开区里），所以这不是照抄，而是
+/// 我方窄屏拆分必须补的接线：能力页可能由返回箭头、系统返回、或保存成功
+/// 后外层的兜底 pop 关闭，`Navigator.pop(...)` 的 result 只有一路上会送到
+/// 调用方；在路由这层记录，就让「回传草稿」这件事与关闭方式无关。
+class _CapabilitiesRoute extends MaterialPageRoute<Object?> {
+  _CapabilitiesRoute({required super.builder, required this.onPopped});
+
+  /// 每次 pop 都回调一次 result（系统返回 / 程序 pop 都算）。
+  final void Function(Object? result) onPopped;
+
+  @override
+  bool didPop(Object? result) {
+    // 用 Completer 把回调推迟到这一帧的 pop 流程走完之后：didPop 里直接
+    // setState 上游会让 Navigator 在路由栈还在变的时候重建。
+    Completer<void>().future.then((_) => onPopped(result));
+    return super.didPop(result);
+  }
+}
+
 /// 一行模型：id + 显示名（原版 ModelRow.tsx:61-81 的两个文本框）+ 删除
 /// （ModelRow.tsx:142-151）+ 一行能力摘要（原版在展开区里显示，
 /// 手机收成一行只读摘要，点「模型选项」进详情页改）。
@@ -1442,6 +1495,13 @@ class _ModelRowEditorState extends State<_ModelRowEditor> {
     text: widget.model['display_name'] as String? ?? '',
   );
 
+  /// 是否展开成字段区（原版 `ModelRow.tsx` 的 `props.expanded`，由
+  /// `useModelRows.ts` 的 row 状态持有；这里由行自己持有，语义相同）。
+  ///
+  /// 初始展开的条件：**新增行**（id 还空着）——原版「Add model 加出来的行
+  /// 以 unfolded 开始」（README「a row added with Add model starts unfolded」）。
+  late bool _expanded = (widget.model['id'] as String? ?? '').trim().isEmpty;
+
   @override
   void dispose() {
     _id.dispose();
@@ -1469,10 +1529,78 @@ class _ModelRowEditorState extends State<_ModelRowEditor> {
         .map((Object? e) => e.toString())
         .join(', ');
     final reasoning = m['reasoning'] as String? ?? 'none';
+    final String id = _id.text.trim();
+    final String nameText = _name.text.trim();
+    // 折叠行（原版 `ModelRow.tsx` 的 `modelSummary`）：一行文字，ID + 显示名，
+    // 点这一行或右侧的展开钮才露出字段区；行尾的展开钮 aria-label 是
+    // 「模型选项 {position}」（`locales.ts` 的 modelAdvanced）。
+    final Widget summary = Row(
+      children: <Widget>[
+        Expanded(
+          child: GestureDetector(
+            onTap: () => setState(() => _expanded = !_expanded),
+            behavior: HitTestBehavior.opaque,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: Row(
+                children: <Widget>[
+                  Flexible(
+                    child: Text(
+                      id.isEmpty ? '模型 ID' : id,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontFamily: DshFonts.code,
+                        fontSize: 12,
+                        height: 18 / 12,
+                        color: id.isEmpty ? pal.labelCaption : pal.labelPrimary,
+                      ),
+                    ),
+                  ),
+                  if (nameText.isNotEmpty) ...<Widget>[
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        nameText,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          height: 18 / 12,
+                          color: pal.labelTertiary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+        GestureDetector(
+          onTap: () => setState(() => _expanded = !_expanded),
+          behavior: HitTestBehavior.opaque,
+          child: Semantics(
+            button: true,
+            expanded: _expanded,
+            label: '模型选项 ${widget.position}',
+            child: SizedBox(
+              width: 28,
+              height: 28,
+              child: Icon(
+                _expanded ? Icons.expand_less : Icons.chevron_right,
+                size: 16,
+                color: pal.labelSecondary,
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
     // 外层的 margin 已由行外那颗移动控件所在的行容器给（见 _modelCatalog），
     // 这里不再重复留底边距。
     return Container(
-      padding: const EdgeInsets.fromLTRB(8, 6, 8, 6),
+      padding: const EdgeInsets.fromLTRB(8, 2, 8, 6),
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(DshRadius.lg),
         border: Border.all(color: pal.borderL4, width: 0.5),
@@ -1480,6 +1608,8 @@ class _ModelRowEditorState extends State<_ModelRowEditor> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
+          summary,
+          if (_expanded) ...<Widget>[
           Row(
             children: <Widget>[
               Expanded(
@@ -1544,6 +1674,7 @@ class _ModelRowEditorState extends State<_ModelRowEditor> {
               ],
             ],
           ),
+          ],
         ],
       ),
     );
@@ -1568,25 +1699,30 @@ class _ModelRowEditorState extends State<_ModelRowEditor> {
   }
 }
 
-/// 可展开的「自定义设置」区（原版 `<details class="customized">`，
+/// 可展开的折叠区，用于「模型」（`curatedFields.models`，默认展开）与
+/// 「高级设置」（原版 `<details class="customized">`，默认折叠；
 /// ProviderEditor.tsx:519-524；样式 ModelsSection.module.css:412-471）。
 class _Fold extends StatefulWidget {
   const _Fold({
     required this.pal,
     required this.summary,
     required this.children,
+    this.initiallyOpen = false,
   });
 
   final DshPalette pal;
   final String summary;
   final List<Widget> children;
 
+  /// 挂载时是否展开。原版「模型」段默认展开、「高级设置」段默认折叠。
+  final bool initiallyOpen;
+
   @override
   State<_Fold> createState() => _FoldState();
 }
 
 class _FoldState extends State<_Fold> {
-  bool _open = false;
+  late bool _open = widget.initiallyOpen;
 
   @override
   Widget build(BuildContext context) {

@@ -53,6 +53,11 @@ std::string EscapeRuntimeContextClosers(const std::string& text);
 ///
 /// 原版 dsh-working-directory/src/index.ts:197-199：
 ///   `Current working directory: ${JSON.stringify(this.get(session))}.`
+///
+/// **rc2 起它不再进运行时上下文快照**：原版把它挪进 system prompt 的 required
+/// context 条目（packages/context/working-directory-context/src/index.ts:18,35-40
+/// 的 `working-directory:current` + order 100），运行时快照只剩 sandbox/approval
+/// 两段（见 BuildRuntimeContextSections）。本函数保留给 system prompt 那一路用。
 /// @param cwd 会话的绝对工作目录（本内核取 SessionRuntime::cwd）。
 std::string RenderWorkingDirectorySection(const std::string& cwd);
 
@@ -91,10 +96,15 @@ struct RuntimeContextFacts {
   std::string approval_policy;
 };
 
-/// 按原版 CONTEXT_ORDERS（dsh-system-prompt/src/index.ts:178-186）的顺序渲染
-/// 全部贡献，返回 [{name, order, text}]，已按 (order, name) 升序、已丢掉空文本。
+/// 按原版 rc2 CONTEXT_ORDERS（packages/core/system-prompt/src/index.ts:234-243）
+/// 的顺序渲染运行时快照贡献，返回 [{name, order, text}]，已按 (order, name) 升序、
+/// 已丢掉空文本。
 ///
-/// 顺序：working-directory:current(100) -> sandbox:policy(110) -> approval:policy(115)。
+/// rc2 起顺序里**不再有** working-directory:current：工作目录改由
+/// `packages/context/working-directory-context/src/index.ts:18,41-47` 以 required
+/// context 条目 `Current working directory: "<path>".` 直接进 system prompt
+/// （order 仍是 WORKING_DIRECTORY=100）。运行时快照只剩：
+/// sandbox:policy(110) -> approval:policy(115)。
 /// 之所以返回 JSON 而不是 RuntimeContextSection：交给 AgentLoop 的
 /// LoopCallbacks 只需要一个 std::function<std::vector<Json>()>，接线补丁最小。
 std::vector<Json> BuildRuntimeContextSections(const RuntimeContextFacts& facts);

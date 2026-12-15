@@ -12,6 +12,8 @@ add_library(dsh_core_engine STATIC
   browser_auth.cc
   session_ops.cc
   agent_ops.cc
+  # 会话自动续跑（rc2 session-auto-resume 的装配层：存储/恢复/端点/推帧）。
+  auto_resume_ops.cc
   feedback_ops.cc
   shell_ops.cc
   # plugin/render 与 plugin/invoke 的实现住在 src/pluginhost/render_rpc.cc
@@ -59,6 +61,8 @@ target_include_directories(dsh_core_engine PUBLIC
   # 分发一行），endpoints.cc 注册 skills/list 一行。
   ${CMAKE_CURRENT_SOURCE_DIR}/../skills/include
   ${CMAKE_CURRENT_SOURCE_DIR}/../pluginhost/include
+  # autoresume：engine.h 持有 Scheduler/Storage 的 unique_ptr（需完整类型）。
+  ${CMAKE_CURRENT_SOURCE_DIR}/../autoresume/include
 )
 target_compile_features(dsh_core_engine PUBLIC cxx_std_20)
 target_link_libraries(dsh_core_engine PUBLIC
@@ -88,4 +92,5 @@ target_link_libraries(dsh_core_engine PUBLIC
   # 技能目录（src/skills/：发现 / 解析 / 渲染 / skills/list / skill 工具）。
   dsh_skills
   dsh_team
+  dsh_autoresume
 )

@@ -21,7 +21,11 @@ export const DEFAULT_ALLOW = Object.freeze([
   'session/rename',
   'session/archive',
   'session/unarchive',
+  // rc2 把模型目录挪到 settings-controller 的 models 命名空间：新名是权威入口，
+  // session/modelCatalog 保留为兼容别名（旧桌面端仍调它），两条都放行。
+  'models/catalog',
   'session/modelCatalog',
+  'models/initializeDefaultModel',
   'session/selectModel',
   'session/setReasoning',
   'fs/readFile',
