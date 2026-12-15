@@ -269,7 +269,17 @@ class _PillBody extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final TextStyle style = _pillTextStyle(metrics, color);
+    // 原版结构（StatsPills.tsx:148-160,189）：first、分隔点、second 全在**同一个**
+    // `.label` 内联块里（`.label { min-width: 0; overflow: hidden;
+    // text-overflow: ellipsis }`，StatsPills.module.css:54-58），整块只会在**末尾**
+    // 出现一个省略号；图标是 `.pill svg { flex: none }`，从不参与收缩。
+    //
+    // 早先把每一段各自包成 `Flexible(child: Text(...ellipsis))`：窄屏上每个
+    // Flexible 都按 1/各自 均分收缩，于是「图标 + … · …」全体变省略号
+    // （用户实机反馈「大部分数据不点开显示是…」）。这里改回原版的单块结构。
     return Container(
+      // `.pill { max-width: 100%; white-space: nowrap }`（:13-22）。
+      constraints: const BoxConstraints(maxWidth: double.infinity),
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1),
       decoration: BoxDecoration(
         color: background,
@@ -277,31 +287,53 @@ class _PillBody extends StatelessWidget {
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
-        // 原版 gap: 6px（:16）是 flex 子项之间的统一间距：它同时作用于
-        // 「图标→首段」与「段→分隔点→段」；而 .sep 自身还有 margin: 0 6px
-        // （:60-63），所以分隔点左右各是 6 + 6 = 12。
+        // 原版 gap: 6px（:16）只作用在「图标 → 标签」这一处；标签内部的分隔点
+        // 间距来自 .sep 自己的 `margin: 0 6px`（:60-63）。
         spacing: 6,
         children: <Widget>[
-          Icon(icon, size: 14, color: color),
-          for (int i = 0; i < reading.parts.length; i += 1) ...<Widget>[
-            if (i > 0) _Sep(style: style),
-            Flexible(
-              child: Text(
-                reading.parts[i],
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: style,
-              ),
+          SizedBox(
+            width: 14,
+            height: 14,
+            child: Icon(icon, size: 14, color: color),
+          ),
+          Flexible(
+            child: Text.rich(
+              _pillLabelSpan(reading, style),
+              maxLines: 1,
+              softWrap: false,
+              overflow: TextOverflow.ellipsis,
             ),
-          ],
+          ),
         ],
       ),
+    );
+  }
+
+  /// `[first] · [second]` 的单段 span（原版 `reading()` 的 label，
+  /// StatsPills.tsx:148-160）：`·` 是 `aria-hidden` 的装饰性分隔点。
+  TextSpan _pillLabelSpan(_Reading reading, TextStyle style) {
+    if (reading.parts.length == 1) {
+      return TextSpan(text: reading.parts.first, style: style);
+    }
+    return TextSpan(
+      style: style,
+      children: <InlineSpan>[
+        TextSpan(text: reading.parts.first),
+        // `.sep { margin: 0 6px; color: inherit }`：TextSpan 没有 margin，
+        // 用两个全角空格（约 6px）代替左右外边距，分隔点本身仍是文字，
+        // 这样整段仍能被同一个 ellipsis 截断（WidgetSpan 会把排版拆开，
+        // 破坏「只在末尾出现一个省略号」）。
+        TextSpan(text: '\u3000·\u3000'),
+        TextSpan(text: reading.parts[1]),
+      ],
     );
   }
 }
 
 /// 两段读数之间的分隔点，原版 .sep（ui-chat/src/client/chat/StatsPills.module.css:60-63）：
 /// margin: 0 6px; color: var(--dsw-alias-separator-primary)。
+/// 本版由 `_pillLabelSpan` 里的 TextSpan（「全角空格 · 全角空格」）表达，
+/// 不再单独成 Widget —— 只有整段共用一个 ellipsis 才符合原版 `.label` 的截断形态。
 ///
 /// **诚实记录一处原版缺陷**：--dsw-alias-separator-primary 这个 token
 /// 在本机的原版产物里**没有任何定义**（全仓 grep 只命中这一处引用，
@@ -310,19 +342,9 @@ class _PillBody extends StatelessWidget {
 /// color 是继承属性，于是分隔点实际继承 .pill 的 color（静止 label-tertiary /
 /// 展开 label-secondary）。所以这里**不另取颜色**，直接复用 pill 的字号样式 ——
 /// 与原版实际渲染一致，不是近似取值。
-class _Sep extends StatelessWidget {
-  const _Sep({required this.style});
-
-  final TextStyle style;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 6),
-      child: Text('·', style: style),
-    );
-  }
-}
+// `.sep` 现在由 _pillLabelSpan 里的 TextSpan（全角空格 · 全角空格）表达；
+// 上面那条「--dsw-alias-separator-primary 未定义 → 分隔点继承 pill 颜色」的记录
+// 仍然成立：TextSpan 不设 color，照旧继承 _pillTextStyle 的颜色。
 
 /// 一颗 **静态读数** pill —— 原版 PlainPill（ui-chat/src/client/chat/StatsPills.tsx:182-194）。
 ///

@@ -36,7 +36,8 @@ publish_to: 'none'
 #   设置分组卡片 / 模型行折叠 / 代码预览查找 / 右栏页签条 / 菜单搜索，latest-reminder
 #   与工作目录上下文、models 目录协议、INVALID_TOOL_ARGUMENTS 等）。
 # 1.9.14+35：热修 1.9.13 的启动回归（session/list 自死锁导致会话不可用）+ 恢复卡 watch 帧补 streamId
-version: 1.9.14+35
+# 1.9.15+36：用量/统计 dock 移出输入卡（与原版 InputBar 结构一致）；统计读数整段只在末尾省略；版本测试去硬编码
+version: 1.9.15+36
 
 environment:
   sdk: ^3.14.0

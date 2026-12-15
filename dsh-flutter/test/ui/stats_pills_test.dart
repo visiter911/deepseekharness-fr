@@ -58,6 +58,18 @@ Finder panel() => find.byType(BackdropFilter);
 /// 所以必须排除面板子树）。
 Finder pillIcon(IconData icon) => find.byIcon(icon).first;
 
+/// pill 的读数现在是**一个** `Text.rich`（原版 `.label` 单块，r3u 起从
+/// 「每段各自 Flexible」改回单块），`find.text` 匹配不到中间那段，
+/// 所以按 RichText 的纯文本找整行。
+Finder pillPlainText(WidgetTester tester, String text) => find.byWidgetPredicate(
+      (Widget w) => w is RichText && _plain(w).contains(text),
+      description: 'RichText 含 "$text"',
+    );
+
+/// RichText 的纯文本，把分隔点两侧的全角空格折成一个普通空格，
+/// 于是 `476 轮 9489 步 · 157 tok/s` 里两段都能按子串找到。
+String _plain(RichText w) => w.text.toPlainText().replaceAll('\u3000·\u3000', ' · ');
+
 /// 面板内的文字（排除 pill 上的同名读数，比如计数弹窗标题右值与 pill 读数同文）。
 Finder inPanel(String text) => find.descendant(
       of: panel(),
@@ -86,9 +98,10 @@ void main() {
         ),
       ));
       // 文案模板逐字来自 locale.ts:84 与 :192。
-      expect(find.text('476 轮 9489 步'), findsOneWidget);
-      expect(find.text('157 tok/s'), findsOneWidget);
-      expect(find.text('·'), findsOneWidget);
+      // r3u 起 pill 的读数是一个整段 `Text.rich`（原版 .label 单块），
+      // 分隔点与两段读数是同一个富文本里的相邻 span，所以要按纯文本取整行。
+      expect(pillPlainText(tester, '476 轮 9489 步'), findsOneWidget);
+      expect(pillPlainText(tester, '157 tok/s'), findsOneWidget);
     });
 
     testWidgets('detailed 且 steps 为 0：整颗不画（原版 :257）', (tester) async {
@@ -187,7 +200,7 @@ void main() {
       expect(find.text('首 token 平均（TTFT）'), findsOneWidget);
       expect(find.text('输出速度（TPS）'), findsOneWidget);
       // 弹窗标题右值是计数（原版 :265），与 pill 上那一段同时存在。
-      expect(find.text('1 轮 1 步'), findsNWidgets(2));
+      expect(pillPlainText(tester, '1 轮 1 步'), findsNWidgets(2));
     });
 
     testWidgets('TTFT 是平均值（ttftMs / ttftSteps），不是总和', (tester) async {
@@ -230,9 +243,9 @@ void main() {
       ));
       // 总量 120 + 4000 + 40 = 4160，走 formatTokens 得 4.2K，
       // 再套 message.turnUsage.count（locale.ts:202）。
-      expect(find.text('4.2K tok'), findsOneWidget);
+      expect(pillPlainText(tester, '4.2K tok'), findsOneWidget);
       // 缓存命中分母是计费输入 120 + 4000 = 4120，4000/4120 = 97.09% -> 97。
-      expect(find.text('缓存命中 97%'), findsOneWidget);
+      expect(pillPlainText(tester, '缓存命中 97%'), findsOneWidget);
     });
 
     testWidgets('完全没有计费活动：整颗不画（原版 :302）', (tester) async {
@@ -256,7 +269,7 @@ void main() {
           mode: StatsMode.compact,
         ),
       ));
-      expect(find.text('缓存命中 99.9%'), findsOneWidget);
+      expect(pillPlainText(tester, '缓存命中 99.9%'), findsOneWidget);
       expect(find.textContaining('tok'), findsNothing);
     });
 
@@ -351,7 +364,7 @@ void main() {
       expect(find.text('99.98%'), findsOneWidget);
       expect(find.text('100%'), findsNothing);
       // 读数条同样诚实（原版 :304 用同一个 cacheHit 值）。
-      expect(find.text('缓存命中 99.98%'), findsOneWidget);
+      expect(pillPlainText(tester, '缓存命中 99.98%'), findsOneWidget);
     });
   });
 
@@ -579,8 +592,8 @@ void main() {
           ),
         ),
       ));
-      expect(find.text('476 轮 9489 步'), findsOneWidget);
-      expect(find.text('157 tok/s'), findsOneWidget);
+      expect(pillPlainText(tester, '476 轮 9489 步'), findsOneWidget);
+      expect(pillPlainText(tester, '157 tok/s'), findsOneWidget);
       expect(find.textContaining('缓存命中'), findsOneWidget);
       final Rect left = tester.getRect(pillIcon(Icons.speed_outlined));
       final Rect right = tester.getRect(pillIcon(Icons.storage_outlined));

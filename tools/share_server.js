@@ -79,9 +79,30 @@ const NOTES = {
     lines: ['上一轮构建，保留作回退'],
   },
 
+  'DSH-1.9.15-arm64-v8a.apk': {
+    title: 'DSH 1.9.15 · arm64-v8a',
+    tag: '推荐',
+    lines: [
+      '用量/统计 dock（「N 轮 N 步」）移回输入卡外，与原版 InputBar 结构一致',
+      '窄屏统计读数改为整段只在末尾省略（不再逐段「…」）',
+      '版本号测试去掉硬编码，随 pubspec 自动跟随',
+      '本轮仅在 android-16 x86_64 模拟器实测启动/连会话/发消息/统计页；arm64 未真机实测',
+      'versionCode 2036',
+    ],
+  },
+  'DSH-1.9.15-x86_64.apk': {
+    title: 'DSH 1.9.15 · x86_64',
+    tag: '模拟器',
+    lines: [
+      '安卓模拟器 / x86 设备用这个',
+      '与 arm64 版功能完全相同，只是 ABI 不同',
+      '已在 android-16 x86_64 模拟器实测：启动、会话页 dock 在卡片外、统计页正常',
+      'versionCode 4036',
+    ],
+  },
   'DSH-1.9.14-arm64-v8a.apk': {
     title: 'DSH 1.9.14 · arm64-v8a',
-    tag: '推荐',
+    tag: '历史',
     lines: [
       '热修 1.9.13：修复「会话不可用」（内核 session/list 自死锁导致启动后会话起不来）',
       '热修 1.9.13：恢复卡的 watch 帧补上 streamId',

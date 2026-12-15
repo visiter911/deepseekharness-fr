@@ -479,9 +479,14 @@ class _ContextMeterState extends State<ContextMeter> {
             ),
           ),
           const SizedBox(width: 6),
-          Text(
+          // 原版 `.reading` 与统计条 `.label` 同一条截断规则（min-width:0 +
+          // ellipsis）；这里让文字可收缩并在**末尾**只出一个省略号（与
+          // stats_pills.dart 的 _PillBody 同一修法，避免窄屏被整行裁掉）。
+          Flexible(
+            child: Text(
             reading,
             maxLines: 1,
+            overflow: TextOverflow.ellipsis,
             style: TextStyle(
               fontSize: fontSize,
               height: lineHeight / fontSize,
@@ -489,6 +494,7 @@ class _ContextMeterState extends State<ContextMeter> {
               color: (_open || _hover) ? pal.labelSecondary : pal.labelTertiary,
               // `font-variant-numeric: tabular-nums`（:21）。
               fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+            ),
             ),
           ),
         ],

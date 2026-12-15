@@ -1779,9 +1779,19 @@ class _ChatPageState extends State<ChatPage> {
             ),
             const SizedBox(height: 8),
             // 空态下输入卡就在内容里，宽度与底部态一致。
+            // hero 也照原版 `.root` 的 column 结构：card 之后才渲染 dock
+            // （`InputBar.tsx:461-607`）。hero 的 dock 空时不占高
+            // （`.hero .dock:empty { display: none }`，见 _composerDock）。
             SizedBox(
               width: double.infinity,
-              child: _inputCard(pal, hero: true, metrics: metrics),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: <Widget>[
+                  _inputCard(pal, hero: true, metrics: metrics),
+                  _composerDock(pal, metrics, hero: true),
+                ],
+              ),
             ),
           ],
           ),
@@ -2661,9 +2671,78 @@ class _ChatPageState extends State<ChatPage> {
             metrics.sideClearance,
             4,
           ),
-          child: _inputCard(pal, hero: false, metrics: metrics),
+          // 原版 `InputBar.tsx:440-607` 的 `.root` 是 column/align center：
+          // card（:461-601）之后才是 dock（:602-607），两者是**兄弟**。
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: <Widget>[
+              _inputCard(pal, hero: false, metrics: metrics),
+              _composerDock(pal, metrics, hero: false),
+            ],
+          ),
         );
       },
+    );
+  }
+
+  /// 输入卡下方的 dock（原版 `InputBar.tsx:602-607` 的 `${css.dock}`）。
+  ///
+  /// 结构照原版：`<div className={css.dock}>
+  ///   {variant === 'composer' && ... ? renderSlot('conversation.composer.dock', {}) : null}
+  ///   {activity ? null : ContextMeter}
+  /// </div>` —— 依次是「统计条（原版 slot conversation.composer.dock，
+  /// apply.ts:477 注册为 list/session）」与「上下文用量环」。
+  ///
+  /// 几何（`InputBar.module.css`）：
+  ///   * `.dock { display:flex; align-items:center; justify-content:center;
+  ///     gap:12px; padding-top:4px }`；
+  ///   * 非 hero `min-height: calc(22px + secondary-delta)` —— 预留一行，
+  ///     读数到达时输入卡高度不跳；
+  ///   * `.hero .dock:empty { display: none }` —— hero 且 dock 空时不占高。
+  ///
+  /// 本内核没有投影推送通道（见 lib/dsh/session_stats.dart 顶部注释），
+  /// 统计条的数据由客户端折叠，所以这里直接吃 `_client.windowStats` / `_client.tokenUsage`。
+  Widget _composerDock(DshPalette pal, ChatMetrics metrics, {required bool hero}) {
+    // 原版 dock 里的两项：统计条（slot）与上下文环（有「活动」时不画）。
+    // 本移植版没有原版那个 `activity` 概念（turn 正在跑时的临时读数区），
+    // 按等价语义用「正在流式」代替：流式期间隐藏环（「活动态优先于占用读数」）。
+    final Widget? meter = _client.streaming
+        ? null
+        : ContextMeter(
+            pressure: _client.contextPressure == null
+                ? null
+                : ContextPressure.fromWire(_client.contextPressure),
+            breakdown: ContextBreakdown.nullableFromWire(
+              _client.contextBreakdown,
+            ),
+          );
+    final Widget pills = StatsPills(
+      stats: _client.windowStats,
+      usage: _client.tokenUsage,
+      mode: _statsMode,
+      metrics: metrics,
+    );
+    // 原版 `.hero .dock:empty { display: none }`：hero 且 Dock 里没有任何子项时
+    // 整块不占高。`ActivityPill` / `UsagePill` 在读数缺席时各自不画
+    // （`StatsPills` 在两颗都空时直接返回 `SizedBox.shrink()`，见 stats_pills.dart），
+    // 这里用同一条判据：hero + 环不画 + 统计条整条空 → 不占高。
+    if (hero && meter == null && pills is SizedBox) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(minHeight: metrics.secondaryLine(22)),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: <Widget>[
+            Flexible(child: pills),
+            // 原版 dock 的 `gap: 12px`：两项之间的间距。
+            if (!_client.streaming) const SizedBox(width: 12),
+            if (meter != null) Flexible(child: meter),
+          ],
+        ),
+      ),
     );
   }
 
@@ -2839,64 +2918,10 @@ class _ChatPageState extends State<ChatPage> {
               // （settings/endpoints.cc:374）。
               running: _client.streaming,
             ),
-          // 输入框底部 dock —— 原版 `InputBar.tsx:596-601` 的 `${css.dock}`：
-          //   <div className={css.dock} data-composer-dock>
-          //     {variant === 'composer' && ... ? renderSlot('conversation.composer.dock', {}) : null}
-          //     {activity ? null : <ContextMeter .../>}
-          //   </div>
-          // 也就是 dock 里依次是「统计条（原版 slot conversation.composer.dock，
-          // apply.ts:477 注册为 list/session）」与「上下文用量环」。
-          // 本内核没有投影推送通道（见 lib/dsh/session_stats.dart 顶部注释），
-          // 统计条的数据由客户端折叠，所以这里直接吃 `_client.windowStats` / `_client.tokenUsage`。
-          //
-          // 原版 dock 的 CSS（InputBar.module.css）：`display:flex; align-items:center;
-          // justify-content:center; gap:12px; padding-top:4px`；非 hero 态
-          // `min-height: calc(22px + secondary-delta)` —— 预留一行，读数到达时
-          // 输入卡高度不跳。这里同样预留（[SizedBox] 由 [StatsPills] 撑高，
-          // 空态时用 minHeight 22 保证高度稳定）。
-          //
-          // hero 态不画：原版 `.hero .dock:empty { display: none }`，
-          // 且 `variant === 'composer'` 才渲染 slot —— hero 是首屏引导，没有会话。
-          if (!trigger)
-            Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  minHeight: metrics.secondaryLine(22),
-                ),
-                child: Center(
-                  child: Wrap(
-                    alignment: WrapAlignment.center,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    // 原版 dock 的 `gap: 12px`（InputBar.module.css .dock）。
-                    spacing: 12,
-                    children: [
-                      StatsPills(
-                        stats: _client.windowStats,
-                        usage: _client.tokenUsage,
-                        mode: _statsMode,
-                        metrics: metrics,
-                      ),
-                      // 原版 `InputBar.tsx:600`：
-                      //   {activity ? null : <ContextMeter useProjection t={t} />}
-                      // 也就是「有轮次活动时不画上下文环」。本移植版没有原版那个
-                      // `activity` 概念（它是 turn 正在跑时的临时读数区），
-                      // 按等价语义用「正在流式」代替：流式期间隐藏环，
-                      // 与「活动态优先于占用读数」同义。
-                      if (!_client.streaming)
-                        ContextMeter(
-                          pressure: _client.contextPressure == null
-                              ? null
-                              : ContextPressure.fromWire(_client.contextPressure),
-                          breakdown: ContextBreakdown.nullableFromWire(
-                            _client.contextBreakdown,
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
+          // 输入框底部 dock 已移到卡片**外**（见 _composerDock 与其上方注释）：
+          // 原版 `InputBar.tsx:602-607` 的 `<div className={css.dock}>` 是 `.card` 关闭
+          // 之后的**兄弟节点**，不是卡片子项（用户实机上看到的「用量画在输入框里」
+          // 就是早先把它放在 Column 里的后果）。
           // 插件 slot：原版 `conversation.input.dock` 的渲染位置。
           // 只有插件确实往这个槽注册了组件时才占高度（没有注册项时
           // PluginSlotHost 直接返回 fallback = 0 高度），所以这里不会
