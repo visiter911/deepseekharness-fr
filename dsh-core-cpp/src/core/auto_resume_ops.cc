@@ -29,6 +29,7 @@
 #include "dsh/autoresume/log_scan.h"
 #include "dsh/autoresume/scheduler.h"
 #include "dsh/autoresume/storage.h"
+#include "dsh/autoresume/watch_frame.h"
 #include "dsh/core/engine.h"
 #include "dsh/questions/question_answer.h"
 
@@ -186,22 +187,29 @@ void Engine::PersistAutoResumeLocked() {
 
 void Engine::PublishAutoResume() {
   // 原版 :449-455：整帧替换 view，再逐个唤醒订阅者。
-  std::vector<std::function<void(const std::string&)>> sends;
-  std::string frame;
+  //
+  // **每条 watcher 各自一帧**：帧必须带 `streamId`，客户端按 `frame['streamId'] ===
+  // _autoResumeStreamId` 分流（dsh-flutter client.dart:1612）。早先这里只构造**一份**
+  // 无 streamId 的字符串广播给所有人，客户端把它当未知 item 丢弃 —— 恢复卡永不出现。
+  // watcher 的 key 就是该流的 streamId，view 由调用方各拷一份（不同帧不能共用同一
+  // 个字符串对象，否则将来若加 per-stream 差异会互相污染）。
+  struct Outgoing {
+    std::string stream_id;
+    std::function<void(const std::string&)> send;
+  };
+  std::vector<Outgoing> sends;
+  Json view;
   {
     std::lock_guard<std::mutex> lock(auto_resume_mu_);
     if (auto_resume_ == nullptr) return;
-    Json out(JsonObject{});
-    out["type"] = Json(std::string("item"));
-    Json value(JsonObject{});
-    value["type"] = Json(std::string("session-auto-resume"));
-    value["view"] = auto_resume_->View();
-    out["value"] = std::move(value);
-    frame = out.dump();
-    for (const auto& kv : auto_resume_watchers_) sends.push_back(kv.second.send);
+    view = auto_resume_->View();
+    sends.reserve(auto_resume_watchers_.size());
+    for (const auto& kv : auto_resume_watchers_) sends.push_back(Outgoing{kv.first, kv.second.send});
   }
-  for (const auto& send : sends) {
-    if (send) send(frame);
+  for (const Outgoing& out : sends) {
+    if (!out.send) continue;
+    // 帧构造收在 autoresume::BuildWatchFrame（纯函数，探针逐字节钉住 streamId）。
+    out.send(autoresume::BuildWatchFrame(out.stream_id, view).dump());
   }
 }
 
@@ -242,20 +250,14 @@ Status Engine::OpenAutoResumeWatch(const std::string& connection_key, StreamSink
     std::lock_guard<std::mutex> lock(auto_resume_mu_);
     if (auto_resume_stopping_ || auto_resume_ == nullptr) {
       // 服务没开（或已停）：一帧 end 收尾，客户端据此关流（与原版生成器立即返回同义）。
-      (void)sink->SendText(std::string("{\"type\":\"end\",\"streamId\":") +
-                           Json(stream_id).dump() + "}");
+      (void)sink->SendText(autoresume::BuildWatchEndFrame(stream_id).dump());
       return Status();
     }
     auto_resume_watchers_[stream_id] = AutoResumeWatcher{connection_key, send};
   }
   // 首帧：完整视图（原版 :180-182 的「打开时先给一帧」）。
-  Json out(JsonObject{});
-  out["type"] = Json(std::string("item"));
-  Json value(JsonObject{});
-  value["type"] = Json(std::string("session-auto-resume"));
-  value["view"] = AutoResumeView();
-  out["value"] = std::move(value);
-  return sink->SendText(out.dump());
+  // 与 publish 帧同形，**必须带这条流自己的 streamId**（客户端按它分流）。
+  return sink->SendText(autoresume::BuildWatchFrame(stream_id, AutoResumeView()).dump());
 }
 
 // ---------------------------------------------------------------- 恢复

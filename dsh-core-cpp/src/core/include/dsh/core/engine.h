@@ -219,6 +219,12 @@ class Engine final {
   /// 实现本身只读，不改变任何会话状态。
   bool SessionOriginUnlisted(const std::string& session_id) const;
 
+  /// 运行期缓存里的 origin；**调用方必须已持 `mu_`**（本函数不自锁）。
+  ///
+  /// `SessionList` 持 mu_ 遍历 `sessions_` 时用它；用 SessionOriginUnlisted 会
+  /// 在同一个 std::mutex 上二次加锁（不可重入 → 自死锁，1.9.13 回归）。
+  std::string OriginOfLocked(const std::string& session_id) const;
+
   explicit Engine(EngineConfig config);
   ~Engine();
 

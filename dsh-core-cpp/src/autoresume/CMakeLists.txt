@@ -2,6 +2,7 @@ add_library(dsh_autoresume STATIC
   log_scan.cc
   scheduler.cc
   storage.cc
+  watch_frame.cc
 )
 target_include_directories(dsh_autoresume PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/../../include

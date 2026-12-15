@@ -657,16 +657,16 @@ void Engine::RegisterEndpoints() {
 /// 冷会话再读 header 文件，保证「本次进程没加载过」的会话也按同一口径排除。
 /// 读不到 header（文件坏/还没写过）按普通会话放行：藏掉一个能正常打开的会话，
 /// 比多出一行更糟。
+///
+/// **不自带锁**（1.9.13 回归热修）：早先这里自己 `lock(mu_)`，而 SessionList 原本
+/// 已持有 `mu_` 再调它 —— `std::mutex` 不可重入，每次 `session/list` 都自死锁，
+/// 客户端 connect 卡在列表读取，界面一直「会话不可用」。
+/// 持锁的调用方改用**不自锁**的 OriginOfLocked；本函数只在读盘时工作，且读盘
+/// 绝不能持有 `mu_`（SessionStore::mu_ 与 Engine::mu_ 不嵌套）。
 bool Engine::SessionOriginUnlisted(const std::string& session_id) const {
-  std::string origin;
-  {
-    std::lock_guard<std::mutex> lock(const_cast<Engine*>(this)->mu_);
-    const auto it = sessions_.find(session_id);
-    if (it != sessions_.end()) origin = it->second->folder.header().origin;
-  }
+  std::string origin = OriginOfLocked(session_id);
   if (origin.empty() && store_ != nullptr) {
-    // 冷会话：读盘会进 SessionStore 自己的锁，不能在持 mu_ 时进去 ——
-    // 所以上面那段单独一个作用域，读完盘再回来。
+    // 冷会话：读盘会进 SessionStore 自己的锁 —— 调用方不得持 mu_（见上）。
     SessionHeader header;
     bool has_header = false;
     const Status st = store_->ReadHeader(session_id, &header, &has_header);
@@ -674,6 +674,13 @@ bool Engine::SessionOriginUnlisted(const std::string& session_id) const {
     if (has_header) origin = header.origin;
   }
   return origin == "subagent" || origin == "side";
+}
+
+/// 运行期缓存里的 origin，**调用方必须已持 `mu_`**（本函数不自锁）。
+std::string Engine::OriginOfLocked(const std::string& session_id) const {
+  const auto it = sessions_.find(session_id);
+  if (it == sessions_.end()) return std::string();
+  return it->second->folder.header().origin;
 }
 
 Status Engine::SessionList(const Json& args, Json* value, void* user) {
@@ -695,7 +702,11 @@ Status Engine::SessionList(const Json& args, Json* value, void* user) {
     // 坏了/还没写过）时按「普通会话」放行 —— 与原版「origin 缺失即普通会话」
     // 同一口径（`core/session/src/validation.ts:46-48` 的三值 + 缺省），
     // 宁可多显示一行，也不把可能正常的会话藏掉。
-    if (e->SessionOriginUnlisted(kv.first)) continue;
+    // 本函数已持 mu_：用**不自锁**的 OriginOfLocked 读缓存 header。
+    // （冷会话不在 sessions_ 里，本就不会出现在这个列表；读盘那条路径只服务
+    //  SessionOriginUnlisted 的不持锁调用方。）
+    const std::string origin = e->OriginOfLocked(kv.first);
+    if (origin == "subagent" || origin == "side") continue;
     // 空白会话**照常返回**，显隐交给客户端 —— 原版本来就是三件事分开做的：
     //   1. 每条事件照写盘（dsh-session-persistence-jsonl/src/storage.ts:549-553
     //      的 enqueueLive，无事件类型过滤）；

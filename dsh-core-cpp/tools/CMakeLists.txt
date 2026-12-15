@@ -77,3 +77,13 @@ target_include_directories(dsh_r2h_auto_resume_probe PRIVATE
 )
 target_compile_features(dsh_r2h_auto_resume_probe PRIVATE cxx_std_20)
 target_link_libraries(dsh_r2h_auto_resume_probe PRIVATE dsh_autoresume)
+
+# r2s_session_list_probe：1.9.13 回归 —— Engine::SessionList 自死锁。
+# 真的起一个 Engine 并走 HTTP session/list（只链 dsh_core_engine）。
+# 安卓上直接跑：adb push 到 /data/local/tmp 再执行；桌面 MSVC 编不了 core（quickjs）。
+add_executable(dsh_r2s_session_list_probe r2s_session_list_probe.cc)
+target_include_directories(dsh_r2s_session_list_probe PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/core/include)
+target_compile_features(dsh_r2s_session_list_probe PRIVATE cxx_std_20)
+target_link_libraries(dsh_r2s_session_list_probe PRIVATE dsh_core_engine)

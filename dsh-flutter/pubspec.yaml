@@ -35,7 +35,8 @@ publish_to: 'none'
 # 1.9.13+34：rc2 移植第一批（统计视图、会话自动续跑与恢复卡、Markdown 公式渲染、
 #   设置分组卡片 / 模型行折叠 / 代码预览查找 / 右栏页签条 / 菜单搜索，latest-reminder
 #   与工作目录上下文、models 目录协议、INVALID_TOOL_ARGUMENTS 等）。
-version: 1.9.13+34
+# 1.9.14+35：热修 1.9.13 的启动回归（session/list 自死锁导致会话不可用）+ 恢复卡 watch 帧补 streamId
+version: 1.9.14+35
 
 environment:
   sdk: ^3.14.0

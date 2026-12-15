@@ -15,6 +15,7 @@
 #include "dsh/autoresume/scheduler.h"
 #include "dsh/autoresume/state.h"
 #include "dsh/autoresume/storage.h"
+#include "dsh/autoresume/watch_frame.h"
 #include "dsh/core/json.h"
 
 namespace {
@@ -369,6 +370,27 @@ int main() {
     s.ReplaceEarlierRuns({});
     Check(s.Decide({}, {}, {"no-such-run"}).empty(), "acknowledge 未知 runId 忽略");
     Check(s.View().find("earlierRuns")->array().empty(), "earlierRuns 仍为空");
+  }
+  // ---- watch 帧必带各自的 streamId（1.9.13 回归：缺 streamId 客户端整帧丢弃）----
+  {
+    const dsh::Json view = dsh::Json(dsh::JsonObject{{std::string("previousRun"),
+                                                      dsh::Json(std::string("settled"))}});
+    const dsh::Json a = dsh::autoresume::BuildWatchFrame("autoresume-1", view);
+    const dsh::Json b = dsh::autoresume::BuildWatchFrame("autoresume-2", view);
+    Check(a.get_string("type") == "item", "watch 帧 type=item");
+    Check(a.get_string("streamId") == "autoresume-1", "首帧/发布帧带本流 streamId");
+    Check(b.get_string("streamId") == "autoresume-2", "不同 watcher 的 streamId 各自不同");
+    Check(a.get_string("streamId") != b.get_string("streamId"), "两条帧的 streamId 不相等");
+    const dsh::Json* av = a.find("value");
+    const dsh::Json* bv = b.find("value");
+    Check(av != nullptr && bv != nullptr && av != bv, "每条帧各自持有 value（不共用对象）");
+    Check(av != nullptr && av->get_string("type") == "session-auto-resume", "value.type 不变");
+    Check(av != nullptr && av->find("view") != nullptr, "value.view 存在");
+    Check(av != nullptr && av->find("view")->get_string("previousRun") == "settled", "view 内容透传");
+    const dsh::Json end = dsh::autoresume::BuildWatchEndFrame("autoresume-1");
+    Check(end.get_string("type") == "end" && end.get_string("streamId") == "autoresume-1",
+          "end 帧形状不变（type=end + streamId）");
+    Check(end.find("value") == nullptr, "end 帧没有 value");
   }
   std::printf("\n%s: failed=%d\n", g_failed == 0 ? "PASS" : "FAIL", g_failed);
   return g_failed == 0 ? 0 : 1;
