@@ -21,13 +21,20 @@
 #include "dsh/core/json.h"
 #include "dsh/session/header.h"
 
-namespace dsh_test {
+namespace {  // 本 TU 私有的打印 helper（见下方注释）
 
+/// 把断言里的值转成可读文本；bool 单独处理，避免打印成 1/0。
+///
+/// **必须是本 TU 的匿名命名空间成员**（1.9.24 回归）：各测试 TU 都自带一份 `Str`，
+/// 若放进 `namespace dsh_test`，链接器会把同名模板当同一个 COMDAT **随机保留其一**，
+/// 断言于是跑到别人的实现上 —— 实测 `ListAgents_Declaration` 直接访问冲突。
+/// `dsh_test` 里只留 `Register`/`Expect` 的**声明**（定义只在 main.cc）。
 template <typename T>
 std::string Str(const T& v) {
   if constexpr (std::is_same_v<T, bool>) {
     return v ? "true" : "false";
   } else if constexpr (std::is_enum_v<T>) {
+    // 枚举没有 operator<<，退化成底层整数，至少能看出对不上哪个值。
     return std::to_string(static_cast<long long>(
         static_cast<std::underlying_type_t<T>>(v)));
   } else {
@@ -36,6 +43,10 @@ std::string Str(const T& v) {
     return os.str();
   }
 }
+
+}  // namespace
+
+namespace dsh_test {
 
 bool Register(const char* name, void (*fn)());
 void Expect(bool ok, const char* file, int line, const char* what,
@@ -56,8 +67,8 @@ void Expect(bool ok, const char* file, int line, const char* what,
 #define EXPECT_EQ(actual, expected)                               \
   dsh_test::Expect((actual) == (expected), __FILE__, __LINE__,   \
                    #actual " == " #expected,                     \
-                   dsh_test::Str((expected)),                     \
-                   dsh_test::Str((actual)))
+                   Str((expected)),                     \
+                   Str((actual)))
 
 namespace {
 

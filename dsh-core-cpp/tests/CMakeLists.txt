@@ -9,9 +9,16 @@ add_executable(dsh_tests
   session_origin_list_tests.cc
   # rc2 S1-a：subagent 工具声明面（纯数据，只 include subagent_ops.h + Json）。
   subagent_tool_tests.cc
+  # 1.9.21 审查低 #15：\s / \S 类内外一致（走真实 FsTools::Grep）。
+  regex_space_tests.cc
+  # 审查 #11：OpenAI 流式 tool call 的累积/交付（StreamToolAccumulator 是纯数据，
+  # 只 include openai.h + Json；名字拼接与 flush 幂等在此逐条断言）。
+  openai_stream_tool_call_tests.cc
 )
 # dsh_llm 只为 include 其公开头（openai.h 的 EndpointPathFor 是 inline，不需要链接实现）。
-target_link_libraries(dsh_tests PRIVATE dsh_foundation dsh_session dsh_llm)
+# dsh_wire 只依赖 dsh_foundation（1.9.21 审查 #8 的 WS 帧长/分片上限测试在这里跑）。
+# dsh_tools：审查 #15 的 regex_space_tests 走真实 FsTools::Grep。
+target_link_libraries(dsh_tests PRIVATE dsh_foundation dsh_session dsh_llm dsh_wire dsh_tools)
 # subagent_ops.cc 单独编进测试目标：**不能**链 dsh_core_engine —— 那会把 quickjs
 # 拖进来，而 quickjs 是 C99 + GNU 扩展（见 tools/CMakeLists.txt 的说明），MSVC 编不过。
 # 本文件只有纯数据（工具声明与文案），不依赖 Engine，所以单编完全够用。
@@ -64,3 +71,15 @@ target_include_directories(dsh_pluginhost_fetch_tests PRIVATE
 )
 target_link_libraries(dsh_pluginhost_fetch_tests PRIVATE dsh_foundation)
 add_test(NAME dsh_pluginhost_fetch_tests COMMAND dsh_pluginhost_fetch_tests)
+
+# 1.9.21 审查中 #10：POSIX 超时杀**整组**（tools/shell.cc 的 setpgid + kill(-pgid)）。
+#
+# 只编 POSIX 分支：Windows 上 ShellTool 走 Job Object，没有进程组语义可验。
+add_executable(dsh_shell_group_tests shell_group_tests.cc main.cc)
+target_compile_features(dsh_shell_group_tests PRIVATE cxx_std_20)
+target_include_directories(dsh_shell_group_tests PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/tools/include
+)
+target_link_libraries(dsh_shell_group_tests PRIVATE dsh_tools)
+add_test(NAME dsh_shell_group_tests COMMAND dsh_shell_group_tests)

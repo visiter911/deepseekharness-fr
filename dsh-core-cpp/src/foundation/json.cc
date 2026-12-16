@@ -181,6 +181,10 @@ namespace {
 
 class Parser final {
  public:
+  /// 嵌套深度上限。512 远大于任何真实负载（会话事件、工具 schema 都在十几层内），
+  /// 同时远小于打穿默认 1 MiB 线程栈所需的层数。
+  static constexpr int kMaxDepth = 512;
+
   explicit Parser(std::string_view t) : t_(t) {}
 
   /// 解析完一个值后，除空白外不应再有内容。
@@ -196,19 +200,38 @@ class Parser final {
   Status ParseValue(Json* out) {
     SkipWs();
     if (pos_ >= t_.size()) return Fail("unexpected end");
+    // 深度上限（1.9.21 审查 #7）：ParseValue/ParseArray/ParseObject 是纯递归，
+    // 没有上限时一个 `[[[[...` 负载就能打穿调用栈（HTTP 体上限 16 MiB 挡不住）。
+    // 只在**进入容器**时计入，标量与退化路径不受影响。
     const char c = t_[pos_];
     switch (c) {
       case 'n': return Literal("null", Json(), out);
       case 't': return Literal("true", Json(true), out);
       case 'f': return Literal("false", Json(false), out);
       case '"': return ParseString(out);
-      case '[': return ParseArray(out);
-      case '{': return ParseObject(out);
+      case '[': return ParseContainer(false, out);
+      case '{': return ParseContainer(true, out);
       default: return ParseNumber(out);
     }
   }
 
+  /// 进入一层容器：计数 +1、超限即报错，退出时 -1（RAII 保证任何返回路径都减一次）。
+  Status ParseContainer(bool object, Json* out) {
+    if (depth_ + 1 > kMaxDepth) {
+      return Status::Error(ErrorCode::kParse, "json: nesting too deep (limit " +
+                             std::to_string(kMaxDepth) + ") at " + std::to_string(pos_));
+    }
+    struct DepthGuard {
+      int* depth;
+      ~DepthGuard() { *depth -= 1; }
+    } guard{&depth_};
+    depth_ += 1;
+    return object ? ParseObject(out) : ParseArray(out);
+  }
+
  private:
+  int depth_ = 0;  ///< 当前容器嵌套层数（ParseContainer 维护）
+
   Status Fail(const char* what) {
     return Status::Error(ErrorCode::kParse,
                          std::string("json: ") + what + " at " + std::to_string(pos_));
@@ -279,6 +302,10 @@ class Parser final {
               cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
             }
           }
+          // **孤立代理项**（1.9.21 审查 #7）：\uD800-\uDFFF 落在代理区间却没有配对，
+          // 直接按码点编码会产出非法 UTF-8（CESU-8 的孤立代理字节），严格客户端
+          // 会判协议错断连。按报告给的第一种处置：替换成 U+FFFD（宽容、不丢整条消息）。
+          if (cp >= 0xd800 && cp <= 0xdfff) cp = 0xfffd;
           if (cp >= 0x10000) {
             s.push_back(static_cast<char>(0xf0 | (cp >> 18)));
             s.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3f)));
@@ -304,19 +331,52 @@ class Parser final {
     return Fail("unterminated string");
   }
 
+  /// 严格按 RFC 8259 的数字文法解析。
+  ///
+  /// 早先的实现只是「把 +/-/./e/数字 一路吃掉再交给 strtod」，于是 `+5`、`01`、
+  /// `1.2.3`、`1e` 都被接受（strtod 解析了前缀，剩下的被当尾随垃圾），而 `1e999`
+  /// 经 strtod 得到 inf，AppendNumber 又会把它 dump 成非法 JSON。
+  /// 现在的文法：
+  ///   number = [ '-' ] int [ frac ] [ exp ]
+  ///   int    = '0' | 1-9 *DIGIT          （禁止前导 + 与前导零）
+  ///   frac   = '.' 1*DIGIT               （小数点后必须有数字）
+  ///   exp    = ('e'|'E') [ '+' | '-' ] 1*DIGIT（指数后必须有数字）
+  /// 最后还要求 strtod 吃满整个片段且结果为有限值。
   Status ParseNumber(Json* out) {
     const std::size_t start = pos_;
-    if (pos_ < t_.size() && (t_[pos_] == '-' || t_[pos_] == '+')) ++pos_;
-    while (pos_ < t_.size()) {
-      const char c = t_[pos_];
-      if ((c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '-' || c == '+') { ++pos_; }
-      else break;
+    const auto is_digit = [this](std::size_t i) {
+      return i < t_.size() && t_[i] >= '0' && t_[i] <= '9';
+    };
+    if (pos_ < t_.size() && t_[pos_] == '-') ++pos_;
+    // int：单独一个 '0'，或以 1-9 开头后跟任意位数字。**不接受**前导零（01）。
+    if (pos_ >= t_.size() || !is_digit(pos_)) return Fail("bad number");
+    if (t_[pos_] == '0') {
+      ++pos_;
+      if (is_digit(pos_)) return Fail("leading zero");
+    } else {
+      while (is_digit(pos_)) ++pos_;
     }
-    if (pos_ == start) return Fail("bad number");
+    // frac：小数点后必须至少一位数字。
+    if (pos_ < t_.size() && t_[pos_] == '.') {
+      ++pos_;
+      if (!is_digit(pos_)) return Fail("bad fraction");
+      while (is_digit(pos_)) ++pos_;
+    }
+    // exp：e/E 后可带符号，但必须至少一位数字。
+    if (pos_ < t_.size() && (t_[pos_] == 'e' || t_[pos_] == 'E')) {
+      ++pos_;
+      if (pos_ < t_.size() && (t_[pos_] == '+' || t_[pos_] == '-')) ++pos_;
+      if (!is_digit(pos_)) return Fail("bad exponent");
+      while (is_digit(pos_)) ++pos_;
+    }
     const std::string buf(t_.substr(start, pos_ - start));
     char* end = nullptr;
     const double v = std::strtod(buf.c_str(), &end);
-    if (end == buf.c_str()) return Fail("bad number");
+    // 必须吃满：`1.2.3` 这种情况上面文法定会在 '.' 之后停住，由尾随内容检查拦下；
+    // 这里再兜一层，防 strtod 自己的方言差异。
+    if (end != buf.c_str() + buf.size()) return Fail("bad number");
+    // isfinite：1e999 这类溢出得 inf，dump 出去就是非法 JSON（JSON 没有 inf/NaN）。
+    if (!std::isfinite(v)) return Fail("number out of range");
     *out = Json(v);
     return Status();
   }

@@ -16,11 +16,18 @@
 #include "dsh/core/bytes.h"
 #include "dsh/core/json.h"
 #include "dsh/core/status.h"
+#include "dsh/core/wire.h"
 #include "dsh/llm/openai.h"
 #include "dsh/team/team_tools.h"
 
-namespace dsh_test {
+namespace {  // 本 TU 私有的打印 helper（见下方注释）
 
+/// 把断言里的值转成可读文本；bool 单独处理，避免打印成 1/0。
+///
+/// **必须是本 TU 的匿名命名空间成员**（1.9.24 回归）：各测试 TU 都自带一份 `Str`，
+/// 若放进 `namespace dsh_test`，链接器会把同名模板当同一个 COMDAT **随机保留其一**，
+/// 断言于是跑到别人的实现上 —— 实测 `ListAgents_Declaration` 直接访问冲突。
+/// `dsh_test` 里只留 `Register`/`Expect` 的**声明**（定义只在 main.cc）。
 template <typename T>
 std::string Str(const T& v) {
   if constexpr (std::is_same_v<T, bool>) {
@@ -36,14 +43,25 @@ std::string Str(const T& v) {
   }
 }
 
+}  // namespace
+
+namespace dsh_test {
+
 bool Register(const char* name, void (*fn)());
 void Expect(bool ok, const char* file, int line, const char* what,
             const std::string& expected, const std::string& actual);
 
 /// ErrorCode 打印成 wire 字符串，失败信息才看得懂。
+///
+/// 同样是**本 TU 私有**重载（放在上面的匿名命名空间里）：放进 `dsh_test` 会与
+/// 其它 TU 的同名重载形成 ODR 冲突。
+namespace {
+
 std::string Str(const dsh::ErrorCode& code) {
   return std::string("ErrorCode(") + dsh::ErrorCodeName(code) + ")";
 }
+
+}  // namespace
 
 }  // namespace dsh_test
 
@@ -60,8 +78,8 @@ std::string Str(const dsh::ErrorCode& code) {
     const auto dsh_expected_ = (expected);                                   \
     ::dsh_test::Expect(static_cast<bool>(dsh_actual_ == dsh_expected_),      \
                        __FILE__, __LINE__, #actual " == " #expected,         \
-                       ::dsh_test::Str(dsh_expected_),                        \
-                       ::dsh_test::Str(dsh_actual_));                        \
+                       Str(dsh_expected_),                        \
+                       Str(dsh_actual_));                        \
   } while (0)
 
 #define RUN_TEST(fn)                                                         \
@@ -767,4 +785,119 @@ RUN_TEST(TeamToolSchemasUseTopLevelRequired) {
     const dsh::Json* required = schema.find("required");
     EXPECT_TRUE(required != nullptr && required->is_array());
   }
+}
+
+// ---- 1.9.21 审查 #7：JSON 递归深度上限 / 严格数字文法 / 孤立代理项 ----
+RUN_TEST(Json_NestingDepthLimit) {
+  // 512 层以内正常。
+  std::string deep(500, '[');
+  deep += std::string(500, ']');
+  dsh::Json ok;
+  EXPECT_TRUE(dsh::Json::Parse(deep, &ok).ok());
+  // 超过上限必须报错，而不是把调用栈打穿。
+  std::string too_deep(2000, '[');
+  too_deep += std::string(2000, ']');
+  dsh::Json bad;
+  const dsh::Status st = dsh::Json::Parse(too_deep, &bad);
+  EXPECT_TRUE(!(st.ok()));
+  EXPECT_TRUE(st.message().find("too deep") != std::string::npos);
+  // 对象嵌套同理。
+  std::string obj_deep;
+  for (int i = 0; i < 2000; ++i) obj_deep += "{\"a\":";
+  for (int i = 0; i < 2000; ++i) obj_deep += "}";
+  dsh::Json bad2;
+  EXPECT_TRUE(!(dsh::Json::Parse(obj_deep, &bad2).ok()));
+}
+
+RUN_TEST(Json_NumberGrammarStrict) {
+  // 合法。
+  for (const char* text : {"0", "-0", "5", "-5", "1.5", "-1.5", "1e10", "1E+10",
+                          "1e-10", "0.001", "123456789012345678"}) {
+    dsh::Json v;
+    EXPECT_TRUE(dsh::Json::Parse(text, &v).ok());
+  }
+  // 非法：前导 +、前导零、多个小数点、残缺指数、inf 溢出。
+  for (const char* text : {"+5", "01", "-01", "1.2.3", "1e", "1e+", ".5", "5.",
+                          "1e999", "-1e999", "1.5e"}) {
+    dsh::Json v;
+    EXPECT_TRUE(!(dsh::Json::Parse(text, &v).ok()));
+  }
+}
+
+RUN_TEST(Json_LoneSurrogateBecomesReplacement) {
+  // 孤立高代理项与孤立低代理项都要变成 U+FFFD（EF BF BD），不能产出非法 UTF-8。
+  for (const char* text : {"\"\\ud800\"", "\"\\udfff\"", "\"a\\ud83d\""}) {
+    dsh::Json v;
+    EXPECT_TRUE(dsh::Json::Parse(text, &v).ok());
+    const std::string s = v.as_string();
+    EXPECT_TRUE(s.find("\xef\xbf\xbd") != std::string::npos);
+  }
+  // 合法代理对仍合成 emoji（不能被替换掉）。
+  dsh::Json emoji;
+  EXPECT_TRUE(dsh::Json::Parse("\"\\ud83d\\ude00\"", &emoji).ok());
+  EXPECT_EQ(emoji.as_string(), std::string("\xf0\x9f\x98\x80"));
+}
+
+// ---- 1.9.21 审查 #8：WebSocket 帧长 / 分片累积上限 ----
+RUN_TEST(WsParserRejectsOversizedFrame) {
+  dsh::WsFrameParser parser;
+  // 手造一个 127 形态的帧头，声明长度比 16 MiB 上限大 1 字节，且**不带负载**。
+  // 没有上限时解析器只会「等更多字节」，buf_ 随输入无限增长。
+  std::string head;
+  head.push_back(static_cast<char>(0x81));  // fin + text
+  head.push_back(static_cast<char>(127));   // 127 形态
+  const std::uint64_t huge = dsh::WsFrameParser::kMaxFrameBytes + 1;
+  for (int i = 7; i >= 0; --i) {
+    head.push_back(static_cast<char>((huge >> (8 * i)) & 0xffu));
+  }
+  parser.Feed(head.data(), head.size());
+  dsh::WsFrame frame;
+  bool ready = false;
+  const dsh::Status st = parser.TryTake(&frame, &ready);
+  EXPECT_TRUE(!(st.ok()));
+  EXPECT_TRUE(st.message().find("exceeds") != std::string::npos);
+  EXPECT_TRUE(!(ready));
+}
+
+RUN_TEST(WsParserRejectsOversizedFragmentMessage) {
+  // 单帧都在上限内，但拼起来超过消息上限 -> 必须报错，而不是继续囤 buf_。
+  dsh::WsFrameParser parser;
+  const std::size_t chunk = dsh::WsFrameParser::kMaxMessageBytes / 2 + 1024;
+  // 首片：opcode=text(0x1)、非 fin；负载 > 65535 必须用 127 形态（64 位长度）。
+  auto feed_fragment = [&](std::uint8_t opcode, bool fin, std::size_t len) {
+    std::string f;
+    f.push_back(static_cast<char>((fin ? 0x80 : 0x00) | opcode));
+    f.push_back(static_cast<char>(127));
+    const std::uint64_t wide = static_cast<std::uint64_t>(len);
+    for (int i = 7; i >= 0; --i) {
+      f.push_back(static_cast<char>((wide >> (8 * i)) & 0xffu));
+    }
+    f.append(len, 'a');
+    parser.Feed(f.data(), f.size());
+  };
+  feed_fragment(0x1, false, chunk);
+  dsh::WsFrame frame;
+  bool ready = false;
+  EXPECT_TRUE(parser.TryTake(&frame, &ready).ok());  // 首片只累积，不产出帧
+  EXPECT_TRUE(!(ready));
+  // 第二片拼上去就超限。
+  feed_fragment(0x0, false, chunk);
+  const dsh::Status st = parser.TryTake(&frame, &ready);
+  EXPECT_TRUE(!(st.ok()));
+  EXPECT_TRUE(st.message().find("exceeds") != std::string::npos);
+}
+
+RUN_TEST(WsParserAcceptsNormalFrame) {
+  // 回归：正常小帧仍然能取到（上限没把正常路径误伤）。
+  dsh::WsFrameParser parser;
+  dsh::WsFrame out_frame;
+  out_frame.opcode = dsh::WsOpcode::kText;
+  out_frame.payload = "hello";
+  const std::string bytes = dsh::WsEncodeFrame(out_frame, false);
+  parser.Feed(bytes.data(), bytes.size());
+  dsh::WsFrame got;
+  bool ready = false;
+  EXPECT_TRUE(parser.TryTake(&got, &ready).ok());
+  EXPECT_TRUE(ready);
+  EXPECT_EQ(got.payload, std::string("hello"));
 }

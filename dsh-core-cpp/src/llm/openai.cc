@@ -312,73 +312,8 @@ class ChunkedDecoder final {
 
 // ---- SSE 行解析 ----
 //
-// 按 SSE 规范累积 data: 行，到空行才派发；这样多行 data 不会被拆成半个 JSON。
-class SseLineParser final {
- public:
-  using EventFn = std::function<Status(std::string_view)>;
-
-  SseLineParser(EventFn fn, bool* stop) : fn_(std::move(fn)), stop_(stop) {}
-
-  Status Feed(const char* data, std::size_t n) {
-    if (stop_ && *stop_) return Status();
-    buf_.append(data, n);
-    std::size_t start = 0;
-    for (;;) {
-      const std::size_t nl = buf_.find('\n', start);
-      if (nl == std::string::npos) break;
-      std::string_view line(buf_.data() + start, nl - start);
-      start = nl + 1;
-      if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-      Status st = OnLine(line);
-      if (!st || (stop_ && *stop_)) {
-        buf_.erase(0, start);
-        return st;
-      }
-    }
-    buf_.erase(0, start);
-    return Status();
-  }
-
-  // 流在最后一行没有换行时就结束时，把残余行当作一行处理。
-  Status Finish() {
-    if (stop_ && *stop_) return Status();
-    if (!buf_.empty()) {
-      std::string_view line(buf_);
-      if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-      buf_.clear();
-      Status st = OnLine(line);
-      if (!st || (stop_ && *stop_)) return st;
-    }
-    return Dispatch();
-  }
-
- private:
-  Status OnLine(std::string_view line) {
-    if (line.empty()) return Dispatch();
-    if (line.front() == ':') return Status();  // 注释/心跳
-    const std::size_t colon = line.find(':');
-    if (colon == std::string_view::npos) return Status();
-    const std::string_view field = line.substr(0, colon);
-    if (field != "data") return Status();  // event/id/retry 用不上
-    std::string_view value = line.substr(colon + 1);
-    if (!value.empty() && value.front() == ' ') value.remove_prefix(1);
-    if (!pending_.empty()) pending_.push_back('\n');
-    pending_.append(value);
-    return Status();
-  }
-
-  Status Dispatch() {
-    if (pending_.empty()) return Status();
-    std::string payload = std::move(pending_);
-    pending_.clear();
-    return fn_(payload);
-  }
-
-  EventFn fn_;
-  bool* stop_ = nullptr;
-  std::string buf_;
-  std::string pending_;
-};
+// 定义见 openai.h 的 SseLineParser（挪出去是为了能脱离网络单测分帧行为：
+// [DONE] 与多行 data 的派发直接决定工具调用交付时机，属于审查 #11 的接线面）。
 
 // ---- 请求体 ----
 //
@@ -932,6 +867,7 @@ bool MapOpenAiFinishReason(std::string_view raw, LlmFinishReason* out, std::stri
 }
 
 /// 同 MapOpenAiFinishReason，但把失败直接变成 Status（原版在流里抛过）。
+/// 同 MapOpenAiFinishReason，但把失败直接变成 Status（原版在流里抛过）。
 Status OpenAiFinishReasonOrError(std::string_view raw, LlmFinishReason* out) {
   std::string message;
   if (MapOpenAiFinishReason(raw, out, &message)) return Status();
@@ -1041,11 +977,19 @@ struct ExchangeResult {
 
 using EventHandler = std::function<Status(std::string_view)>;
 
+/// 流正常结束后的一次性回调（[DONE] / 长度读完 / 对端关闭三条出口都会走）。
+///
+/// 为什么放在传输层而不是让调用方在 Stream() 返回后再做：`result->stopped`
+/// 只有这里知道，而「工具调用还要不要补交付」正取决于它（审查 #11 ①：
+/// 网关只发 [DONE] 不发 finish_reason 时，交付只能靠这条出口）。
+typedef std::function<Status(const ExchangeResult&)> StreamEndHandler;
+
 // 响应头与响应体的读都走 `reads` 这一个读口：默认直连 conn->ReadSome（与改动前
 // 逐字节一致），req.idle_timeout_ms > 0 时换成空闲超时看门狗
 // （dsh/llm/stream_idle_timeout.h，原版 idleWatchdog 的等价物）。
 Status ExchangeJson(const LlmRequest& req, const ExchangeOptions& opts,
-                    const EventHandler& on_event, ExchangeResult* result) {
+                    const EventHandler& on_event, ExchangeResult* result,
+                    const StreamEndHandler& on_stream_end = nullptr) {
   UrlParts url;
   Status st = ParseBaseUrl(req.base_url, &url);
   if (!st) return st;
@@ -1262,10 +1206,62 @@ Status ExchangeJson(const LlmRequest& req, const ExchangeOptions& opts,
     result->stopped = done;
     result->raw_probe = std::move(raw_probe);
   }
+  // 审查 #11 ①：流已到这条「正常收尾」出口（[DONE] / 长度读完 / 对端关闭都
+  // 汇聚到这里），把收尾信号交给调用方补交一次工具调用。错误路径（上面的
+  // return）不走这里 —— 失败不交付半成品，与原行为一致。
+  if (on_stream_end != nullptr && result != nullptr) {
+    st = on_stream_end(*result);
+    if (!st) return st;
+  }
   return Status();
 }
 
 }  // namespace
+
+void StreamToolAccumulator::Absorb(const Json& tool_calls) {
+  if (!tool_calls.is_array()) return;
+  for (const auto& tc : tool_calls.array()) {
+    if (!tc.is_object()) continue;
+    const std::int64_t idx = tc.get_int64("index", 0);
+    auto& slot = acc_[idx];
+    const std::string id = StrMember(tc, "id");
+    if (!id.empty()) slot.id = id;
+    const Json* fn = tc.find("function");
+    if (fn == nullptr || !fn->is_object()) continue;
+    const std::string nm = StrMember(*fn, "name");
+    if (!nm.empty()) {
+      // 名字拼接规则见头文件注释：首片赋值 / 完全相同忽略 / 前缀补全替换
+      // / 已是重复片段忽略 / 其余拼接。**绝不能**直接覆盖——那会把被拆成
+      // 两片的名字截掉前半截。
+      const std::size_t hl = slot.name.size();
+      if (hl == 0) {
+        slot.name = nm;
+      } else if (nm.size() >= hl && nm.compare(0, hl, slot.name) == 0) {
+        // `nm` 以已存名为前缀：更完整的名字（增量补全的常见形态），替换。
+        if (nm != slot.name) slot.name = nm;
+      } else if (slot.name.size() >= nm.size() &&
+                 slot.name.compare(0, nm.size(), nm) == 0) {
+        // `nm` 是已存名的前缀：重复片段，保留更长的那个（什么都不做）。
+      } else {
+        slot.name += nm;
+      }
+    }
+    if (const Json* args = fn->find("arguments");
+        args != nullptr && args->is_string()) {
+      slot.arguments += args->as_string();
+    }
+  }
+}
+
+/// @inheritdoc
+bool StreamToolAccumulator::FlushInto(LlmDelta* delta) {
+  if (acc_.empty() || delta == nullptr) return false;
+  // 按 index 升序交付（std::map 天然有序，与「同一次 assistant 消息里工具
+  // 调用按 index 排列」的语义一致）。
+  for (auto& kv : acc_) delta->tool_calls.push_back(kv.second);
+  acc_.clear();
+  return true;
+}
 
 const char* LlmFinishReasonName(LlmFinishReason reason) {
   switch (reason) {
@@ -1323,15 +1319,34 @@ Status OpenAiClient::Stream(const LlmRequest& req, DeltaCallback on_delta,
   const std::string path = llm_headers::EndpointPathFor(url.path, "/chat/completions");
 
   bool saw_finish = false;  // 见过 finish_reason（少数网关不发 [DONE]）
-  // 工具调用累积槽：index -> 完整调用（流式分片要拼完才能交给上层）。
-  std::map<std::int64_t, LlmToolCall> tool_acc;
+
+  // 工具调用累积器（审查 #11）：index -> 完整调用（流式分片拼完才交给上层）。
+  StreamToolAccumulator tool_acc;
+
+  // 非 JSON `data:` 行的计数，仅用于错误信息里说明「跳过了几条」。
+  std::size_t skipped_non_json = 0;
+
+  // 把累积好的工具调用交付一次。**幂等**：没有累积内容时什么都不发。
+  //
+  // 审查 #11 ①：原实现只在 finish_reason 分支里交付，于是 [DONE] 但不带
+  // finish_reason、或 finish_reason 非字符串时，拼好的调用永远不交付。现在
+  // 三条出口（finish_reason / [DONE] / 循环退出）都调它一次，多调不会重复。
+  auto flush_tool_calls = [&]() -> Status {
+    LlmDelta d;
+    if (!tool_acc.FlushInto(&d)) return Status();
+    return on_delta(d);
+  };
 
   auto handle_event = [&](std::string_view payload) -> Status {
     if (payload.empty()) return Status();
     Json chunk;
     Status pst = Json::Parse(payload, &chunk);
     if (!pst) {
-      return Status::Error(ErrorCode::kParse, "llm: SSE data 不是合法 JSON: " + pst.message());
+      // 审查 #11 ④：非 JSON 的 `data:` 行（心跳、注释性文本、网关调试输出）
+      // 原实现当致命解析错误终止整条流。只有**明确的 JSON 解析失败**才宽容：
+      // 记一笔并跳过；其余（传输 / 看门狗）错误仍各自上报。
+      ++skipped_non_json;
+      return Status();
     }
     if (!chunk.is_object()) return Status();
     pst = ErrorFromJson(chunk);
@@ -1347,79 +1362,73 @@ Status OpenAiClient::Stream(const LlmRequest& req, DeltaCallback on_delta,
     if (choices == nullptr || !choices->is_array() || choices->array().empty()) {
       return Status();
     }
+    // 只认 choices[0]（原版同口径：`choices[0]` 的第一条）。
     const Json* first = choices->at(0);
     if (first == nullptr || !first->is_object()) return Status();
-    if (const Json* fr = first->find("finish_reason"); fr != nullptr && !fr->is_null()) {
-      saw_finish = true;
-      // 原版只认字符串形式的 finish_reason（openai-completions.js:374 `if
-      // (choice.finish_reason)`）；不是字符串就当没收到，保持原行为。
-      if (!fr->is_string()) return Status();
-      const std::string raw_finish = fr->as_string();
-      // 先取终止原因：原版对 content_filter / network_error / 未知取值直接
-      // 当错误终止（mapStopReason 的 default 分支），不会把它们当成一次
-      // 成功完成。这里也必须先报错，不能先把 tool_calls 交出去。
-      LlmFinishReason finish = LlmFinishReason::kUnknown;
-      pst = OpenAiFinishReasonOrError(raw_finish, &finish);
-      if (!pst) return pst;
-      // 流结束时把累积好的工具调用一次性交出去。
-      if (!tool_acc.empty()) {
+
+    // ---- 1. 先处理 delta（含正文 / 思考 / 工具调用分片） ----
+    //
+    // 审查 #11 ③：原实现先判 finish_reason 并在那里 return，于是同一个
+    // chunk 里「finish_reason + 最后一段正文/工具调用」时 delta 被整个丢掉
+    // （网关把收尾与最后一片合并在一个 chunk 很常见）。现在唯一会提前 return
+    // 的是「delta 本身不存在」，两者互不短路。
+    const Json* delta = first->find("delta");
+    const bool has_delta = delta != nullptr && delta->is_object();
+    if (has_delta) {
+      // 工具调用：流式分片交给累积器（拼接规则见 StreamToolAccumulator）。
+      if (const Json* tcs = delta->find("tool_calls")) {
+        tool_acc.Absorb(*tcs);
+      }
+
+      // 正文优先；思考字段两种写法都要认（DeepSeek 系用 reasoning_content，
+      // 部分兼容网关用 reasoning）。思考绝不能当正文追加。
+      const std::string content = StrMember(*delta, "content");
+      if (!content.empty()) {
         LlmDelta d;
-        for (auto& kv : tool_acc) d.tool_calls.push_back(kv.second);
-        tool_acc.clear();
+        d.is_reasoning = false;
+        d.text = content;
         pst = on_delta(d);
         if (!pst) return pst;
       }
-      // 终止帧：在内容片段之后把「为何停下」交给上层。它不带内容，
-      // 只有 finish_reason；接线层不读它也不会影响已发内容（向后兼容）。
-      LlmDelta terminal;
-      terminal.finish_reason = finish;
-      return on_delta(terminal);
-    }
-    const Json* delta = first->find("delta");
-    if (delta == nullptr || !delta->is_object()) return Status();
-
-    // 工具调用：流式分片，按 index 累积 id/name/arguments，
-    // 在 finish_reason 到达时一次性交给上层（上层要的是完整调用）。
-    if (const Json* tcs = delta->find("tool_calls");
-        tcs != nullptr && tcs->is_array()) {
-      for (const auto& tc : tcs->array()) {
-        if (!tc.is_object()) continue;
-        const std::int64_t idx = tc.get_int64("index", 0);
-        auto& slot = tool_acc[idx];
-        const std::string id = StrMember(tc, "id");
-        if (!id.empty()) slot.id = id;
-        if (const Json* fn = tc.find("function");
-            fn != nullptr && fn->is_object()) {
-          const std::string nm = StrMember(*fn, "name");
-          if (!nm.empty()) slot.name = nm;
-          if (const Json* args = fn->find("arguments");
-              args != nullptr && args->is_string()) {
-            slot.arguments += args->as_string();
-          }
-        }
+      for (const char* key : {"reasoning_content", "reasoning"}) {
+        const std::string reasoning = StrMember(*delta, key);
+        if (reasoning.empty()) continue;
+        LlmDelta d;
+        d.is_reasoning = true;
+        d.text = reasoning;
+        pst = on_delta(d);
+        if (!pst) return pst;
       }
     }
 
-    // 正文优先；思考字段两种写法都要认（DeepSeek 系用 reasoning_content，
-    // 部分兼容网关用 reasoning）。思考绝不能当正文追加。
-    const std::string content = StrMember(*delta, "content");
-    if (!content.empty()) {
-      LlmDelta d;
-      d.is_reasoning = false;
-      d.text = content;
-      pst = on_delta(d);
-      if (!pst) return pst;
-    }
-    for (const char* key : {"reasoning_content", "reasoning"}) {
-      const std::string reasoning = StrMember(*delta, key);
-      if (reasoning.empty()) continue;
-      LlmDelta d;
-      d.is_reasoning = true;
-      d.text = reasoning;
-      pst = on_delta(d);
-      if (!pst) return pst;
-    }
-    return Status();
+    // ---- 2. 再处理 finish_reason（可能与本 chunk 的 delta 同时出现） ----
+    const Json* fr = first->find("finish_reason");
+    if (fr == nullptr || fr->is_null()) return Status();
+    saw_finish = true;
+    // 原版只认字符串形式的 finish_reason（openai-completions.js:374 `if
+    // (choice.finish_reason)`）；不是字符串就当没收到，保持原行为。
+    //
+    // 审查 #11 ①：这里**不再**提前 return —— 累积的工具调用仍由下面的
+    // flush 交出，不会因为 finish_reason 形状异常而整轮丢失。
+    if (!fr->is_string()) return Status();
+    const std::string raw_finish = fr->as_string();
+    // 终止原因优先：原版对 content_filter / network_error / 未知取值直接当
+    // 错误终止（mapStopReason 的 default 分支），不会把它们当成一次成功完成。
+    // 所以先报错，且**在交付工具调用之前**报错（保持「失败不交付半成品」）。
+    LlmFinishReason finish = LlmFinishReason::kUnknown;
+    pst = OpenAiFinishReasonOrError(raw_finish, &finish);
+    if (!pst) return pst;
+
+    // ---- 3. 交付累积好的工具调用，再发终止帧 ----
+    // 审查 #11 ①：交付与 finish_reason 解耦（flush_tool_calls 在 [DONE] 与
+    // 循环退出处也会调用一次，幂等不重复）。
+    pst = flush_tool_calls();
+    if (!pst) return pst;
+    // 终止帧：在内容片段之后把「为何停下」交给上层。它不带内容，
+    // 只有 finish_reason；接线层不读它也不会影响已发内容（向后兼容）。
+    LlmDelta terminal;
+    terminal.finish_reason = finish;
+    return on_delta(terminal);
   };
 
   ExchangeOptions opts;
@@ -1434,19 +1443,35 @@ Status OpenAiClient::Stream(const LlmRequest& req, DeltaCallback on_delta,
         if (!req.stream) return HandleFullResponse(std::string(payload), on_delta, on_usage);
         return handle_event(payload);
       },
-      &result);
+      &result,
+      // 审查 #11 ①③④：传输层结束后再补一次交付。走到这里说明流确实收尾了
+      // （[DONE] / 长度读完 / 对端关闭），此时 tool_acc 里若还留着调用，就说明
+      // 网关没发 finish_reason —— 不补就永久丢。flush 幂等，正常路径下这里是空操作。
+      [&](const ExchangeResult&) -> Status { return flush_tool_calls(); });
   if (!st) return st;
 
   if (!req.stream) return Status();
+  // 审查 #11 ①：循环退出的出口也交付一次。走到这里说明流已经走完（对端关闭 /
+  // [DONE] / 长度读完），如果网关既没发 finish_reason 也没发 [DONE]，前面两条
+  // 出口都没触发 —— 这时若不 flush，已拼好的工具调用就永久丢失。幂等。
+  st = flush_tool_calls();
+  if (!st) return st;
 
   // 流式：SSE 尾部没有换行的最后一行已由 ExchangeJson 消化；
   // 这里只剩「流是不是正常收尾」的判定。
+  //
+  // 非 JSON 的 data 行只跳过不致命（审查 #11 ④）；把它们记进错误信息，
+  // 免得「跳过了一堆垃圾、最后一个字都没有」看起来像正常空回复。
   if (!result.stopped && !saw_finish) {
-    return Status::Error(
-        ErrorCode::kTransport,
-        "llm: 流在 [DONE] 前被关闭（可能是网关/网络中断，可重试）; 已收 " +
-            std::to_string(result.raw_probe.size()) + " 字节，开头: " +
-            Truncate(result.raw_probe, 200));
+    std::string detail = "已收 " + std::to_string(result.raw_probe.size()) +
+                         " 字节，开头: " + Truncate(result.raw_probe, 200);
+    if (skipped_non_json > 0) {
+      detail += "；另跳过 " + std::to_string(skipped_non_json) +
+                " 条非 JSON 的 data 行";
+    }
+    return Status::Error(ErrorCode::kTransport,
+                         "llm: 流在 [DONE] 前被关闭（可能是网关/网络中断，可重试）; " +
+                             detail);
   }
   return Status();
 }

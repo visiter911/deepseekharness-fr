@@ -79,9 +79,28 @@ const NOTES = {
     lines: ['上一轮构建，保留作回退'],
   },
 
+  'DSH-1.9.24-arm64-v8a.apk': {
+    title: 'DSH 1.9.24 · arm64-v8a',
+    tag: '推荐',
+    lines: [
+      '审查报告剩余修复：lan-bridge 配对鉴权加固、WS/JSON 加固、shell 进程组与 PTY 时限、OpenAI 流式 tool call、FFI 命名空间与 Dart 错误串释放、下载页保留名、插件页按钮接线',
+      '实测状态：x86_64 在 android-16 模拟器实测「你好」正常回复无 400；设置 → 插件管理 → 「打开插件页」可正常打开并列出运行时插件（此前无响应）；logcat 无 Flutter exception/FATAL；arm64 提交用户真机验证',
+      'versionCode 2045',
+    ],
+  },
+  'DSH-1.9.24-x86_64.apk': {
+    title: 'DSH 1.9.24 · x86_64',
+    tag: '模拟器',
+    lines: [
+      '安卓模拟器 / x86 设备用这个',
+      '与 arm64 版功能完全相同，只是 ABI 不同',
+      '已在 android-16 x86_64 模拟器实测：对话正常、插件页可打开（运行时插件清单可见）',
+      'versionCode 4045',
+    ],
+  },
   'DSH-1.9.23-arm64-v8a.apk': {
     title: 'DSH 1.9.23 · arm64-v8a',
-    tag: '推荐',
+    tag: '历史',
     lines: [
       '审查修复批次：shims 被 .gitignore 误伤 / embed 缺失 FATAL；调度 fire UAF；tar size 溢出；Crc32 竞争；subagent 锁 / 线程回收 / 序号 / 异常回滚 / SessionOriginUnlisted',
       '实测状态：x86_64 在 android-16 模拟器实测「你好」正常回复、会话页/设置页/统计页正常、无 400、logcat 无 Flutter exception/FATAL；arm64 与插件页运行时提交用户真机验证',

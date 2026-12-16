@@ -114,6 +114,17 @@ class WsFrameParser final {
   /// @param ready 是否取到一帧。
   Status TryTake(WsFrame* out, bool* ready);
 
+   /// 单帧负载上限（字节）。与 HTTP 请求体上限一致，都是 16 MiB。
+  ///
+  /// 1.9.21 审查 #8：127 分支的 64 位长度原先只检查最高位与 32 位截断，
+  /// 没有与任何上限比较；`len > buf_.size() - base - header` 时直接等更多字节，
+  /// `buf_` 随网络输入无限增长 —— 对端声明一个巨大长度再慢慢灌字节即可耗尽内存。
+  static constexpr std::size_t kMaxFrameBytes = 16u * 1024u * 1024u;
+
+  /// 分片消息累积上限（字节）。控制帧可插在分片之间，所以重组的整条消息
+  /// 另给它一个上限，同样 16 MiB。
+  static constexpr std::size_t kMaxMessageBytes = 16u * 1024u * 1024u;
+
  private:
   std::string buf_;
 };

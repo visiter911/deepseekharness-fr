@@ -748,7 +748,9 @@ void Server::ServeConnection(std::unique_ptr<Connection>, std::string key) {
         reply.opcode = WsOpcode::kClose;
         const std::string bytes = WsEncodeFrame(reply, false);
         conn->WriteAll(bytes.data(), bytes.size());
-        stopping_.store(false);
+        // **不要**在这里复位 stopping_（1.9.21 审查 #6）：它是 Start/Stop 共用的
+        // 停机标志，任意客户端发一个 Close 帧就能在 Stop() 进行中把它改回 false，
+        // 使仍活着的读循环/accept 循环继续跑下去。这里只回 Close 帧并结束**本条连接**。
         goto done;
       } else if (frame.opcode == WsOpcode::kPing) {
         WsFrame pong;

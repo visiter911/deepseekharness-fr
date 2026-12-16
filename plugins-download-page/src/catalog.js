@@ -48,6 +48,13 @@ export const MAX_NOTE_CHARS = 500
 /** 文件名长度上限（Windows MAX_PATH 的安全余量）。 */
 export const MAX_NAME_CHARS = 200
 
+/** Windows 保留设备名（大小写不敏感，比较时去扩展名）。 */
+export const WINDOWS_DEVICE_NAMES = [
+  'con', 'prn', 'aux', 'nul',
+  'com1', 'com2', 'com3', 'com4', 'com5', 'com6', 'com7', 'com8', 'com9',
+  'lpt1', 'lpt2', 'lpt3', 'lpt4', 'lpt5', 'lpt6', 'lpt7', 'lpt8', 'lpt9',
+]
+
 /** 内部状态/签名附属文件的后缀，禁止登记。 */
 const INTERNAL_SUFFIXES = ['.tmp', '.idsig']
 
@@ -74,6 +81,21 @@ export function checkName(name) {
   }
   if (name.startsWith('.')) {
     return { ok: false, code: 'invalid-filename', message: '不接受隐藏文件名（以 "." 开头）：' + name }
+  }
+  // Windows 落盘规则（本页产出的文件常常经 Windows 客户端下载/解压，名字必须在那里也合法）：
+  //   * 保留设备名 CON/PRN/AUX/NUL/COM1-9/LPT1-9 —— 按**去扩展名的 basename**比，
+  //     大小写不敏感（`con.txt`、`Com1.zip` 同样是设备名）；
+  //   * 尾部空格或点会让 Windows 在写盘时悄悄改名/截断，直接不接受；
+  //   * `:*?"<>|` 在 Windows 上不能出现在文件名里（冒号还会被当成 NTFS 数据流分隔）。
+  const baseName = name.split('.')[0].toLowerCase()
+  if (WINDOWS_DEVICE_NAMES.includes(baseName)) {
+    return { ok: false, code: 'reserved-name', message: 'Windows 保留设备名不能登记：' + name }
+  }
+  if (name.endsWith(' ') || name.endsWith('.')) {
+    return { ok: false, code: 'invalid-filename', message: '文件名不能以空格或句点结尾：' + JSON.stringify(name) }
+  }
+  if (/[:*?"<>|]/.test(name)) {
+    return { ok: false, code: 'invalid-filename', message: '文件名含 Windows 非法字符（: * ? " < > |）：' + name }
   }
   if (RESERVED_NAMES.includes(name.toLowerCase())) {
     return { ok: false, code: 'reserved-name', message: '保留名不能登记：' + name }

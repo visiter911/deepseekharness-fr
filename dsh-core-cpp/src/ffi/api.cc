@@ -94,9 +94,21 @@ char* MallocCopy(const char* data, std::size_t size) {
 }
 
 /// 写 err_out（可为 NULL）。长度截断到 INT_MAX 以下没有意义，这里不截断。
+///
+/// 所有权：错误串用 std::malloc 分配，调用方读完必须用 dsh_free 释放
+/// （Dart 侧 native_kernel.dart 的 freeResult 就是这么做的——1.9.21 审计低 #18
+/// 之前那里只释放了指针容器、没释放字符串本体）。
+/// err_out 未预先置空时也先把旧值置空，避免把分配失败的 nullptr 留给调用方误按
+/// 「有错误」解读；所有错误路径要么写成功、要么保持 nullptr。
 void SetError(char** err_out, const char* message) {
   if (err_out == nullptr) return;
-  *err_out = MallocCopy(message, std::strlen(message));
+  if (message == nullptr) {
+    *err_out = nullptr;
+    return;
+  }
+  // 先分配再把结果写回：分配失败时调用方看到 nullptr，而不是半句话。
+  char* const copy = MallocCopy(message, std::strlen(message));
+  *err_out = copy;
 }
 
 /// 未挂载 wire/router 时的兜底响应：完整的 HTTP/1.1 字节，客户端可直接喂给
@@ -414,8 +426,9 @@ void dsh_engine_stop(dsh_engine* engine) {
 
 }  // extern "C"
 
-namespace dsh::ffi {
-
+// 这里**不能**再写 `namespace dsh::ffi {`：本文件外层已经是 `namespace dsh::ffi`
+// （:316 打开），重复打开会把 HandleHttpInProcess 定义进 `dsh::ffi::dsh::ffi`，
+// 与 api.h:137 的声明不是同一符号（1.9.21 审计中 #9）。
 bool HandleHttpInProcess(dsh_engine* engine, const HttpCall& call, std::string* resp) {
   try {
     const Acquired acquired = AcquireEngine(engine);
@@ -432,5 +445,4 @@ bool HandleHttpInProcess(dsh_engine* engine, const HttpCall& call, std::string* 
   }
 }
 
-}  // namespace dsh::ffi
 }  // namespace dsh::ffi

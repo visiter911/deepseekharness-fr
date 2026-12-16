@@ -23,6 +23,7 @@ import {
 } from './src/identity.js'
 import { decideEndpoint, effectivePolicy } from './src/policy.js'
 import { importPhoneSession } from './src/import-session.js'
+import { PairingGate, DEFAULT_PAIRING_WINDOW_MS, admitPairing } from './src/pairing.js'
 import {
   NonceTable, ensureStateDir, findPeer, readPeers, readPolicy, statePaths, upsertPeer, writePeers,
 } from './src/state.js'
@@ -161,7 +162,7 @@ export function mountBridgeRoutes(server, state, deps) {
       kind: 'exact',
       path: PAIR_PATH,
       auth: 'anonymous',
-      handler: (req, res) => { void handlePair(req, res, state, deps.pairingEnabled) },
+      handler: (req, res) => { void handlePair(req, res, state, deps.pairingGate) },
     }),
     server.register({
       kind: 'exact',
@@ -191,28 +192,51 @@ export function mountBridgeRoutes(server, state, deps) {
   ]
 }
 
-/** Pairing: record one device public key. */
-async function handlePair(req, res, state, pairingEnabled) {
+/**
+ * Route-level pairing handler, exported so the suite can drive real requests
+ * through it (403 closed / 429 throttled / 409 already-paired) without standing
+ * up a TLS listener.
+ * @param req - the incoming request.
+ * @param res - the response to write.
+ * @param state - bridge state.
+ * @param gate - the pairing gate.
+ * @returns when the response has been written.
+ */
+/** @returns the source address of one request, for per-address throttling. */
+function sourceAddress(req) {
+  const remote = req.socket?.remoteAddress
+  return typeof remote === 'string' && remote.length > 0 ? remote : 'unknown'
+}
+
+/**
+ * Pairing: record one device public key, but only when a human opened the
+ * deliberate-pairing window and the source address still has budget.
+ *
+ * Refusals are checked before the body is parsed and before any state changes,
+ * so a refused request never writes 'peers.json' and never extends trust.
+ *
+ * @param req - the incoming request.
+ * @param res - the response to write.
+ * @param state - bridge state (peers plus paths).
+ * @param gate - PairingGate holding the open window and attempt budgets.
+ */
+async function handlePair(req, res, state, gate) {
   if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'method-not-allowed' })
-  if (pairingEnabled === false) return sendJson(res, 403, { ok: false, error: 'pairing-disabled' })
+  const ip = sourceAddress(req)
   const body = await readJsonBody(req)
-  if (body === undefined || typeof body.deviceId !== 'string' || typeof body.pubKey !== 'string') {
-    return sendJson(res, 400, { ok: false, error: 'bad-request' })
+  const verdict = admitPairing({ gate, ip, body, peers: state.peers, decodeRawPublicKey })
+  if (!verdict.ok) {
+    // A re-pair attempt is worth a log line: it is the shape a hijack takes.
+    if (verdict.error === 'already-paired' && body !== undefined) {
+      state.log('refused re-pair of ' + String(body.deviceId))
+    }
+    return sendJson(res, verdict.status, { ok: false, error: verdict.error })
   }
-  if (decodeRawPublicKey(body.pubKey) === undefined) {
-    return sendJson(res, 400, { ok: false, error: 'invalid-pubkey' })
-  }
-  const entry = {
-    deviceId: body.deviceId,
-    pubKey: body.pubKey,
-    name: typeof body.name === 'string' ? body.name : body.deviceId,
-    pairedAt: Date.now(),
-    revoked: false,
-  }
-  upsertPeer(state.peers, entry)
   await writePeers(state.paths.peers, state.peers)
-  state.log('paired ' + body.deviceId)
-  return sendJson(res, 200, { ok: true, peerId: entry.deviceId, pairedAt: entry.pairedAt })
+  state.log('paired ' + verdict.entry.deviceId)
+  return sendJson(res, 200, {
+    ok: true, peerId: verdict.entry.deviceId, pairedAt: verdict.entry.pairedAt,
+  })
 }
 
 /** Two-step challenge/response: nonce, then signature, then a ticket. */
@@ -574,6 +598,21 @@ export function apply(ctx, config) {
     return
   }
 
+  // Deliberate pairing (code review 1.9.21, high #2). The bridge ships with
+  // pairing SHUT: 'pairingEnabled: true' in a config file used to mean "any LAN
+  // host may enrol itself", which is not a thing a user opts into knowingly.
+  //
+  // 'pairingEnabled: true' now only means "permit a short open window at start
+  // up" — useful for an attended first-run — and even that window is bounded by
+  // 'pairingWindowMs' (default 5 minutes, hard ceiling) and throttled per source
+  // address. Operators who want pairing later call 'openPairingWindow'.
+  const pairingGate = new PairingGate({
+    windowMs: Number(config.pairingWindowMs ?? DEFAULT_PAIRING_WINDOW_MS),
+  })
+  if (config.pairingEnabled === true) {
+    pairingGate.openWindow({ durationMs: pairingGate.windowMs })
+  }
+
   const home = typeof config.home === 'string' && config.home.length > 0
     ? config.home
     : join(process.env.USERPROFILE ?? '.', '.dsh')
@@ -603,7 +642,7 @@ export function apply(ctx, config) {
       return
     }
     const disposers = mountBridgeRoutes(server, state, {
-      pairingEnabled: config.pairingEnabled,
+      pairingGate,
       get gateway() { return ctx.get('typertGateway') },
       get persistence() { return ctx.get('sessionPersistence') },
     })
@@ -613,7 +652,14 @@ export function apply(ctx, config) {
     }, 'lan-bridge: route disposers')
   })
 
-  ctx.logger.info('lan-bridge: listener on ' + host + ':' + String(config.port ?? 53900))
+  // One handle for the GUI/settings surface to open a window on demand.
+  ctx.set('lanBridgePairing', {
+    openWindow: options => pairingGate.openWindow(options),
+    closeWindow: () => pairingGate.closeWindow(),
+    isOpen: () => pairingGate.isOpen(),
+  })
+  ctx.logger.info('lan-bridge: listener on ' + host + ':' + String(config.port ?? 53900)
+    + (pairingGate.isOpen() ? ' (pairing open for this window)' : ' (pairing closed)'))
 }
 
 // No default export: the Loader prefers `.default` and would then lose the

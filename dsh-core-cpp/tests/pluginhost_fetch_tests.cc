@@ -42,8 +42,8 @@
     const auto dsh_expected_ = (expected);                                   \
     ::dsh_test::Expect(static_cast<bool>(dsh_actual_ == dsh_expected_),      \
                        __FILE__, __LINE__, #actual " == " #expected,         \
-                       ::dsh_test::Str(dsh_expected_),                        \
-                       ::dsh_test::Str(dsh_actual_));                        \
+                       Str(dsh_expected_),                        \
+                       Str(dsh_actual_));                        \
   } while (0)
 
 #define RUN_TEST(fn)                                                         \
@@ -56,21 +56,20 @@
 // main.cc 的测试设施。测试文件按仓库惯例自带一份 EXPECT 宏（与 main.cc 逐字
 // 一致），因此这里只声明接口；模板 Str 在**本 TU 内联实现**，避免 main.cc 的模板
 // 实例化名与这里不同而链接不上。
-namespace dsh_test {
-bool Register(const char* name, void (*fn)());
+namespace {  // 本 TU 私有的打印 helper（见下方注释）
 
-// 与 main.cc 的同名模板逐字一致（仓库惯例：各测试文件自带一份，不抽公共头）。
-void Expect(bool ok, const char* file, int line, const char* what,
-            const std::string& expected, const std::string& actual);
-
-int RunAll();
-
-/// 把断言里的值转成可读文本（与 main.cc 的同名模板逐字一致）。
+/// 把断言里的值转成可读文本；bool 单独处理，避免打印成 1/0。
+///
+/// **必须是本 TU 的匿名命名空间成员**（1.9.24 回归）：各测试 TU 都自带一份 `Str`，
+/// 若放进 `namespace dsh_test`，链接器会把同名模板当同一个 COMDAT **随机保留其一**，
+/// 断言于是跑到别人的实现上 —— 实测 `ListAgents_Declaration` 直接访问冲突。
+/// `dsh_test` 里只留 `Register`/`Expect` 的**声明**（定义只在 main.cc）。
 template <typename T>
 std::string Str(const T& v) {
   if constexpr (std::is_same_v<T, bool>) {
     return v ? "true" : "false";
   } else if constexpr (std::is_enum_v<T>) {
+    // 枚举没有 operator<<，退化成底层整数，至少能看出对不上哪个值。
     return std::to_string(static_cast<long long>(
         static_cast<std::underlying_type_t<T>>(v)));
   } else {
@@ -79,6 +78,16 @@ std::string Str(const T& v) {
     return os.str();
   }
 }
+
+}  // namespace
+
+namespace dsh_test {
+bool Register(const char* name, void (*fn)());
+void Expect(bool ok, const char* file, int line, const char* what,
+            const std::string& expected, const std::string& actual);
+
+int RunAll();
+
 }  // namespace dsh_test
 
 // main.cc 的测试设施：与其它测试文件一样只声明接口，定义取自 main.cc；
@@ -250,5 +259,4 @@ RUN_TEST(Untar_AlignmentPadMissingRejected) {
   tar.append(12, '\0');  // 只补 12 字节，不足 512 - 188。
   ExpectRejected(tar, dest, "对齐补齐块缺失");
 }
-
 

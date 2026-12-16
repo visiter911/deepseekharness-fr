@@ -104,6 +104,29 @@ check(mod.checkName('a/b.apk').ok === false, '拒绝含路径分隔符的发布�
 check(mod.checkName('downloads.json').ok === false, '拒绝保留名 downloads.json')
 check(mod.checkName('DSH-1.9.2.apk.idsig').ok === false, '拒绝 .idsig 签名附属文件')
 
+// ---- 7b. Windows 落盘规则（报告 #16）：保留设备名 / 尾部空格点 / 非法字符 ----
+// 保留设备名按**去扩展名的 basename** 比，大小写不敏感：con.txt 也是设备名。
+for (const device of ['CON', 'con', 'con.txt', 'Con.zip', 'PRN', 'aux', 'nul', 'NUL.log', 'com1', 'COM9.bin', 'lpt1', 'Lpt9.tar.gz']) {
+  const verdict = mod.checkName(device)
+  check(verdict.ok === false && verdict.code === 'reserved-name', '拒绝 Windows 保留设备名 ' + device)
+}
+// 非保留：com0 / com10 / console / lpt0 都不是设备名（只拦 1-9）。
+for (const fine of ['com0.bin', 'com10.bin', 'console.txt', 'lpt0.bin', 'auxiliary.txt']) {
+  check(mod.checkName(fine).ok === true, '合法名仍然通过 ' + fine)
+}
+for (const trailing of ['report.txt ', 'report. ', 'a.']) {
+  const verdict = mod.checkName(trailing)
+  check(verdict.ok === false && verdict.code === 'invalid-filename', '拒绝尾部空格/句点 ' + JSON.stringify(trailing))
+}
+for (const illegal of ['a:b.txt', 'a*b.txt', 'a?b.txt', 'a"b.txt', 'a<b.txt', 'a>b.txt', 'a|b.txt']) {
+  const verdict = mod.checkName(illegal)
+  check(verdict.ok === false && verdict.code === 'invalid-filename', '拒绝 Windows 非法字符 ' + illegal)
+}
+// 合法名不受影响（回归底线）。
+for (const fine of ['DSH-1.9.23.apk', 'dsh-1.9.23-x86_64.apk', '插件说明 v2.txt', 'a.b.c.bin']) {
+  check(mod.checkName(fine).ok === true, '合法名通过 ' + fine)
+}
+
 // ---- 8. 删除 ----
 const removed = await mod.removeDownload('demo.bin', options())
 check(removed.ok === true && removed.fileDeleted === true, 'remove 删掉登记项与副本')

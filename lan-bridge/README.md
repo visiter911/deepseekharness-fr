@@ -18,13 +18,38 @@ do not reach GUI listeners, and each instance owns its own `host`/`port`/`tls`.
 
 | Route | Purpose |
 |---|---|
-| `POST /bridge/pair` | Record a device's ed25519 public key |
+| `POST /bridge/pair` | Record a device's ed25519 public key (only inside a deliberate-open window) |
 | `POST /bridge/auth` | Challenge (nonce), then signature, then a 15-minute ticket |
 | `POST /bridge/rpc` | One whitelisted unary Remote call |
 | `POST /bridge/import` | Import a phone session log as a native desktop session |
 | `WS /bridge/mux` | Mounted stream carrier, frame-compatible with `/api/remote.mux` |
 
 Wire details are in [`notes/LAN-BRIDGE-WIRE.md`](../notes/LAN-BRIDGE-WIRE.md).
+
+## Pairing is deliberate
+
+Pairing is **shut by default**. An open `POST /bridge/pair` accepts any host on the
+LAN that can mint an ed25519 key, and a paired device then reaches the default-allow
+Remote surface below — so enrolment has to be something a human on this desktop
+chooses, not something that happens because a port is reachable.
+
+- `pairingEnabled: false` (the shipped value). Pairing answers `403 pairing-disabled`.
+- `pairingEnabled: true` opens **one** window at start up for an attended first run,
+  bounded by `pairingWindowMs` (default 5 minutes, a hard ceiling — a larger request
+  is clamped, a negative one opens nothing).
+- The running app can open a window on demand through the `lanBridgePairing` service
+  (`openWindow({ durationMs })` / `closeWindow()` / `isOpen()`).
+
+Inside a window, attempts are throttled per source address (5 failures, 10-minute
+decay), and a `deviceId` that already exists is refused with `409 already-paired` —
+pairing is insert-only, so a host cannot overwrite a paired device's public key, and
+a revoked device cannot be resurrected by pairing again. Revocation is permanent.
+
+A short code shown on the desktop is **not** implemented: the wire protocol
+([`LAN-BRIDGE-WIRE.md`](../notes/LAN-BRIDGE-WIRE.md) §1) has no code field and the
+phone side does not present one, so a code today would be checked against nothing.
+`PairingGate.openWindow` already accepts an optional code and `admit` verifies it,
+so adding the field on both ends later is a wire change, not a redesign.
 
 ## Policy
 

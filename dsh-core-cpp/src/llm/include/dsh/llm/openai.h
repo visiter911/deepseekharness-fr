@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -347,6 +348,125 @@ struct LlmUsage {
 
 /// 从原始 usage JSON 取出各计数字段（不存在时返回全 0）。
 LlmUsage ParseUsage(const Json& usage);
+
+/// 流式工具调用累积器（审查 #11 修法抽出，便于无网络单测）。
+///
+/// 原实现在 `chat/completions` 的 `handle_event` 里就地维护一份
+/// `std::map<index, LlmToolCall>`，并在**收到 finish_reason 时**才交付。四个
+/// 缺陷都出在这段：① 只认 finish_reason，[DONE] 或 finish_reason 非字符串
+/// 时已拼好的调用永远不交付；② 每片 `slot.name = nm` 直接覆盖，网关把函数名
+/// 拆成多片时只剩最后一片；③ finish_reason 分支先 return，同 chunk 的 delta 被
+/// 丢。把「累积」与「何时交付」拆开后，交付时机由调用方显式决定（见
+/// [FlushInto]），累积规则只有这一处。
+class StreamToolAccumulator final {
+ public:
+  /// 吸收一个 `delta.tool_calls` 数组（流式分片）。
+  ///
+  /// name 的处理（兼容两种网关行为）：
+  ///   * 首片：直接赋值；
+  ///   * 后续片 `nm` 与已存名**完全相同**：忽略（有的网关每片都重发全名）；
+  ///   * `nm` 以已存名为前缀：视为更完整的名字，替换（增量补全的常见形态）；
+  ///   * 已存名以 `nm` 为前缀：视为重复片段，忽略；
+  ///   * 其余（真正被拆成不同片段）：拼接。
+  /// 已有的「直接覆盖」会让 `get_weather` 被拆成 `get_` / `weather` 时只剩
+  /// `weather` —— 工具名找不回来，整轮工具调用报废。
+  /// @param tool_calls `delta.tool_calls` 的 JSON 数组（非数组时什么都不做）。
+  void Absorb(const Json& tool_calls);
+
+  /// 把累积结果追加进一个增量（按 index 升序），并清空累积态。
+  ///
+  /// **幂等**：没有累积内容时不改 `delta`、不复位任何状态，所以「[DONE]、
+  /// 循环退出、finish_reason」三条出口都可以无脑调用一次，不会重复交付。
+  /// @returns 本次是否真的追加了调用（调用方据此决定要不要发这一帧）。
+  bool FlushInto(LlmDelta* delta);
+
+  /// 是否已有待交付的调用。
+  bool empty() const noexcept { return acc_.empty(); }
+
+ private:
+  std::map<std::int64_t, LlmToolCall> acc_;
+};
+
+/// SSE 行解析：按 SSE 规范累积 `data:` 行，到空行才派发（多行 data 不会被拆成
+/// 半个 JSON）。`event:` / `id:` / `retry:` 与 `:` 注释行一律忽略。
+///
+/// 从 openai.cc 的出站逻辑里挪出来（纯数据、不碰网络），是为了能单测分帧行为：
+/// `[DONE]` 何时派发、最后一行没有换行时 `Finish()` 怎样补派，直接决定
+/// 「工具调用还有没有机会交付」（审查 #11 ①）。
+class SseLineParser final {
+ public:
+  using EventFn = std::function<Status(std::string_view)>;
+
+  /// @param fn   每条完整 data 载荷的回调；返回非空即中止。
+  /// @param stop 外部停止旗标；为真后 Feed/Finish 直接返回空 Status。
+  SseLineParser(EventFn fn, bool* stop) : fn_(std::move(fn)), stop_(stop) {}
+
+  /// 喂入一段字节；按行解析并派发已完整的 data 帧。
+  Status Feed(const char* data, std::size_t n) {
+    if (stop_ && *stop_) return Status();
+    buf_.append(data, n);
+    std::size_t start = 0;
+    for (;;) {
+      const std::size_t nl = buf_.find('\n', start);
+      if (nl == std::string::npos) break;
+      std::string_view line(buf_.data() + start, nl - start);
+      start = nl + 1;
+      if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+      Status st = OnLine(line);
+      if (!st || (stop_ && *stop_)) {
+        buf_.erase(0, start);
+        return st;
+      }
+    }
+    buf_.erase(0, start);
+    return Status();
+  }
+
+  /// 流在最后一行没有换行时结束时，把残余行当作一行处理并补派发一次。
+  Status Finish() {
+    if (stop_ && *stop_) return Status();
+    if (!buf_.empty()) {
+      std::string_view line(buf_);
+      if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+      // 先 OnLine 再 clear：OnLine 会从 line（buf_ 的视图）里取值写进 pending_。
+      // 早先这里先 clear 再 OnLine，视图的内容已经不是原字节 —— 表现为「流结束时
+      // 尾部无换行的那一行永远不派发」，下游 `got[0]` 越界访问直接崩溃
+      // （1.9.24 回归，见 tests/openai_stream_tool_call_tests.cc 的
+      // sse_parser_finish_dispatches_trailing_line_without_newline）。
+      Status st = OnLine(line);
+      buf_.clear();
+      if (!st || (stop_ && *stop_)) return st;
+    }
+    return Dispatch();
+  }
+
+ private:
+  Status OnLine(std::string_view line) {
+    if (line.empty()) return Dispatch();
+    if (line.front() == ':') return Status();  // 注释/心跳
+    const std::size_t colon = line.find(':');
+    if (colon == std::string_view::npos) return Status();
+    const std::string_view field = line.substr(0, colon);
+    if (field != "data") return Status();  // event/id/retry 用不上
+    std::string_view value = line.substr(colon + 1);
+    if (!value.empty() && value.front() == ' ') value.remove_prefix(1);
+    if (!pending_.empty()) pending_.push_back('\n');
+    pending_.append(value);
+    return Status();
+  }
+
+  Status Dispatch() {
+    if (pending_.empty()) return Status();
+    std::string payload = std::move(pending_);
+    pending_.clear();
+    return fn_(payload);
+  }
+
+  EventFn fn_;
+  bool* stop_ = nullptr;
+  std::string buf_;
+  std::string pending_;
+};
 
 class OpenAiClient final {
  public:

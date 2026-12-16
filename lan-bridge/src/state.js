@@ -93,16 +93,25 @@ export function findPeer(store, deviceId) {
 }
 
 /**
- * Add or replace one pairing.
+ * Record one pairing, never replacing an existing device identity.
+ *
+ * Why this is not an upsert any more (code review 1.9.21, high #2): the old
+ * version wrote a whole new row at the same 'deviceId' with 'revoked: false'.
+ * Two attacks followed from that: a LAN host could overwrite a *paired* device's
+ * public key and later authenticate as it (the phone's nonce signature is the
+ * only thing checked), and a revoked device could simply pair again to resurrect
+ * itself. Identity is now insert-only; revocation is permanent.
+ *
  * @param store - the parsed store, mutated in place.
- * @param entry - the pairing to record.
- * @returns the updated store.
+ * @param entry - the pairing to record; 'revoked' is forced off for a new row.
+ * @returns 'added' when a new row was written, 'already-paired' when that
+ *   'deviceId' is known already (including revoked rows), so callers refuse.
  */
 export function upsertPeer(store, entry) {
   const at = store.peers.findIndex(peer => peer.deviceId === entry.deviceId)
-  if (at === -1) store.peers.push(entry)
-  else store.peers[at] = entry
-  return store
+  if (at !== -1) return 'already-paired'
+  store.peers.push({ ...entry, revoked: false })
+  return 'added'
 }
 
 /**

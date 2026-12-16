@@ -46,6 +46,9 @@ constexpr std::size_t kOutputCap = 1024u * 1024u;
 // 与原版一致：缺省 timeoutMs = 120000，上限 maxTimeoutMs = 600000。
 constexpr std::int64_t kDefaultTimeoutMs = 120000;
 constexpr std::int64_t kMaxTimeoutMs = 600000;
+// PTY 写入的总时限与退避间隔：写满缓冲而无人读时最多等这么久就返回 kTimeout。
+constexpr std::int64_t kPtyWriteTimeoutMs = 5000;
+constexpr int kPtyWriteBackoffMs = 2;
 
 struct RunSpec {
   std::string command;
@@ -538,6 +541,50 @@ void AppendCapped(std::string* out, const char* data, std::size_t n) {
   out->append(data, n < room ? n : room);
 }
 
+/// 1 MiB 截断的尾部提示（POSIX 侧）。
+///
+/// 这里不含数字以外的变量，长度固定；调用方按它的长度**预留**空间，
+/// 保证「正文 + 提示」总长不超过 kOutputCap（1.9.21 审查中 #10 的第三项：
+/// 旧代码先截到 kOutputCap 再追加提示，结果比上限多出提示本身）。
+constexpr std::string_view kTruncationNote = "\n[output truncated at 1 MiB]";
+
+/// 按上限收口：满了就**先把尾部让出** kTruncationNote 的长度，再追加提示，
+/// 于是最终 std::string 的长度 ≤ kOutputCap。
+/// @param text 待收口的输出；超过上限时会被就地改成长度恰好的形态。
+void ApplyTruncationNote(std::string* text) {
+  // 先在 1 MiB 处截断，再为提示预留 note 的长度（尾部让位），总长恒 ≤ kOutputCap。
+  if (text->size() > kOutputCap) text->resize(kOutputCap);
+  const std::size_t note_len = kTruncationNote.size();
+  const std::size_t keep = kOutputCap > note_len ? kOutputCap - note_len : 0;
+  text->resize(keep);
+  text->append(kTruncationNote.substr(0, kOutputCap > keep ? kOutputCap - keep : 0));
+}
+
+/// 把子进程拖进它自己的进程组（父、子两边都要调一次，谁先谁赢）。
+///
+/// 为什么要独立进程组（1.9.21 审查中 #10 的第一项）：超时杀进程时若只发
+/// kill(pid)，子进程派生的孙子（sh -c 的 "cmd &"、管道右侧）仍持有输出管道
+/// 的写端，父进程读不到 EOF，收尾循环会一直等到超时。setpgid 之后可以用
+/// kill(-pid) 一次杀整组。
+/// @param pid 子进程 id。
+void JoinProcessGroup(pid_t pid) {
+  // 父进程与子进程都调：子进程可能先 exec（此时再 setpgid 会 EACCES），
+  // 父进程这一路保证它一定被放进新组；重复调用成功或返回 EACCES 都正常。
+  if (pid > 0) (void)setpgid(pid, pid);
+}
+
+/// 整组终止子进程并回收。
+/// @param pid 子进程 id；它已被放进自己的进程组（组号 = pid）。
+/// @param status 写出 waitpid 的 status。
+void KillProcessGroup(pid_t pid, int* status) {
+  // 先杀整组：sh -c 下派生的子进程都在同一组里，单独杀 pid 会留下孤儿。
+  // 组杀成功后 pid 本身也死了；随后 waitpid 回收，避免僵尸。
+  if (pid > 0) (void)kill(-pid, SIGKILL);
+  // 兜底：若进程组还没建成（setpgid 在子进程里尚未生效），补一次单杀。
+  if (pid > 0) (void)kill(pid, SIGKILL);
+  if (status != nullptr) (void)waitpid(pid, status, 0);
+}
+
 }  // namespace
 
 ShellResult ShellTool::Run(const Json& args) {
@@ -584,6 +631,8 @@ ShellResult ShellTool::Run(const Json& args) {
         _exit(127);
       }
     }
+    // 子进程先把自己放进新进程组（组号 = 自己的 pid），超时才能整组杀。
+    (void)setpgid(0, 0);
     execl("/bin/sh", "sh", "-c", spec.command.c_str(), (char*)nullptr);
     const char* msg = "pwsh: cannot exec /bin/sh\n";
     (void)!write(STDERR_FILENO, msg, std::strlen(msg));
@@ -591,6 +640,9 @@ ShellResult ShellTool::Run(const Json& args) {
   }
 
   // 父进程：非阻塞读两条管道，直到子进程退出且管道读空。
+  // 子进程可能比分这行更早 exec，那时它的 setpgid 已 EACCES；父进程这一路
+  // 兜底把组建好（孩子尚未 exec 时会成功）。
+  JoinProcessGroup(pid);
   ::close(out_pipe[1]);
   ::close(err_pipe[1]);
   fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
@@ -627,9 +679,9 @@ ShellResult ShellTool::Run(const Json& args) {
                               std::chrono::steady_clock::now() - started)
                               .count();
     if (!exited && elapsed > spec.timeout_ms) {
-      // 超时：整棵进程组一起杀（子进程可能又派生了孙子）。
-      kill(pid, SIGKILL);
-      (void)waitpid(pid, &status, 0);
+      // 超时：整棵进程组一起杀（子进程可能又派生了孙子，单独杀 pid 会让
+      // 孙子继续持有管道写端，收尾读不到 EOF）。
+      KillProcessGroup(pid, &status);
       exited = true;
       result.timed_out = true;
       break;
@@ -658,12 +710,9 @@ ShellResult ShellTool::Run(const Json& args) {
   } else {
     result.exit_code = -1;
   }
-  if (result.stdout_text.size() >= kOutputCap) {
-    result.stdout_text += "\n[output truncated at 1 MiB]";
-  }
-  if (result.stderr_text.size() >= kOutputCap) {
-    result.stderr_text += "\n[output truncated at 1 MiB]";
-  }
+  // 截断提示按剩余空间扣减，最终长度不超过 kOutputCap（见 ApplyTruncationNote）。
+  ApplyTruncationNote(&result.stdout_text);
+  ApplyTruncationNote(&result.stderr_text);
   return result;
 }
 
@@ -708,10 +757,12 @@ Status ShellTool::StartBackground(const Json& args, std::string* out_id) {
     dup2(err_pipe[1], STDERR_FILENO);
     ::close(out_pipe[0]); ::close(out_pipe[1]);
     ::close(err_pipe[0]); ::close(err_pipe[1]);
+    (void)setpgid(0, 0);  // 后台作业同样独立成组，KillBackground 才能整组杀
     if (!spec.cwd.empty()) (void)chdir(spec.cwd.c_str());
     execl("/bin/sh", "sh", "-c", spec.command.c_str(), (char*)nullptr);
     _exit(127);
   }
+  JoinProcessGroup(pid);  // 与 Run() 同一做法：父进程兜底建组
   ::close(out_pipe[1]);
   ::close(err_pipe[1]);
   fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
@@ -795,9 +846,10 @@ Status ShellTool::KillBackground(const std::string& id) {
     job = it->second;
   }
   if (job->running && job->pid > 0) {
-    kill(job->pid, SIGKILL);
+    // 整组终止：后台命令常以 "long-task" 形式派生孙子，单杀 pid 会留下孤儿
+    // 继续占管道。KillProcessGroup 已包含 waitpid 回收。
     int status = 0;
-    (void)waitpid(job->pid, &status, 0);
+    KillProcessGroup(job->pid, &status);
     job->running = false;
     job->exit_code = -1;
   }
@@ -901,6 +953,11 @@ Status ShellTool::WritePty(const std::string& id, const std::string& data) {
   if (session->master_fd < 0) {
     return Status::Error(ErrorCode::kNotFound, "pty already closed");
   }
+  // 写满缓冲且没人读时，主设备会一直 EAGAIN。旧实现无上限地 usleep 自旋，
+  // 调用线程（持有会话引用）会永久卡住（1.9.21 审查中 #10 的第二项）。
+  // 现在给一个总时限：到时返回 kTimeout，并让调用方知道已经写出多少字节。
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(kPtyWriteTimeoutMs);
   std::size_t written = 0;
   while (written < data.size()) {
     const ssize_t n = write(session->master_fd, data.data() + written,
@@ -909,11 +966,18 @@ Status ShellTool::WritePty(const std::string& id, const std::string& data) {
       written += static_cast<std::size_t>(n);
       continue;
     }
+    if (n < 0 && errno == EINTR) continue;
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      usleep(2 * 1000);
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return Status::Error(ErrorCode::kIo,
+                             "pty: write timed out after " +
+                                 std::to_string(written) + " of " +
+                                 std::to_string(data.size()) + " bytes written");
+      }
+      usleep(kPtyWriteBackoffMs * 1000);
       continue;
     }
-    if (n < 0 && errno == EINTR) continue;
+    // 主设备被关掉（会话退出）时 write 报 EIO：按非致命失败返回。
     return Status::Error(ErrorCode::kIo, "pty: write failed");
   }
   return Status();

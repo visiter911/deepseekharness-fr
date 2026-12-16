@@ -39,6 +39,58 @@ typedef _PortDart = int Function(Pointer<Void>);
 
 typedef _TokenNative = Pointer<Utf8> Function(Pointer<Void>);
 typedef _TokenDart = Pointer<Utf8> Function(Pointer<Void>);
+typedef _FreeNative = Void Function(Pointer<Utf8>);
+typedef _FreeDart = void Function(Pointer<Utf8>);
+
+/// 错误串释放器：入参必须是 C 侧分配的字符串指针。抽成 typedef 只为可测——
+/// 单测注入一个假释放器，断言「读完才放、放且只放一次」。
+typedef NativeStringFree = void Function(Pointer<Utf8> s);
+
+/// 内核用 std::malloc 分配、由 `dsh_free` 释放。
+///
+/// 1.9.21 审计低 #18：`errOut` 是 `char**`，C 侧在里头 `malloc` 了一个错误串；
+/// 原先只 `calloc.free(errOut)` 释放了 Dart 自己分配的指针容器，字符串本体泄漏。
+NativeStringFree _dshFreeOf(DynamicLibrary lib) {
+  final free = lib.lookupFunction<_FreeNative, _FreeDart>('dsh_free');
+  return (Pointer<Utf8> s) => free(s);
+}
+
+/// 取 [lib] 的 `dsh_free`；符号缺失时退回 Dart 分配器，保证错误路径上不抛异常。
+NativeStringFree _errorFreeOf(DynamicLibrary lib) {
+  try {
+    return _dshFreeOf(lib);
+  } catch (_) {
+    // 库已卸载 / 无该符号：本仓 C 侧就是 std::malloc，退回 Dart 的 malloc.free
+    // 等价且不会泄漏；不在错误路径上再抛异常打断调用方。
+    return (Pointer<Utf8> s) => malloc.free(s);
+  }
+}
+
+/// 把 C 侧 `malloc` 的错误串拷成 Dart 字符串并按 [free] 释放。
+///
+/// 顺序是「拷贝 → 释放」：先 `toDartString()` 拷出全部字节，再释放原指针，
+/// 之后不再触碰该指针，因此不会读到已释放内存。
+String takeNativeString(Pointer<Utf8> s, NativeStringFree free) {
+  final String copy = s.toDartString();
+  free(s);
+  return copy;
+}
+
+/// 释放 `char**` 容器本身（Dart 分配的 `Pointer<Pointer<Utf8>>`），
+/// 并保证容器里可能还挂着的 C 字符串一并释放。
+///
+/// 两个调用点都在读完值之后立刻清空 `*cell`：
+///   * 成功路径 C 侧从不写 err_out（api.cc 的 dsh_engine_start / _create 都先置 null）；
+///   * 失败路径在 try 里已 `takeNativeString` 释放过并把值读走，
+///     这里再把 `*cell` 置空，nullptr 走的是空操作。
+/// 这样即使将来新增的 C 函数在成功时也写错误串，也不会漏释放。
+void releaseErrOut(Pointer<Pointer<Utf8>> cell, NativeStringFree free) {
+  if (cell == nullptr) return;
+  final Pointer<Utf8> remaining = cell.value;
+  cell.value = nullptr;
+  if (remaining != nullptr) free(remaining);
+  calloc.free(cell);
+}
 
 /// 内核句柄。调用方负责 [dispose]。
 class DshKernel {
@@ -79,7 +131,11 @@ class DshKernel {
       cfg.ref.launchToken = utf8Of(launchToken);
       final handle = create(cfg, errOut);
       if (handle == nullptr) {
-        final msg = errOut.value == nullptr ? 'unknown' : errOut.value.toDartString();
+        // takeNativeString 先把 C 字符串整段拷成 Dart 字符串、再调 dsh_free（1.9.21
+        // 审计低 #18 之前这里只 free 了指针容器，字符串本体泄漏）。
+        final msg = errOut.value == nullptr
+            ? 'unknown'
+            : takeNativeString(errOut.value, _dshFreeOf(lib));
         throw StateError('dsh_engine_create failed: $msg');
       }
       return DshKernel._(lib, handle);
@@ -88,7 +144,7 @@ class DshKernel {
         malloc.free(p);
       }
       calloc.free(cfg);
-      calloc.free(errOut);
+      releaseErrOut(errOut, _errorFreeOf(lib));
     }
   }
 
@@ -150,7 +206,10 @@ class DshKernel {
           utf8Of(llmBaseUrl), utf8Of(llmApiKey), utf8Of(llmModel),
           utf8Of(defaultWorkspaceRoot), errOut);
       if (rc != 0) {
-        final msg = errOut.value == nullptr ? 'rc=$rc' : errOut.value.toDartString();
+        // 同 create：读成 Dart 字符串、释放 C 字符串（容器在 finally 里释放）。
+        final msg = errOut.value == nullptr
+            ? 'rc=$rc'
+            : takeNativeString(errOut.value, _dshFreeOf(_lib));
         return 'dsh_engine_start failed: $msg';
       }
       return null;
@@ -158,7 +217,7 @@ class DshKernel {
       for (final p in scratch) {
         malloc.free(p);
       }
-      calloc.free(errOut);
+      releaseErrOut(errOut, _errorFreeOf(_lib));
     }
   }
 

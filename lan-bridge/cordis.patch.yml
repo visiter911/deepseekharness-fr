@@ -16,5 +16,19 @@
         # TLS material is mandatory: device credentials are useless in clear.
         tlsCertFile: ""
         tlsKeyFile: ""
-        # Pairing must be armed deliberately for each new device.
-        pairingEnabled: true
+        # Pairing is SHUT by default (code review 1.9.21, high #2): an open
+        # /bridge/pair accepts any host that can mint an ed25519 key, and a paired
+        # device reaches the default-allow Remote surface. Only a human on this
+        # desktop can admit a new device:
+        #
+        #   * 'pairingEnabled: true' opens ONE short window at start up (for an
+        #     attended first run), bounded by 'pairingWindowMs';
+        #   * the running app can also open a window on demand through the
+        #     'lanBridgePairing' service the plugin provides.
+        #
+        # Either way the window is time bounded and attempts are throttled per
+        # source address; a known 'deviceId' can never be re-paired (that would
+        # overwrite a paired key or resurrect a revoked device).
+        pairingEnabled: false
+        # Ceiling for one open window, in milliseconds. 5 minutes by default.
+        pairingWindowMs: 300000

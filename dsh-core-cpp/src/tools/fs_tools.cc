@@ -251,6 +251,20 @@ class RegexParser final {
   }
 
   // \d \w \s 及其取反；其余转义按字面量。
+  //
+  // \s 的成员只有这一处定义：字符类内的 [\s] 与类外的 \s、\S 都调它，
+  // 否则同一模式换个位置就变义（1.9.21 审查低 #15：旧实现类内认
+  // 空格/\t/\n/\r，类外只认 空格/\t）。成员取 ECMAScript 的
+  // WhiteSpace + LineTerminator：空格、\t、\n、\r、\f、\v。
+  static void PushWhitespaceRanges(std::vector<ClassItem>* items) {
+    items->push_back({' ', ' '});
+    items->push_back({'\t', '\t'});
+    items->push_back({'\n', '\n'});
+    items->push_back({'\r', '\r'});
+    items->push_back({'\f', '\f'});
+    items->push_back({'\v', '\v'});
+  }
+
   bool ParseClassEscape(std::vector<ClassItem>* items, bool* ok) {
     *ok = true;
     if (Eof()) {
@@ -271,10 +285,8 @@ class RegexParser final {
         items->push_back({'_', '_'});
         return true;
       case 's':
-        items->push_back({' ', ' '});
-        items->push_back({'\t', '\t'});
-        items->push_back({'\n', '\n'});
-        items->push_back({'\r', '\r'});
+        PushWhitespaceRanges(items);  // 与类外的 \s、\S 同一套集合
+        return true;
         return true;
       case 'n':
         items->push_back({'\n', '\n'});
@@ -371,12 +383,11 @@ class RegexParser final {
         items.push_back({'_', '_'});
         return AddPredicate(node, items, true);
       case 's':
-        items.push_back({' ', ' '});
-        items.push_back({'\t', '\t'});
+        // 类外 \s 过去只认空格与 \t，与类内不一致；改为同一套集合（低 #15）。
+        PushWhitespaceRanges(&items);
         return AddPredicate(node, items, false);
       case 'S':
-        items.push_back({' ', ' '});
-        items.push_back({'\t', '\t'});
+        PushWhitespaceRanges(&items);
         return AddPredicate(node, items, true);
       default:
         node->kind = RegexNode::Kind::kChar;

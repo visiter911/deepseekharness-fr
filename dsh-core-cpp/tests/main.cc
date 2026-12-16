@@ -34,6 +34,13 @@ int g_failed_cases = 0;
 }  // namespace
 
 /// 把断言里的值转成可读文本；bool 单独处理，避免打印成 1/0。
+///
+/// **必须留在匿名命名空间里**（1.9.24 回归）：每个测试 TU 都有自己的 `Str`，
+/// 若放在 `namespace dsh_test` 里，链接器会把它们当作同一个 COMDAT 随机合并，
+/// 于是某个 TU 的断言调用别人的实现 —— 实测表现为 `ListAgents_Declaration`
+/// 访问冲突。模板在这里只被 main.cc 自己用，无需外部可见。
+namespace {
+
 template <typename T>
 std::string Str(const T& v) {
   if constexpr (std::is_same_v<T, bool>) {
@@ -48,6 +55,8 @@ std::string Str(const T& v) {
     return os.str();
   }
 }
+
+}  // namespace
 
 /// 登记一个用例。返回值只用于静态初始化，没有业务含义。
 bool Register(const char* name, void (*fn)());
@@ -76,8 +85,8 @@ int RunAll();
     const auto dsh_expected_ = (expected);                                   \
     ::dsh_test::Expect(static_cast<bool>(dsh_actual_ == dsh_expected_),      \
                        __FILE__, __LINE__, #actual " == " #expected,         \
-                       ::dsh_test::Str(dsh_expected_),                        \
-                       ::dsh_test::Str(dsh_actual_));                        \
+                       Str(dsh_expected_),                        \
+                       Str(dsh_actual_));                        \
   } while (0)
 
 // 用法：RUN_TEST(Name) { 断言... }

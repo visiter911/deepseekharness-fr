@@ -122,3 +122,29 @@ if(NOT MSVC)
   target_compile_features(dsh_r5s_subagent_probe PRIVATE cxx_std_20)
   target_link_libraries(dsh_r5s_subagent_probe PRIVATE dsh_core_engine ws2_32 bcrypt)
 endif()
+
+# shell_group_probe：1.9.21 审查中 #10 的真跑探针（tools/shell_group_probe.cc）。
+#
+# 只链 dsh_tools（不需要 Engine / quickjs），MSVC 也能编；但探针验的是 POSIX
+# 的进程组语义（setpgid / kill(-pgid) / 1 MiB 截断），Windows 上 ShellTool 走的是
+# Job Object 分支，所以目标只在非 WIN32 构建里产生；Android 侧用 NDK clang
+# 手工编（命令行见文件头）。
+if(NOT WIN32)
+  add_executable(dsh_shell_group_probe shell_group_probe.cc)
+  target_include_directories(dsh_shell_group_probe PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/tools/include
+  )
+  target_compile_features(dsh_shell_group_probe PRIVATE cxx_std_20)
+  target_link_libraries(dsh_shell_group_probe PRIVATE dsh_tools)
+endif()
+
+# regex_space_probe：1.9.21 审查低 #15 的探针（tools/regex_space_probe.cc）。
+# 走真实的 FsTools::Grep，断言 \s/\S 在字符类内外一致；纯数据，MSVC 也能编。
+add_executable(dsh_regex_space_probe regex_space_probe.cc)
+target_include_directories(dsh_regex_space_probe PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/tools/include
+)
+target_compile_features(dsh_regex_space_probe PRIVATE cxx_std_20)
+target_link_libraries(dsh_regex_space_probe PRIVATE dsh_tools)

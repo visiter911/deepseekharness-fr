@@ -36,9 +36,12 @@ check(findPeer(reread, 'phone-b').revoked === true, '撤销标记写入')
 check(revokePeer(reread, 'phone-zzz') === false, '撤销未知设备返回 false')
 check(reread.peers.length === 2, '撤销不删除记录')
 
-upsertPeer(reread, { deviceId: 'phone-a', pubKey: 'AAA2', name: 'Phone A2', pairedAt: 3, revoked: false })
-check(findPeer(reread, 'phone-a').pubKey === 'AAA2', '重复 deviceId 覆盖而非追加')
-check(reread.peers.length === 2, '覆盖不增加条目数')
+// 审查 1.9.21 高 #2：配对准入改为 insert-only —— 已知 deviceId 直接拒绝，
+// 否则局域网主机可以覆盖已配对设备的公钥（完成劫持），或让 revoked 的设备复活。
+const rerun = upsertPeer(reread, { deviceId: 'phone-a', pubKey: 'AAA2', name: 'Phone A2', pairedAt: 3, revoked: false })
+check(rerun === 'already-paired', '重复 deviceId 返回 already-paired')
+check(findPeer(reread, 'phone-a').pubKey === 'aaa', '已配对设备的公钥不被覆盖')
+check(reread.peers.length === 2, '拒绝重复不增加条目数')
 
 await writeFile(paths.peers, '{ broken json', 'utf8')
 let threw = false

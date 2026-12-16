@@ -20,6 +20,7 @@ import 'settings/plugins_section.dart';
 import 'settings/presets_section.dart';
 import 'settings/web_search_section.dart';
 import 'config_file_page.dart';
+import 'plugins_page.dart';
 
 /// 设置面板：**原版三层结构**。
 ///
@@ -640,7 +641,22 @@ class _SettingsPageState extends State<SettingsPage> {
       'general' => GeneralSection(pal: pal, client: widget.client),
       'models' => ModelsSection(pal: pal, client: widget.client),
       'image' => ImageSection(pal: pal, client: widget.client),
-      'plugins' => PluginsSection(pal: pal, client: widget.client),
+      // 「打开插件页」：原版 `PluginsSettingsLink.tsx` 是 `close() + openPlugins()`，
+      // 即关掉设置再打开插件页。这里两层都要做 —— 只 pop 不再 push 会回到
+      // 聊天页（用户看到的是「点了没反应」），只 push 不 pop 则设置页留在下面。
+      'plugins' => PluginsSection(
+        pal: pal,
+        client: widget.client,
+        onOpenPlugins: () {
+          final NavigatorState nav = Navigator.of(context);
+          nav.pop();
+          nav.push(
+            MaterialPageRoute<void>(
+              builder: (_) => PluginsPage(client: widget.client),
+            ),
+          );
+        },
+      ),
       'web-search' => WebSearchSection(pal: pal, client: widget.client),
       'plugin-inventory' =>
           PluginInventorySection(pal: pal, client: widget.client),

@@ -196,7 +196,8 @@ void WritePreamble(std::string& buf, std::uint8_t opcode, std::size_t pending) {
   }
 }
 
-Status ParseError(const char* message) {
+/// @param message 帧错说明；接受 std::string，便于上限分支拼进具体字节数。
+Status ParseError(const std::string& message) {
   return Status::Error(ErrorCode::kParse, std::string("ws: ") + message);
 }
 
@@ -381,6 +382,12 @@ Status WsFrameParser::TryTake(WsFrame* out, bool* ready) {
         len = static_cast<std::size_t>(wide);
       }
     }
+    // 单帧上限：**先于**「等更多字节」判，否则对端声明一个天文数字长度就能让
+    // buf_ 无限增长（1.9.21 审查 #8）。控制帧已被 125 上限卡住，这里管数据帧。
+    if (!control && len > WsFrameParser::kMaxFrameBytes) {
+      return ParseError("frame payload exceeds " +
+                        std::to_string(kMaxFrameBytes) + " bytes");
+    }
     if (masked) header += 4;
     if (buf_.size() - base < header) return Status();
     if (len > buf_.size() - base - header) return Status();  // 还没收全，等更多字节
@@ -414,6 +421,11 @@ Status WsFrameParser::TryTake(WsFrame* out, bool* ready) {
       buf_.erase(base, header + len);
       buf_.insert(kPreambleSize + pending, payload);
       const std::size_t total = pending + payload.size();
+      // 分片累积上限：单帧都没超，但拼起来可以无限大（1.9.21 审查 #8）。
+      if (total > WsFrameParser::kMaxMessageBytes) {
+        return ParseError("fragmented message exceeds " +
+                          std::to_string(kMaxMessageBytes) + " bytes");
+      }
       if (!fin) {
         WritePreamble(buf_, pending_op, total);
         continue;
@@ -437,6 +449,11 @@ Status WsFrameParser::TryTake(WsFrame* out, bool* ready) {
       out->payload = std::move(payload);
       *ready = true;
       return Status();
+    }
+    // 首片本身也受消息上限约束（比帧上限更严，给后续分片留配额）。
+    if (payload.size() > WsFrameParser::kMaxMessageBytes) {
+      return ParseError("message exceeds " + std::to_string(kMaxMessageBytes) +
+                        " bytes");
     }
     buf_.insert(kPreambleSize, payload);
     WritePreamble(buf_, op, payload.size());

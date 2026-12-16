@@ -9,7 +9,9 @@
  * @module dsh-lan-bridge/src/identity
  */
 
-import { createHmac, createPublicKey, generateKeyPairSync, randomBytes, sign, verify } from 'node:crypto'
+import {
+  createHmac, createPublicKey, generateKeyPairSync, randomBytes, sign, timingSafeEqual, verify,
+} from 'node:crypto'
 
 /** SPKI DER prefix for an ed25519 public key: the last 32 bytes are the raw key. */
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex')
@@ -128,8 +130,14 @@ export function validateTicket(secret, ticket, deviceId, now, ttlMs) {
   if (issuedAt > now + 5000) return false
   if (now - issuedAt > ttlMs) return false
   const expected = issueTicket(secret, deviceId, issuedAt)
-  if (expected.length !== ticket.length) return false
-  return Buffer.from(expected).equals(Buffer.from(ticket))
+  // Constant-time compare of the HMAC (code review 1.9.21, high #2). Buffer.equals
+  // short-circuits on the first differing byte, which leaks how much of a guessed
+  // ticket matched. Lengths are compared first because timingSafeEqual throws on
+  // a length mismatch, and the length is not secret (it is fixed by the format).
+  const expectedBytes = Buffer.from(expected)
+  const ticketBytes = Buffer.from(ticket)
+  if (expectedBytes.length !== ticketBytes.length) return false
+  return timingSafeEqual(expectedBytes, ticketBytes)
 }
 
 /** @returns a fresh 32-byte ticket secret. */
