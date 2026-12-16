@@ -220,6 +220,7 @@ class DshMenuAnchor extends StatelessWidget {
     this.maxWidth = 360,
     this.maxHeight,
     this.search,
+    this.keepTriggerFocus = false,
   });
 
   final DshPalette pal;
@@ -234,6 +235,19 @@ class DshMenuAnchor extends StatelessWidget {
 
   /// 菜单内搜索（原版 `Menu.search`，tsx:208-235 的 prop）。缺省 = 不带搜索框。
   final DshMenuSearch? search;
+
+  /// 打开面板时**不让触发按钮抢焦点**（缺省 false，保持既有行为）。
+  ///
+  /// 为什么要这一项：Material 的 [MenuAnchor] 在 `open()` 之后会下一帧给
+  /// **触发按钮自己的 FocusNode** 发 `requestFocus()`（
+  /// `material/menu_anchor.dart:2274-2283` 的 `_handleOpen`）。输入框有焦点、
+  /// 软键盘开着时（真机 1.9.20），点「权限 / 思考 / 模型」chip 打开菜单，
+  /// 这一下会把焦点从 TextField 挪到 chip 上 —— 软键盘收起，焦点/insets 变化
+  /// 又让面板（以及 `+` 的菜单）随之关闭。
+  ///
+  /// 为真时把锚点包进 [ExcludeFocus]：面板内的焦点请求落空，输入框保持焦点 ——
+  /// 与原版 InputBar 所有按钮的 `onMouseDown={keepFocus}` 同一语义。
+  final bool keepTriggerFocus;
 
   /// 菜单行区：按搜索词过滤后的行 + 空态提示。
   ///
@@ -341,7 +355,7 @@ class DshMenuAnchor extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MenuAnchor(
+    final Widget anchor = MenuAnchor(
       // 原版向下展开时距触发底边 4px、向上展开距顶边 4px。
       style: MenuStyle(
         padding: const WidgetStatePropertyAll(EdgeInsets.zero),
@@ -395,6 +409,7 @@ class DshMenuAnchor extends StatelessWidget {
         );
       },
     );
+    return keepTriggerFocus ? ExcludeFocus(child: anchor) : anchor;
   }
 }
 

@@ -404,6 +404,7 @@ class ComposerControls extends StatelessWidget {
     this.onStop,
     this.onSelectModel,
     this.onSelectReasoning,
+    this.keepInputFocus = true,
   });
 
   final DshPalette pal;
@@ -524,9 +525,36 @@ class ComposerControls extends StatelessWidget {
   /// 选思考等级；热生效（内核写 ui-chat.reasoning_effort，下一条消息即用）。
   final ValueChanged<String>? onSelectReasoning;
 
+  /// 点控件是否保持输入框焦点（原版 InputBar 所有按钮的 `onMouseDown={keepFocus}`）。
+
+  /// 为真（缺省）时，控件里的交互会包进 `ExcludeFocus`：
+  ///
+  ///   * `MenuAnchor` 打开后会下一帧给**触发按钮自己的 FocusNode** 发 `requestFocus()`
+  ///     （`material/menu_anchor.dart:2274-2283` 的 `_handleOpen`）；流式 / 键盘打开时
+  ///     那一下会把焦点从 TextField 挪走 → 软键盘收起，面板/insets 变化又把菜单关掉。
+  ///     包 `ExcludeFocus` 后 ButtonStyleButton 拿不到焦点（`Focus(skipTraversal`
+  ///     门内的焦点节点被跳过），焦点留在输入框，菜单照常打开。
+  ///   * `+` 菜单（chat_page 的斜杠菜单）也靠这一项保持输入框焦点。
+  ///
+  /// 宿主（chat_page）会把它设为真；仅有需要极度精确的旧行为测试才传假。
+  final bool keepInputFocus;
+
   @override
   Widget build(BuildContext context) {
-    return LayoutBuilder(
+    // 整行控件都属于「输入框的一部分」（原版 InputBar 的 keepFocus 语义，
+    // `InputBar.tsx:512` 等按钮的 `onMouseDown={keepFocus}`：点控件的 pointerdown
+    // 不让编辑器失焦）。
+    //
+    // 为什么必须包：控件里的 chip 是 `MenuAnchor`（思考 / 模型 / 权限），
+    // 打开菜单时它会把焦点挪到自己的子节点上 —— 输入框失焦 → 软键盘收起。
+    // 套进 `TextFieldTapRegion` 后，整行点击对 TextField 而言都是「区域内」的：
+    // `EditableText` 的 onTapOutside 不触发，焦点留在输入框，菜单照常打开。
+    // TextFieldTapRegion 默认 groupId 与 TextField 相同（`_EditableTextState`
+    // 用的是同一个缺省 groupId，见 editable_text.dart:1560-1571、:5909-5913）。
+    // 它只解决「onTapOutside 失焦」这一半；MenuAnchor 自己抢焦点的另一半由
+    // 每个触发器上的 `keepInputFocus`（ExcludeFocus）补。
+    return TextFieldTapRegion(
+      child: LayoutBuilder(
       builder: (context, c) {
         final gap = c.maxWidth <= 560 ? _C.gapCompact : _C.gap;
         // 控件行真正可用的宽度：LayoutBuilder 给的是整行宽（含行内边距 8 + 8），
@@ -782,6 +810,7 @@ class ComposerControls extends StatelessWidget {
                 planActive: planActive,
                 permission: permission,
                 permissionRevision: permissionRevision,
+                keepInputFocus: keepInputFocus,
               ),
             ],
           ],
@@ -799,6 +828,7 @@ class ComposerControls extends StatelessWidget {
                   key: _keys.reasoning,
                   child: _ReasoningTrigger(
                     pal: pal,
+                    keepInputFocus: keepInputFocus,
                     value: reasoning,
                     choices: choices,
                     iconOnly: reasoningIconMode,
@@ -812,6 +842,7 @@ class ComposerControls extends StatelessWidget {
                 key: _keys.model,
                 child: _ModelTrigger(
                   pal: pal,
+                  keepInputFocus: keepInputFocus,
                   models: models,
                   value: selectedModel,
                   compact: modelIconMode,
@@ -902,6 +933,7 @@ class ComposerControls extends StatelessWidget {
           ),
         );
       },
+      ),
     );
   }
 }
@@ -959,6 +991,7 @@ class _ModeChips extends StatelessWidget {
     required this.planActive,
     this.permission,
     this.permissionRevision = 0,
+    this.keepInputFocus = true,
   });
 
   final DshPalette pal;
@@ -978,6 +1011,9 @@ class _ModeChips extends StatelessWidget {
   /// 权限刷新信号（见 [ComposerControls.permissionRevision]）。
   final int permissionRevision;
 
+  /// 点 chip 是否保持输入框焦点（见 [ComposerControls.keepInputFocus]）。
+  final bool keepInputFocus;
+
   @override
   Widget build(BuildContext context) {
     final PermissionAccess? access = permission;
@@ -993,6 +1029,7 @@ class _ModeChips extends StatelessWidget {
             hideLabel: hideLabels,
             access: access,
             revision: permissionRevision,
+            keepInputFocus: keepInputFocus,
           ),
         // Plan chip **仅当 plan 生效时渲染**（原版 `PlanModeControl.tsx:32-34`），
         // 不是常驻控件。参考截图里 + 右边只有权限与模型两个 chip，没有 Plan。
@@ -1016,6 +1053,7 @@ class _PermissionChip extends StatefulWidget {
     required this.hideLabel,
     required this.access,
     required this.revision,
+    this.keepInputFocus = true,
   });
 
   final DshPalette pal;
@@ -1028,6 +1066,9 @@ class _PermissionChip extends StatefulWidget {
 
   /// 外部刷新信号：变化时重读服务端。
   final int revision;
+
+  /// 点 chip 是否保持输入框焦点（见 [ComposerControls.keepInputFocus]）。
+  final bool keepInputFocus;
 
   @override
   State<_PermissionChip> createState() => _PermissionChipState();
@@ -1230,6 +1271,8 @@ class _PermissionChipState extends State<_PermissionChip>
     // （144 ~ 360、限高按视口）；这里同样不覆写，交给 [DshMenuAnchor] 的默认值。
     return DshMenuAnchor(
       pal: pal,
+      // 打开菜单时不要让触发按钮抢焦点（见 [ComposerControls.keepInputFocus]）。
+      keepTriggerFocus: widget.keepInputFocus,
       items: <DshMenuEntry>[
         for (final PermissionOption option in snapshot.options)
           DshMenuEntry(
@@ -1819,6 +1862,7 @@ class ModelSelectMenu extends StatefulWidget {
   const ModelSelectMenu({
     super.key,
     required this.pal,
+    this.keepTriggerFocus = true,
     required this.models,
     required this.value,
     required this.currentLabel,
@@ -1831,6 +1875,9 @@ class ModelSelectMenu extends StatefulWidget {
   });
 
   final DshPalette pal;
+
+  /// 打开菜单时不给触发按钮发 requestFocus（见 [DshMenuAnchor.keepTriggerFocus]）。
+  final bool keepTriggerFocus;
   final List<ModelOption> models;
   final String? value;
 
@@ -1999,7 +2046,7 @@ class _ModelSelectMenuState extends State<ModelSelectMenu> {
       return null;
     }();
     final String locale = _badgeLocale(widget.locale);
-    return MenuAnchor(
+    final Widget anchor = MenuAnchor(
       controller: _controller,
       // 面板样式与 menu.dart:228-240 同一套；尺寸按原版模型面板
       // （ModelSelect.module.css:112-114：min 240 / max 420 / 限高 360）。
@@ -2054,6 +2101,17 @@ class _ModelSelectMenuState extends State<ModelSelectMenu> {
         );
       },
     );
+    // 打开菜单时 MenuAnchor 会下一帧给触发按钮的 FocusNode 发 requestFocus
+    // （`material/menu_anchor.dart:2274-2283`）；ExcludeFocus 让那个请求落空，
+    // 输入框焦点因此保留（原版 keepFocus 语义）。
+    //
+    // **只对没有搜索框的菜单这样做**：面板里那个搜索 TextField 的焦点属于同
+    // 一个焦点域，ExcludeFocus 会把它一起排除掉（菜单一开就没法打字筛模型）。
+    // 有搜索框时保留原行为（原版此时也是把焦点移进菜单的搜索框，见
+    // `ModelSelect.tsx` 的 search 座位）。
+    return widget.keepTriggerFocus && !_showSearch
+        ? ExcludeFocus(child: anchor)
+        : anchor;
   }
 
   /// 触发器本体：16px 数据图标 + 名字（带 badge 时用 ModelLabel 重画）
@@ -2513,6 +2571,7 @@ class _ModelSelectMenuState extends State<ModelSelectMenu> {
 class _ModelTrigger extends StatelessWidget {
   const _ModelTrigger({
     required this.pal,
+    this.keepInputFocus = true,
     required this.models,
     required this.value,
     required this.compact,
@@ -2524,6 +2583,9 @@ class _ModelTrigger extends StatelessWidget {
   });
 
   final DshPalette pal;
+
+  /// 点 chip 是否保持输入框焦点（见 [ComposerControls.keepInputFocus]）。
+  final bool keepInputFocus;
 
   /// 全部模型（多 provider 时按 provider 分段展示）。
   final List<ModelOption> models;
@@ -2577,6 +2639,7 @@ class _ModelTrigger extends StatelessWidget {
     final String label = current?.label ?? (models.isEmpty ? '' : (value ?? ''));
     return ModelSelectMenu(
       pal: pal,
+      keepTriggerFocus: keepInputFocus,
       models: models,
       value: value,
       currentLabel: label,
@@ -2608,6 +2671,7 @@ class _ReasoningTrigger extends StatelessWidget {
     this.iconOnly = false,
     this.capUnset = false,
     this.onChanged,
+    this.keepInputFocus = true,
   });
 
   final DshPalette pal;
@@ -2626,6 +2690,9 @@ class _ReasoningTrigger extends StatelessWidget {
   final bool capUnset;
 
   final ValueChanged<String>? onChanged;
+
+  /// 点 chip 是否保持输入框焦点（见 [ComposerControls.keepInputFocus]）。
+  final bool keepInputFocus;
 
   @override
   Widget build(BuildContext context) {
@@ -2670,8 +2737,10 @@ class _ReasoningTrigger extends StatelessWidget {
     );
     // 能力上限没配置时把原因写进 tooltip，免得用户以为点了「高」
     // 内核就真的会深思——它可能直接裁成 none。
-    final anchored = DshMenuAnchor(
+    final DshMenuAnchor anchored = DshMenuAnchor(
       pal: pal,
+      // 打开菜单时不要让触发按钮抢焦点（见 ComposerControls.keepInputFocus）。
+      keepTriggerFocus: keepInputFocus,
       // 只有四行短文案，面板比模型面板窄。
       minWidth: 120,
       maxWidth: 200,

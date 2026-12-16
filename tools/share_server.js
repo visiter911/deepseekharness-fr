@@ -79,9 +79,28 @@ const NOTES = {
     lines: ['上一轮构建，保留作回退'],
   },
 
+  'DSH-1.9.21-arm64-v8a.apk': {
+    title: 'DSH 1.9.21 · arm64-v8a',
+    tag: '推荐',
+    lines: [
+      '修复键盘打开时点「思考 / 模型 / + / 权限」chip 会失焦、键盘与菜单一起被收起（TextFieldTapRegion + MenuAnchor keepTriggerFocus）',
+      '实测状态：x86_64 在 android-16 模拟器实测：键盘弹出后点「思考」菜单打开且 mInputShown 仍为 true，点「+」附件/指令菜单同样保持键盘；arm64 提交用户真机验证',
+      'versionCode 2042',
+    ],
+  },
+  'DSH-1.9.21-x86_64.apk': {
+    title: 'DSH 1.9.21 · x86_64',
+    tag: '模拟器',
+    lines: [
+      '安卓模拟器 / x86 设备用这个',
+      '与 arm64 版功能完全相同，只是 ABI 不同',
+      '已在 android-16 x86_64 模拟器实测：键盘打开时点思考/+ 菜单不再收起键盘',
+      'versionCode 4042',
+    ],
+  },
   'DSH-1.9.20-arm64-v8a.apk': {
     title: 'DSH 1.9.20 · arm64-v8a',
-    tag: '推荐',
+    tag: '历史',
     lines: [
       '修复模型能力页保存失效：显示名称 / 上下文窗口 / 最大输出改为输入即写回草稿，点保存拿到新值',
       '实测状态：x86_64 已在 android-16 模拟器实测「改显示名称与上下文窗口后不按回车直接点保存」→ settings 文档写入 display_name=flash-test、context_window=64000，重开能力页仍是新值；arm64 提交用户真机验证',
