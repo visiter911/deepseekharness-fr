@@ -41,7 +41,8 @@ publish_to: 'none'
 # 1.9.17+38：修复恢复卡关不掉/碎块/吞点击（Transform 无限约束）；过程组展开为空；用户图片真实 vision 透传；base_url /v1 重复；用量面板窄屏越界；用户图片缩略图
 # 1.9.18+39：修复纯图片用户消息被丢弃/已发送气泡缩略图不显示（attachments 建行 + 两种附件形状）
 # 1.9.19+40：修复跨轮历史图片丢失（empty_message_content）；subagent MVP（subagent 工具 + 结算通知驱动父会话 + list_agents + 深度/并发保护）
-version: 1.9.19+40
+# 1.9.20+41：模型能力页文本字段输入即写回草稿（上下文窗口/最大输出/显示名称），点保存拿新值不再失效
+version: 1.9.20+41
 
 environment:
   sdk: ^3.14.0

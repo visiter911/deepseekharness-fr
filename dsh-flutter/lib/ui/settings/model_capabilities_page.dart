@@ -324,6 +324,16 @@ class _ModelCapabilitiesPageState extends State<ModelCapabilitiesPage> {
     );
   }
 
+  /// 输入即回写的容量判据（与 `_CapacityField.onParsed` 同一套）：
+  /// 空 -> 移除字段（继承默认）；读不懂（-1）-> 不动，屏上文本保留；>0 -> 写回。
+  void _applyCapacity(Map<String, dynamic> m, String field, String text) {
+    final int? parsed = parseCapacity(text);
+    if (parsed == null) {
+      m.remove(field);
+    } else if (parsed > 0) {
+      m[field] = parsed;
+    }
+  }
   Widget _row(DshPalette pal, int i) {
     final m = _models[i];
     final id = m['id'] as String? ?? '';
@@ -350,6 +360,9 @@ class _ModelCapabilitiesPageState extends State<ModelCapabilitiesPage> {
           _TextField(
             value: m['display_name'] as String? ?? '',
             hint: '留空时使用模型 ID',
+            // 输入即回写：用户改完直接点右上角「保存」不会触发键盘提交（onSubmitted），
+            // 只靠 onSubmitted 会让保存拿到旧值。
+            onChanged: (String v) => m['display_name'] = v,
             onSubmitted: (String v) => setState(() => m['display_name'] = v),
           ),
         ),
@@ -360,6 +373,7 @@ class _ModelCapabilitiesPageState extends State<ModelCapabilitiesPage> {
           _CapacityField(
             value: (m['context_window'] as num?)?.toInt(),
             fallback: 128000,
+            onChanged: (String text) => _applyCapacity(m, 'context_window', text),
             onParsed: (int? parsed) => setState(() {
               if (parsed == null) {
                 m.remove('context_window');
@@ -376,6 +390,7 @@ class _ModelCapabilitiesPageState extends State<ModelCapabilitiesPage> {
           _CapacityField(
             value: (m['max_output'] as num?)?.toInt(),
             fallback: 8192,
+            onChanged: (String text) => _applyCapacity(m, 'max_output', text),
             onParsed: (int? parsed) => setState(() {
               if (parsed == null) {
                 m.remove('max_output');
@@ -541,11 +556,15 @@ class _TextField extends StatefulWidget {
     required this.value,
     required this.hint,
     required this.onSubmitted,
+    this.onChanged,
   });
 
   final String value;
   final String hint;
   final ValueChanged<String> onSubmitted;
+
+  /// 每次输入都回写（setState 只在外层需要时才调，这里直接改 map 不动 UI）。
+  final ValueChanged<String>? onChanged;
 
   @override
   State<_TextField> createState() => _TextFieldState();
@@ -593,6 +612,7 @@ class _TextFieldState extends State<_TextField> {
               color: pal.labelCaption,
             ),
           ),
+          onChanged: widget.onChanged,
           onSubmitted: widget.onSubmitted,
         ),
       ),
@@ -606,6 +626,7 @@ class _CapacityField extends StatefulWidget {
     required this.value,
     required this.fallback,
     required this.onParsed,
+    this.onChanged,
   });
 
   final int? value;
@@ -615,6 +636,9 @@ class _CapacityField extends StatefulWidget {
 
   /// 解析结果：null = 空（继承默认），-1 = 读不懂（不改），>0 = 新 token 数。
   final ValueChanged<int?> onParsed;
+
+  /// 每次输入都把原始文本交回去（不 setState），由调用方用 parseCapacity 判据回写。
+  final ValueChanged<String>? onChanged;
 
   @override
   State<_CapacityField> createState() => _CapacityFieldState();
@@ -666,6 +690,9 @@ class _CapacityFieldState extends State<_CapacityField> {
               color: pal.labelCaption,
             ),
           ),
+          // 输入即回写：直接点右上角「保存」不会触发键盘提交，
+          // 只靠 onSubmitted 会保存到旧值。
+          onChanged: widget.onChanged,
           onSubmitted: (String text) {
             final int? parsed = parseCapacity(text);
             // 读不懂的输入留在屏上，不静默改成别的值；把解析结果交回去，

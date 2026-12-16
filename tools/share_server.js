@@ -79,9 +79,28 @@ const NOTES = {
     lines: ['上一轮构建，保留作回退'],
   },
 
+  'DSH-1.9.20-arm64-v8a.apk': {
+    title: 'DSH 1.9.20 · arm64-v8a',
+    tag: '推荐',
+    lines: [
+      '修复模型能力页保存失效：显示名称 / 上下文窗口 / 最大输出改为输入即写回草稿，点保存拿到新值',
+      '实测状态：x86_64 已在 android-16 模拟器实测「改显示名称与上下文窗口后不按回车直接点保存」→ settings 文档写入 display_name=flash-test、context_window=64000，重开能力页仍是新值；arm64 提交用户真机验证',
+      'versionCode 2041',
+    ],
+  },
+  'DSH-1.9.20-x86_64.apk': {
+    title: 'DSH 1.9.20 · x86_64',
+    tag: '模拟器',
+    lines: [
+      '安卓模拟器 / x86 设备用这个',
+      '与 arm64 版功能完全相同，只是 ABI 不同',
+      '已在 android-16 x86_64 模拟器实测：能力页改值不按回车直接保存 → 落盘生效、重开仍显示新值',
+      'versionCode 4041',
+    ],
+  },
   'DSH-1.9.19-arm64-v8a.apk': {
     title: 'DSH 1.9.19 · arm64-v8a',
-    tag: '推荐',
+    tag: '历史',
     lines: [
       '修复跨轮历史图片丢失：会话里已有图片消息时，后续纯文本不再报 HTTP 400 empty_message_content',
       'subagent MVP：subagent 工具可派子代理，子代理结算通知驱动父会话追加一轮结果',
