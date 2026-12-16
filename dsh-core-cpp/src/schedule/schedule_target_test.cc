@@ -32,8 +32,11 @@
 // 构建运行见 src/schedule/CMakeLists.txt 的 dsh_schedule_target_test 目标；
 // 不依赖 gtest，断言失败打印期望/实际并返回非零。
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <memory>
+#include <optional>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -106,8 +109,8 @@ std::string ReloadKind(const fs::path& home, const std::string& id) {
   dsh::schedule::ScheduleStore reopened(home.string());
   const dsh::Status status = reopened.Load();
   if (!status.ok()) return std::string("<load failed: ") + status.message() + ">";
-  const dsh::schedule::Task* task = reopened.Find(id);
-  if (task == nullptr) return "<missing after reload>";
+  const std::optional<dsh::schedule::Task> task = reopened.Find(id);
+  if (!task.has_value()) return "<missing after reload>";
   return TargetKindOf(*task);
 }
 
@@ -116,8 +119,8 @@ std::string ReloadSessionId(const fs::path& home, const std::string& id) {
   dsh::schedule::ScheduleStore reopened(home.string());
   const dsh::Status status = reopened.Load();
   if (!status.ok()) return std::string("<load failed: ") + status.message() + ">";
-  const dsh::schedule::Task* task = reopened.Find(id);
-  if (task == nullptr) return "<missing after reload>";
+  const std::optional<dsh::schedule::Task> task = reopened.Find(id);
+  if (!task.has_value()) return "<missing after reload>";
   return task->target_session_id;
 }
 
@@ -244,21 +247,21 @@ void LegacyRecordsWithoutTargetKindBecomeNewOnce() {
   dsh::schedule::ScheduleStore store(home.string());
   const dsh::Status status = store.Load();
   ExpectEq("legacy load returns ok", status.ok() ? "ok" : status.message(), "ok");
-  const dsh::schedule::Task* missing = store.Find("schedule-legacy-no-target");
-  const dsh::schedule::Task* newonce_noid = store.Find("schedule-legacy-newonce-noid");
-  const dsh::schedule::Task* explicit_new = store.Find("schedule-legacy-new");
+  const std::optional<dsh::schedule::Task> missing = store.Find("schedule-legacy-no-target");
+  const std::optional<dsh::schedule::Task> newonce_noid = store.Find("schedule-legacy-newonce-noid");
+  const std::optional<dsh::schedule::Task> explicit_new = store.Find("schedule-legacy-new");
   ExpectEq("legacy record without target -> new_once",
-           missing == nullptr ? std::string("<missing>") : TargetKindOf(*missing), "new_once");
+           !missing.has_value() ? std::string("<missing>") : TargetKindOf(*missing), "new_once");
   ExpectEq("legacy record without target -> defaultSessionId (sha256)",
-           missing == nullptr ? std::string("<missing>") : missing->target_session_id,
+           !missing.has_value() ? std::string("<missing>") : missing->target_session_id,
            "session-schedule-9755dc08db5b7672acc595b80eb5648d29070c84fcdeac9e5fa12978776786a1");
   ExpectEq("legacy new_once without sessionId -> defaultSessionId (sha256)",
-           newonce_noid == nullptr ? std::string("<missing>") : newonce_noid->target_session_id,
+           !newonce_noid.has_value() ? std::string("<missing>") : newonce_noid->target_session_id,
            "session-schedule-23162df628b4267f18181d8a3c5152ed3ca3c0f0fe7bd9b758a670145f05258c");
   ExpectEq("legacy record with explicit new -> new",
-           explicit_new == nullptr ? std::string("<missing>") : TargetKindOf(*explicit_new), "new");
+           !explicit_new.has_value() ? std::string("<missing>") : TargetKindOf(*explicit_new), "new");
   ExpectEq("legacy new target keeps empty sessionId",
-           explicit_new == nullptr ? std::string("<missing>") : explicit_new->target_session_id, "");
+           !explicit_new.has_value() ? std::string("<missing>") : explicit_new->target_session_id, "");
 }
 
 // ------------------------------------------------- 5) 触发两次复用同一会话
@@ -317,11 +320,11 @@ void TwoFiringsReuseReservedSession() {
              delivered[0] == reserved ? "reserved" : "other", "reserved");
   }
   ExpectEq("first delivery bound the target", bound ? "bound" : "not-bound", "bound");
-  const dsh::schedule::Task* after = store.Find(created.id);
+  const std::optional<dsh::schedule::Task> after = store.Find(created.id);
   ExpectEq("after delivery -> target.kind",
-           after == nullptr ? std::string("<missing>") : TargetKindOf(*after), "session");
+           !after.has_value() ? std::string("<missing>") : TargetKindOf(*after), "session");
   ExpectEq("after delivery -> target.sessionId",
-           after == nullptr ? std::string("<missing>") : after->target_session_id, reserved);
+           !after.has_value() ? std::string("<missing>") : after->target_session_id, reserved);
   ExpectEq("bound target survives reload",
            ReloadKind(home, created.id), "session");
   ExpectEq("bound sessionId survives reload",
@@ -362,9 +365,9 @@ void NewTargetCreatesFreshSessionEveryFiring() {
     ExpectEq("new target 两次触发 -> 不同 sessionId",
              delivered[0] == delivered[1] ? "same" : "different", "different");
   }
-  const dsh::schedule::Task* after = store.Find(created.id);
+  const std::optional<dsh::schedule::Task> after = store.Find(created.id);
   ExpectEq("new target stays new after delivery",
-           after == nullptr ? std::string("<missing>") : TargetKindOf(*after), "new");
+           !after.has_value() ? std::string("<missing>") : TargetKindOf(*after), "new");
 }
 
 // ------------------------------------- 6b) fire 钩子的会话选择（引擎同款逻辑）
@@ -486,6 +489,163 @@ void ReminderFramingMatchesOriginalLayout() {
   ExpectEq("reminder framing line count", std::to_string(lines), "5");
 }
 
+// ------------------------------- 8) 1.9.21 审查高 #3：fire 期间并发 create 的 UAF
+//
+// 旧实现：TickOnce 用 `const Task* task = store->Find(id)` 拿到指向 tasks_
+// 内部元素的指针，再调 fire 钩子；钩子跑几百毫秒期间，RPC 线程的
+// schedule/create 会 tasks_.push_back 触发 vector 重分配 → 钩子里每次读
+// task 的字段都在读已释放的内存（ASan 报 heap-use-after-free）。
+//
+// 新实现：Find 返回值拷贝，TickOnce 持自己的副本进钩子。这里的断言
+// 「钩子内读到的 id/prompt 与触发前一致」就是值语义的可观察证据；在 ASan
+// 构建下跑同一份代码可直接验证无越界读。
+void FireHookSurvivesConcurrentCreate() {
+  const fs::path home = TempHome("uaf-concurrent-create");
+  dsh::schedule::ScheduleStore store(home.string());
+  if (!store.Load().ok()) {
+    ExpectEq("load empty home", "failed", "ok");
+    return;
+  }
+  dsh::schedule::Task first;
+  if (!store.Create(MakeRequest("并发创建", 1), &first).ok()) {
+    ExpectEq("create the fired task", "failed", "ok");
+    return;
+  }
+
+  // 钩子里观察到的副本内容；同时故意在钩子里读遍整条记录的所有字段，
+  // 让「读已释放内存」在旧实现下必然被 ASan 抓到。
+  std::string observed_id;
+  std::string observed_prompt;
+  std::string observed_kind;
+  int observed_field_reads = 0;
+  bool hook_ran = false;
+
+  dsh::schedule::SchedulerHooks hooks;
+  hooks.fire = [&](const dsh::schedule::Task& task) {
+    hook_ran = true;
+    observed_id = task.id;
+    observed_prompt = task.prompt;
+    observed_kind = task.kind;
+    // 逐个字段读一遍（旧实现下这些全是越界读）。
+    observed_field_reads += static_cast<int>(task.weekdays.size()) +
+                            static_cast<int>(task.involved_session_ids.size()) +
+                            static_cast<int>(task.title.size()) +
+                            static_cast<int>(task.time.size()) +
+                            static_cast<int>(task.time_zone.size()) +
+                            static_cast<int>(task.target_kind.size()) +
+                            static_cast<int>(task.target_session_id.size()) +
+                            static_cast<int>(task.status.size()) +
+                            static_cast<int>(task.created_at_ms > 0) +
+                            static_cast<int>(task.scheduled_at_ms > 0);
+
+    // 钩子运行期间，另一个线程持续 create —— 每次 create 都可能让 vector
+    // 重分配，把旧实现持有的指针变成悬垂指针。
+    std::thread churn([&store]() {
+      for (int i = 0; i < 200; ++i) {
+        dsh::schedule::Task created;
+        store.Create(MakeRequest("churn-" + std::to_string(i), 3600), &created);
+      }
+    });
+    churn.join();
+
+    // 钩子返回前再读一次：重分配发生后仍然读到同一份内容。
+    return observed_id == task.id && observed_prompt == task.prompt
+               ? dsh::schedule::FireOutcome::kOk
+               : dsh::schedule::FireOutcome::kDrop;
+  };
+  dsh::schedule::Scheduler scheduler(&store, std::move(hooks));
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  scheduler.TickOnce();
+
+  ExpectEq("fire hook ran", hook_ran ? "yes" : "no", "yes");
+  ExpectEq("hook saw the fired task id", observed_id, first.id);
+  ExpectEq("hook saw the fired task prompt", observed_prompt, "ping");
+  ExpectEq("hook saw the fired task kind", observed_kind, "every");
+  ExpectEq("hook read every field of its own copy",
+           observed_field_reads >= 2 ? "ok" : "zero", "ok");
+  // 并发 create 的 200 条都在表里（没有被钩子期间的写操作吞掉）。
+  ExpectEq("concurrent creates all landed",
+           std::to_string(store.All().size()), "201");
+}
+
+// ------------------------- 9) 1.9.21 审查高 #3 附带：自线程 Stop / 析构排空
+//
+// 旧实现：在 fire 钩子里调 Stop() 会 worker_.detach()，随后对象析构时脱离的
+// 线程仍会访问已销毁的成员。新实现：自线程 Stop 进入「排空」——只置标志并
+// detach，之后的 TickOnce 轮次不碰 store_ / hooks_，析构最多等 1 秒。
+//
+// 这里锁两件事：
+//   a) 钩子里调 Stop() 之后，后台线程不再调第二次 fire；
+//   b) 钩子里**析构** scheduler 也不崩、不挂（析构在钩子线程里执行）。
+void FireHookCanStopScheduler() {
+  const fs::path home = TempHome("stop-from-hook");
+  dsh::schedule::ScheduleStore store(home.string());
+  if (!store.Load().ok()) {
+    ExpectEq("load empty home", "failed", "ok");
+    return;
+  }
+  dsh::schedule::Task created;
+  if (!store.Create(MakeRequest("自线程停止", 1), &created).ok()) {
+    ExpectEq("create the stop task", "failed", "ok");
+    return;
+  }
+
+  std::atomic<int> fires{0};
+  std::unique_ptr<dsh::schedule::Scheduler> scheduler;
+  dsh::schedule::SchedulerHooks hooks;
+  hooks.fire = [&](const dsh::schedule::Task&) {
+    ++fires;
+    scheduler->Stop();  // 自线程 Stop：旧实现走到 detach 路径
+    return dsh::schedule::FireOutcome::kDefer;
+  };
+  scheduler = std::make_unique<dsh::schedule::Scheduler>(&store, std::move(hooks));
+  scheduler->Start();
+  for (int i = 0; i < 40 && fires.load() == 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  // 让「自线程 Stop」之后的后台轮次跑过去：它们必须不再调 fire。
+  std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+  ExpectEq("fire happened exactly once after a self-thread Stop",
+           std::to_string(fires.load()), "1");
+  scheduler.reset();  // 析构：排空等待本轮收尾
+  ExpectEq("scheduler destroyed after self-thread Stop", "ok", "ok");
+}
+
+void DestroySchedulerInsideFireHook() {
+  const fs::path home = TempHome("destroy-in-hook");
+  dsh::schedule::ScheduleStore store(home.string());
+  if (!store.Load().ok()) {
+    ExpectEq("load empty home", "failed", "ok");
+    return;
+  }
+  dsh::schedule::Task created;
+  if (!store.Create(MakeRequest("钩子内析构", 1), &created).ok()) {
+    ExpectEq("create the destroy task", "failed", "ok");
+    return;
+  }
+
+  std::atomic<int> fires{0};
+  std::atomic<bool> destroyed{false};
+  std::unique_ptr<dsh::schedule::Scheduler> scheduler;
+  dsh::schedule::SchedulerHooks hooks;
+  hooks.fire = [&](const dsh::schedule::Task&) {
+    ++fires;
+    // 在钩子线程里析构 Scheduler：旧实现 detach 后脱离线程继续访问成员；
+    // 新实现转排空并等 ticks_parked_ 归零。
+    scheduler.reset();
+    destroyed = true;
+    return dsh::schedule::FireOutcome::kDefer;
+  };
+  scheduler = std::make_unique<dsh::schedule::Scheduler>(&store, std::move(hooks));
+  scheduler->Start();
+  for (int i = 0; i < 40 && fires.load() == 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+  ExpectEq("hook fired before destruction", fires.load() >= 1 ? "yes" : "no", "yes");
+  ExpectEq("scheduler destroyed inside a fire hook", destroyed.load() ? "yes" : "no", "yes");
+}
+
 }  // namespace
 
 int main() {
@@ -498,6 +658,9 @@ int main() {
   FireHookReusesReservedSession();
   SessionTitleMatchesOriginalNaming();
   ReminderFramingMatchesOriginalLayout();
+  FireHookSurvivesConcurrentCreate();
+  FireHookCanStopScheduler();
+  DestroySchedulerInsideFireHook();
 
   std::printf("%s: %d checks, %d failures\n", g_failures == 0 ? "PASS" : "FAIL", g_checks,
               g_failures);

@@ -309,8 +309,9 @@ Status ScheduleView(const Json& args, Json* value, void* user) {
   Status st = RequireId(args, &id);
   if (!st) return st;
 
-  const Task* task = store->Find(id);
-  if (task == nullptr) {
+  // Find 返回的是值拷贝（store.h:168-170）：与表后续的任何增删改无关。
+  const std::optional<Task> task = store->Find(id);
+  if (!task.has_value()) {
     // 不是 RemoteError：客户端要用这份 value 渲染「已被删除」的空态。
     Json missing(JsonObject{});
     missing["id"] = Json(id);
@@ -374,7 +375,8 @@ Status ScheduleEdit(const Json& args, Json* value, void* user) {
 
   // 先在本地判存在性：契约要求 miss 是成功的值（{id, code}），
   // 不让 store 的实现细节决定客户端看到错误还是空态。
-  if (store->Find(id) == nullptr) {
+  // Find 返回值拷贝，判存在与后续 Edit 之间没有「持着悬垂指针」的问题。
+  if (!store->Find(id).has_value()) {
     Json missing(JsonObject{});
     missing["id"] = Json(id);
     missing["code"] = Json(std::string("schedule_not_found"));

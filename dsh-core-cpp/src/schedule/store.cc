@@ -711,10 +711,21 @@ Status ScheduleStore::Load() {
 }
 
 Status ScheduleStore::WriteLocked() const {
+  // 先拷贝一份任务副本，再在**锁外**做序列化与写盘（1.9.21 审查高 #3 的连带项）。
+  //
+  // 原实现持 mutex_ 一路写文件：写盘是几毫秒到几十毫秒的系统调用，期间任何
+  // 其它线程的 schedule/create、list、Find 以及 tick 全被挡住。而 Task 按值
+  // 语义之后，快照与表之间已无共享，锁外写盘不会破坏"内存是权威"的语义：
+  // 下一次成功写盘会把积压的变更一起写下去（见 scheduler.cc 的注释）。
+  std::vector<Task> snapshot;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    snapshot = tasks_;
+  }
   const std::string file_path = FilePath();
   JsonArray records;
-  records.reserve(tasks_.size());
-  for (const Task& task : tasks_) records.emplace_back(task.ToJson());
+  records.reserve(snapshot.size());
+  for (const Task& task : snapshot) records.emplace_back(task.ToJson());
   JsonObject root;
   root.reserve(2);
   root.emplace_back("version", Json(std::int64_t{1}));
@@ -817,13 +828,23 @@ std::vector<Task> ScheduleStore::Page(bool has_active_filter, bool active, int l
   return page;
 }
 
-const Task* ScheduleStore::Find(const std::string& id) const {
+std::optional<Task> ScheduleStore::Find(const std::string& id) const {
   const std::lock_guard<std::mutex> lock(mutex_);
   for (const Task& task : tasks_) {
-    if (task.id == id) return &task;
+    if (task.id == id) return task;  // 拷贝在锁内完成：返回后与 tasks_ 再无关系
   }
-  return nullptr;
+  return std::nullopt;
 }
+
+ScheduleStore::Snapshot ScheduleStore::CaptureSnapshot() const {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  Snapshot snapshot;
+  snapshot.tasks = tasks_;
+  snapshot.home_dir = home_dir_;
+  return snapshot;
+}
+
+
 
 Status ScheduleStore::Create(const Json& request, Task* out) {
   if (out == nullptr) {
@@ -1034,12 +1055,12 @@ Status ScheduleStore::Edit(const Json& request, Json* result) {
   return Status();
 }
 
-std::vector<std::string> ScheduleStore::DueTasks(std::int64_t now_ms) {
+std::vector<Task> ScheduleStore::DueTasks(std::int64_t now_ms) const {
   const std::lock_guard<std::mutex> lock(mutex_);
-  std::vector<std::string> due;
+  std::vector<Task> due;
   for (const Task& task : tasks_) {
     if (task.status == "active" && task.scheduled_at_ms <= now_ms) {
-      due.push_back(task.id);
+      due.push_back(task);  // 值拷贝：返回后与 tasks_ 再无关系
     }
   }
   return due;

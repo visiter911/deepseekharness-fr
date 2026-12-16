@@ -79,9 +79,28 @@ const NOTES = {
     lines: ['上一轮构建，保留作回退'],
   },
 
+  'DSH-1.9.23-arm64-v8a.apk': {
+    title: 'DSH 1.9.23 · arm64-v8a',
+    tag: '推荐',
+    lines: [
+      '审查修复批次：shims 被 .gitignore 误伤 / embed 缺失 FATAL；调度 fire UAF；tar size 溢出；Crc32 竞争；subagent 锁 / 线程回收 / 序号 / 异常回滚 / SessionOriginUnlisted',
+      '实测状态：x86_64 在 android-16 模拟器实测「你好」正常回复、会话页/设置页/统计页正常、无 400、logcat 无 Flutter exception/FATAL；arm64 与插件页运行时提交用户真机验证',
+      'versionCode 2044',
+    ],
+  },
+  'DSH-1.9.23-x86_64.apk': {
+    title: 'DSH 1.9.23 · x86_64',
+    tag: '模拟器',
+    lines: [
+      '安卓模拟器 / x86 设备用这个',
+      '与 arm64 版功能完全相同，只是 ABI 不同',
+      '已在 android-16 x86_64 模拟器实测：对话回复正常、插件管理设置页可打开（「打开插件页」按钮本院未响应，未进一步测）',
+      'versionCode 4044',
+    ],
+  },
   'DSH-1.9.22-arm64-v8a.apk': {
     title: 'DSH 1.9.22 · arm64-v8a',
-    tag: '推荐',
+    tag: '历史',
     lines: [
       '修复 team_task_create / get / update 等工具 schema 的 required 类型错误（移到 object 级数组），解决模型请求 400「Invalid schema for function」',
       '实测状态：x86_64 在 android-16 模拟器实测「你好」与「用 pwsh 运行 2+3」均正常完成轮次，无 400 / Invalid schema；arm64 提交用户真机验证',

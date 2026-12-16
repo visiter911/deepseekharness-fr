@@ -41,6 +41,29 @@ bool IsListAgentsTool(const std::string& name);
 /// 树容量上限（原版 `maxActiveSubagents` 默认 8，manager.ts:791-798 的 rootPool 按树根分池）。
 constexpr int kMaxActiveSubagents = 8;
 
+/// 名字序号的分配结果：序号（从 1 起单调递增）与「分配后活跃数」。
+///
+/// 拆成纯函数是为了能直接测到 1.9.21 审计 #13 的行为（序号不复用），
+/// 而不用起一个真引擎。语义：
+///   * `seq` 来自**永不清零**的计数器 —— 子代理结束不减它，所以 agent-1 用完不会
+///     被下一个复用；
+///   * `active` 只增 1，供满额判定（结束由调用方另行递减）。
+struct SubagentOrdinal {
+  /// 本次分配到的名字序号（1、2、3…）。
+  int seq = 0;
+  /// 分配之后的活跃数（含本次）。
+  int active_after = 0;
+};
+
+/// 为一次派生分配名字序号并计入活跃数（纯函数：把两个计数器交进来、按同一规则推进）。
+///
+/// @param seq_counter 该树根的**单调递增**序号计数（调用方持有，永不清零）。
+/// @param active_counter 该树根的**活跃数**（调用方持有，结束时要递减）。
+/// @returns 本次的序号与分配后的活跃数。
+SubagentOrdinal AllocateSubagentOrdinal(int* seq_counter, int* active_counter);
+
+/// 一次派生的同步段结果（在 ops 里声明，便于测试构造与断言）。
+///
 /// 允许的委托深度上限（原版 `resolveMaxDepth` 的配置默认 1）。
 ///
 /// 语义：根会话 depth=0 可以派（0 < 1）；子会话 depth=1 **不可再派**（1 >= 1），

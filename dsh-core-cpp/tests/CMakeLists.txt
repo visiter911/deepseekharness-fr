@@ -49,3 +49,18 @@ target_compile_features(dsh_tests PRIVATE cxx_std_20)
 # subagent_ops.h 住在 src/core（不在公开 include 里），测试直接按相对路径取。
 target_include_directories(dsh_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/core)
 add_test(NAME dsh_tests COMMAND dsh_tests)
+
+# 1.9.21 审计高 #4：tar 解包的 size 整数溢出。用例直接包含 fetch.cc，所以这个
+# 测试文件必须**单独**编成一个目标（它已包含 fetch.cc，不能再链进 dsh_tests，
+# 否则会重复定义 fetch.cc 里的符号）；测试设施（Register/Expect/RunAll）仍取自 main.cc，
+# 与本文件其它测试同一惯例。
+add_executable(dsh_pluginhost_fetch_tests pluginhost_fetch_tests.cc main.cc)
+target_compile_features(dsh_pluginhost_fetch_tests PRIVATE cxx_std_20)
+# fetch.cc 依赖 foundation（Status / Json / net），与 dsh_tests 同一套链接面。
+target_include_directories(dsh_pluginhost_fetch_tests PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/pluginhost
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/pluginhost/include
+)
+target_link_libraries(dsh_pluginhost_fetch_tests PRIVATE dsh_foundation)
+add_test(NAME dsh_pluginhost_fetch_tests COMMAND dsh_pluginhost_fetch_tests)

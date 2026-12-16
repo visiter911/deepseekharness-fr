@@ -30,6 +30,15 @@ bool IsSubagentTool(const std::string& name) { return name == kToolName; }
 
 bool IsListAgentsTool(const std::string& name) { return name == kListAgentsName; }
 
+SubagentOrdinal AllocateSubagentOrdinal(int* seq_counter, int* active_counter) {
+  SubagentOrdinal out;
+  if (seq_counter == nullptr || active_counter == nullptr) return out;
+  // 序号**只增不减**（#13）。活跃数独立推进，只用于满额判定。
+  out.seq = ++*seq_counter;
+  out.active_after = ++*active_counter;
+  return out;
+}
+
 void AppendListAgentsToolDeclaration(std::vector<Json>* tools) {
   if (tools == nullptr) return;
   // description 逐字照 rc2 list-agents.ts:48-57。

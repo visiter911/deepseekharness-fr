@@ -7659,10 +7659,16 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
                              dsh::subagent::kMaxActiveSubagents)));
       // 根行：名字恒为 "lead"（ROOT_AGENT_NAME），描述 "root agent"。
       // status 只看「有没有在跑」（rc2 list-agents.ts:22-24 的 statusOf）。
-      SessionRuntime* root_runtime = FindSession(root_id);
-      const std::string root_status =
-          (root_runtime != nullptr && root_runtime->folder.running()) ? "running"
-                                                                    : "inactive";
+      //
+      // FindSession 本身不加锁（全仓约定：调用方持 mu_），这里必须补锁 ——
+      // 并发 session/create / 其它 spawn 会往 sessions_ 插入，无锁 find 是 UB。
+      bool root_running = false;
+      {
+        const std::lock_guard<std::mutex> lock(mu_);
+        SessionRuntime* root_runtime = FindSession(root_id);
+        root_running = root_runtime != nullptr && root_runtime->folder.running();
+      }
+      const std::string root_status = root_running ? "running" : "inactive";
       JsonArray agents;
       {
         JsonObject root_entry;
@@ -9704,6 +9710,29 @@ std::string SubagentDisplayName(const std::string& given, int ordinal) {
 
 }  // namespace
 
+void Engine::ReapFinishedSubagentWorkers() {
+  // 先把「已完成」的整批换出来再 join：worker 置 done 时不取 subagent_mu_，
+  // 但保持与 Stop 的同一条纪律（持锁只做容器搬运，join 在锁外）。
+  std::vector<SubagentWorker> finished;
+  {
+    const std::lock_guard<std::mutex> lock(subagent_mu_);
+    auto& workers = subagent_workers_;
+    for (auto it = workers.begin(); it != workers.end();) {
+      // done 由 worker 在**最后一行**置位；此后它除了返回不再碰任何共享状态，
+      // 所以 join 是安全的（join 自己只会发生在本函数被 worker 调用时，而它不会）。
+      if (it->done != nullptr && it->done->load()) {
+        finished.push_back(std::move(*it));
+        it = workers.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  for (auto& worker : finished) {
+    if (worker.thread.joinable()) worker.thread.join();
+  }
+}
+
 void Engine::StopSubagentWorkers() {
   {
     std::lock_guard<std::mutex> lock(subagent_mu_);
@@ -9712,13 +9741,15 @@ void Engine::StopSubagentWorkers() {
   }
   // 先把整批句柄换出来再 join：子线程结束时也会取 subagent_mu_ 递减计数，
   // 持锁 join 会自死锁（与 StopAutoResume 对 auto_resume_workers_ 的处理同一条纪律）。
-  std::vector<std::thread> workers;
+  std::vector<SubagentWorker> workers;
   {
     std::lock_guard<std::mutex> lock(subagent_mu_);
     workers.swap(subagent_workers_);
   }
+  // 这里 join **全部**（含还没置 done 的）：Stop 之后不再派生新子会话，
+  // 等在跑的子代理把这一轮跑完是既定语义（与 StopAutoResume 一致）。
   for (auto& worker : workers) {
-    if (worker.joinable()) worker.join();
+    if (worker.thread.joinable()) worker.thread.join();
   }
   // 待投递的子代理通知一并丢弃：Stop 之后不再起新轮，留着只会让父会话在
   // 下次 Start 时被旧通知意外唤醒。
@@ -9768,8 +9799,11 @@ void Engine::AppendSubagentSettled(const std::string& parent_session_id,
                                    const std::string& stop_reason,
                                    const std::string& summary) {
   // 父会话可能已被归档/关闭；找不到就什么都不写（绝不凭空造一个父会话）。
-  SessionRuntime* parent = FindSession(parent_session_id);
-  if (parent == nullptr) return;
+  // FindSession 不加锁 → 这里补 mu_（只做存在性判断，指针不当句柄长期持有）。
+  {
+    const std::lock_guard<std::mutex> lock(mu_);
+    if (FindSession(parent_session_id) == nullptr) return;
+  }
   // 原版 continuation-messages.ts:30-44 的 SubagentSettledMessageSource：
   //   kind / form='notice' / summary / stopReason? / senderSessionId。
   // 事件本身是 user/message（原版 e2e 断言 notice.type === 'user/message'，
@@ -9846,7 +9880,15 @@ void Engine::AppendSubagentSettled(const std::string& parent_session_id,
       questions::SessionRunGate::Instance().Release(session_id);
     }
   } parent_release{parent_session_id};
-  SessionRuntime* parent_runtime = FindSession(parent_session_id);
+  // 锁内只取指针、**锁外**再跑：RunPromptWithMessage 会走整轮 loop（取锁、写日志、
+  // 发网络帧），持 mu_ 调它会长时间阻塞所有端点（且必然与内部取锁自死锁）。
+  // 指针在锁外使用是安全的：sessions_ 只在创建时插入、从不删除（会话生命周期
+  // 与 Engine 相同，Stop 才整体析构），因此取到的指针在本函数返回前一直有效。
+  SessionRuntime* parent_runtime = nullptr;
+  {
+    const std::lock_guard<std::mutex> lock(mu_);
+    parent_runtime = FindSession(parent_session_id);
+  }
   if (parent_runtime == nullptr || stopped_.load()) return;
   // 传 summary 作为纯文本兜底：AgentLoop 在「pending 为空」时才用它拼最小形状，
   // 这里 pending 恒非空，占位不会被写进日志。
@@ -9877,6 +9919,9 @@ Engine::SpawnSubagentResult Engine::SpawnSubagent(SessionRuntime* parent,
     out.status = Status::Error(ErrorCode::kSessionNotFound, out.error);
     return out;
   }
+  // #12：每次派生之前先把**已完成**的子代理线程回收（join + 移出 vector）。
+  // 放在这里而不是定时器里：派生是最自然的回收点，也不会再开一条后台线程。
+  ReapFinishedSubagentWorkers();
 
   // ---- 1. 建子会话（血缘写进会话头，靠既有 EnsureHeader 落盘）----
   //
@@ -9893,7 +9938,13 @@ Engine::SpawnSubagentResult Engine::SpawnSubagent(SessionRuntime* parent,
       out.status = Status::Error(ErrorCode::kGatewayInternal, out.error);
       return out;
     }
-    ordinal = ++subagent_active_[pool_key];
+    // 名字序号用**独立单调计数器**（#13）：活跃数只用于满额判定，结束即减，
+    // 拿它做序号会让 agent-1 在第一个结束后被第二个复用。规则见
+    // subagent::AllocateSubagentOrdinal（纯函数，有单测覆盖）。
+    const dsh::subagent::SubagentOrdinal allocated =
+        dsh::subagent::AllocateSubagentOrdinal(&subagent_seq_[pool_key],
+                                               &subagent_active_[pool_key]);
+    ordinal = allocated.seq;
   }
   const std::string child_name = SubagentDisplayName(given_name, ordinal);
   const std::string child_cwd = parent->cwd.empty() ? config_.cwd : parent->cwd;
@@ -9934,8 +9985,12 @@ Engine::SpawnSubagentResult Engine::SpawnSubagent(SessionRuntime* parent,
   const std::string child_prompt = prompt;
   const std::string child_summary_base = description;
   questions::SessionRunGate::Instance().Acquire(child_session_id);
+  // 完成标志（#12）：worker 在**最后一行**置 true，Spawn 下次进来时把已完成的
+  // 那些 join 并移出 vector —— 否则子代理结束后线程对象永远挂在 vector 里。
+  auto done_flag = std::make_shared<std::atomic<bool>>(false);
+  try {
   std::thread worker([this, parent_session_id, pool_key, child_session_id, child_prompt,
-                      child_summary_base]() {
+                      child_summary_base, done_flag]() {
     struct GateRelease {
       std::string session_id;
       ~GateRelease() { questions::SessionRunGate::Instance().Release(session_id); }
@@ -9943,7 +9998,14 @@ Engine::SpawnSubagentResult Engine::SpawnSubagent(SessionRuntime* parent,
     std::string stop_reason = dsh::subagent::kStopCompleted;
     std::string summary;
     {
-      SessionRuntime* child_runtime = FindSession(child_session_id);
+      // 锁内取指针、**锁外**再跑：RunPrompt 会走整轮 loop（取锁/写日志/发帧），
+      // 持 mu_ 调用会自死锁并长时间阻塞所有端点。sessions_ 只插不删（会话生命周期
+      // 与 Engine 相同），所以指针在本线程使用期间一直有效。
+      SessionRuntime* child_runtime = nullptr;
+      {
+        const std::lock_guard<std::mutex> lock(mu_);
+        child_runtime = FindSession(child_session_id);
+      }
       if (child_runtime == nullptr) {
         stop_reason = dsh::subagent::kStopError;
         summary = "The subagent session disappeared before it could run.";
@@ -10013,10 +10075,29 @@ Engine::SpawnSubagentResult Engine::SpawnSubagent(SessionRuntime* parent,
       auto it = subagent_active_.find(pool_key);
       if (it != subagent_active_.end() && --it->second <= 0) subagent_active_.erase(it);
     }
+    // **必须放在最后一行**：#12 的回收依据这个标志判断「线程已经不会再碰
+    // 任何共享状态」，提前置位会让 ReapFinishedSubagentWorkers 在 join 时
+    // 与仍在跑的 worker 竞争。
+    done_flag->store(true);
   });
   {
-    std::lock_guard<std::mutex> lock(subagent_mu_);
-    subagent_workers_.push_back(std::move(worker));
+    const std::lock_guard<std::mutex> lock(subagent_mu_);
+    subagent_workers_.push_back(SubagentWorker{std::move(worker), done_flag});
+  }
+  } catch (...) {
+    // #14 线程构造抛异常（资源耗尽 std::system_error）：把已经付出去的资源全部
+    // 回退，否则闸泄漏（子会话永久占闸，后续投递全被拒）、活跃数虚高（占满 8 个
+    // 名额后所有派生被拒）。子会话本身保留（它已是一个合法会话，只是没跑）。
+    questions::SessionRunGate::Instance().Release(child_session_id);
+    const std::lock_guard<std::mutex> lock(subagent_mu_);
+    auto it = subagent_active_.find(pool_key);
+    if (it != subagent_active_.end() && --it->second <= 0) subagent_active_.erase(it);
+    out.ok = false;
+    out.session_id.clear();
+    out.name.clear();
+    out.error = "subagent: could not start the child worker thread";
+    out.status = Status::Error(ErrorCode::kGatewayInternal, out.error);
+    return out;
   }
   return out;
 }

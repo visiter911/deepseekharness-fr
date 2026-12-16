@@ -666,13 +666,26 @@ void Engine::RegisterEndpoints() {
 /// 读不到 header（文件坏/还没写过）按普通会话放行：藏掉一个能正常打开的会话，
 /// 比多出一行更糟。
 ///
-/// **不自带锁**（1.9.13 回归热修）：早先这里自己 `lock(mu_)`，而 SessionList 原本
-/// 已持有 `mu_` 再调它 —— `std::mutex` 不可重入，每次 `session/list` 都自死锁，
-/// 客户端 connect 卡在列表读取，界面一直「会话不可用」。
-/// 持锁的调用方改用**不自锁**的 OriginOfLocked；本函数只在读盘时工作，且读盘
-/// 绝不能持有 `mu_`（SessionStore::mu_ 与 Engine::mu_ 不嵌套）。
-bool Engine::SessionOriginUnlisted(const std::string& session_id) const {
-  std::string origin = OriginOfLocked(session_id);
+/// **冷路径自锁、热路径分段加锁**（1.9.13 回归 + 1.9.21 审计 #19 的合并修法）：
+///
+///   1.9.13 那次回归的教训是：本函数当时自己 `lock(mu_)`，而 `SessionList` 原本
+///   已持有 `mu_` 再调它 —— `std::mutex` 不可重入 → 每次 `session/list` 自死锁，
+///   客户端 connect 卡在列表读取。所以 `SessionList` 改用了不自锁的 `OriginOfLocked`。
+///
+///   但「不自锁」的另一半代价是：**任何其它调用方**读 `sessions_` 都是数据竞争
+///   （1.9.21 审计 #19）。这里改成两段式：
+///     * 热路径：在**本函数内部**持 `mu_` 读运行期缓存（调用方不再负责加锁）；
+///     * 冷路径：**释放锁之后**才 `ReadHeader` 读盘 —— 读盘会进 SessionStore 自己
+///       的锁，`SessionStore::mu_` 与 `Engine::mu_` 绝不嵌套。
+///   于是本函数对调用方无锁序要求（既不会自死锁，也不会竞争），`OriginOfLocked`
+///   保留给已持锁的 `SessionList` 用。
+bool Engine::SessionOriginUnlisted(const std::string& session_id) {
+  std::string origin;
+  {
+    const std::lock_guard<std::mutex> lock(mu_);
+    origin = OriginOfLocked(session_id);
+  }
+  // 到这里 mu_ 已释放：下面的读盘安全（也是「读盘不持 mu_」这条纪律本身）。
   if (origin.empty() && store_ != nullptr) {
     // 冷会话：读盘会进 SessionStore 自己的锁 —— 调用方不得持 mu_（见上）。
     SessionHeader header;

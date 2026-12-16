@@ -119,8 +119,12 @@ string(APPEND OUT "};\n\n")
 set(TABLE "")
 set(COUNT 0)
 foreach(SRC IN LISTS SHIM_FILES)
+  # 清单里的每个文件都是**必需**的：缺一个就 FATAL_ERROR，绝不 continue()。
+  # 原先这里静默跳过，于是 .gitignore 误伤 _internal.js 时构建照样「成功」，
+  # 产物却在运行期 __dshRequire('_internal') 抛错，插件 UI 整条链路不可用
+  # （1.9.21 审计高 #1）。宁可配置期失败，也不要产出残包。
   if(NOT EXISTS "${SRC}")
-    continue()
+    message(FATAL_ERROR "missing shim: ${SRC}（清单里的 shim 必须存在；若文件确实不该入库，请从 SHIM_FILES 里删掉）")
   endif()
   file(RELATIVE_PATH REL "${SHIM_DIR}" "${SRC}")
   string(REGEX REPLACE "[^A-Za-z0-9]" "_" SYM "${REL}")

@@ -19,7 +19,10 @@
 //   * 一律跳过：符号链接 '2'、硬链接 '1'、字符/块设备 '3'/'4'、FIFO '6'、
 //     GNU sparse 'S' 等。跳过而不是报错，是因为 npm 包里经常带 bin 链接；
 //     但绝不按链接目标落盘——否则一个 ../../etc/x 的软链就能让后续写入逃逸。
-//   * 上限：下载体 20 MB、解压后总量 20 MB、条目 8192 个、单个路径 1024 字节。
+//   * 上限：下载体 20 MB、解压后总量 20 MB、单条目 20 MB、条目 8192 个、
+//     单个路径 1024 字节。单条目上限是 1.9.21 审计高 #4 补的：tar 头里的
+//     size 是攻击者可控的 12 位八进制（最大约 8 GiB），原先用 `data_off + size`
+//     判越界，size 取大值时会回绕通过检查。
 //   * 只解第一层，不递归解包内嵌的 .tar.gz / .zip（插件里不该有）。
 //
 // ===========================================================================
@@ -438,17 +441,26 @@ int InflateRaw(const std::uint8_t* data, std::size_t size, std::string* out,
 #endif  // !DSH_HAVE_ZLIB
 
 /// CRC32（poly 0xEDB88320），只用于校验 gzip 尾部。
-std::uint32_t Crc32(const std::uint8_t* data, std::size_t n) {
-  static std::uint32_t table[256] = {0};
-  static bool init = false;
-  if (!init) {
-    init = true;
-    for (std::uint32_t i = 0; i < 256; ++i) {
-      std::uint32_t c = i;
-      for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-      table[i] = c;
-    }
+///
+/// 表用立即求值的 constexpr 数组：原先的 `static bool init` 是非原子的读-改-写，
+/// 两个线程同时首次调用会并发写 table（1.9.21 审计低 #17）。
+/// 编译期算完就不存在初始化竞争，也不需要 call_once 的锁。
+struct Crc32Table {
+  std::uint32_t v[256];
+};
+constexpr Crc32Table MakeCrc32Table() {
+  Crc32Table t{};
+  for (std::uint32_t i = 0; i < 256; ++i) {
+    std::uint32_t c = i;
+    for (int k = 0; k < 8; ++k) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+    t.v[i] = c;
   }
+  return t;
+}
+constexpr Crc32Table kCrc32Table = MakeCrc32Table();
+
+std::uint32_t Crc32(const std::uint8_t* data, std::size_t n) {
+  const std::uint32_t* table = kCrc32Table.v;
   std::uint32_t crc = 0xFFFFFFFFu;
   for (std::size_t i = 0; i < n; ++i) {
     crc = table[(crc ^ data[i]) & 0xffu] ^ (crc >> 8);
@@ -582,6 +594,9 @@ namespace {
 
 constexpr std::size_t kTarBlock = 512;
 constexpr std::size_t kMaxTarEntries = 8192;
+/// 单个 tar 条目（解压后）的字节上限：tar 头里的 size 是 12 位八进制（最大约
+/// 8 GiB），且是攻击者可控的 64 位值，不设上限会让 'L'/'x' 直接按它构造字符串。
+constexpr std::uint64_t kMaxUntarEntryBytes = 20ull * 1024 * 1024;
 
 /// 一个待写出的条目（数据只是 tar 缓冲里的视图，不复制）。
 struct TarEntry {
@@ -680,7 +695,14 @@ Status Untar(std::string_view tar, const std::string& dest_dir,
     }
     const char type = block[156];
     const std::size_t data_off = pos + kTarBlock;
-    if (data_off + size > tar.size()) {
+    // 边界一律用**减法**比较：`data_off + size` 在 size 取 64 位大值时回绕，
+    // 回绕后会「通过」检查，接着 'L' 就以这个巨大长度构造字符串
+    // （length_error / bad_alloc / 越过缓冲读取）。先比上限再比剩余空间，
+    // 且 data_off <= tar.size() 已由 while 条件保证，减法不会下溢。
+    if (size > kMaxUntarEntryBytes) {
+      return Status::Error(ErrorCode::kParse, "tar 条目过大");
+    }
+    if (size > static_cast<std::uint64_t>(tar.size() - data_off)) {
       return Status::Error(ErrorCode::kParse, "tar 数据被截断");
     }
     // ustar 的 prefix 字段（长路径的旧式拼法）。
@@ -689,7 +711,18 @@ Status Untar(std::string_view tar, const std::string& dest_dir,
       const std::string prefix = Field(block, 345, 155);
       if (!prefix.empty()) name = prefix + "/" + name;
     }
-    pos = data_off + ((size + kTarBlock - 1) / kTarBlock) * kTarBlock;
+    // 对齐步进：只做取模与减法，不做 `size + 511` 这种可能溢出的加法。
+    {
+      const std::size_t r = static_cast<std::size_t>(size) % kTarBlock;
+      const std::size_t pad = r == 0 ? 0 : (kTarBlock - r);
+      // 剩余空间必须容得下「补齐块」，否则下一个头会落在缓冲之外。
+      const std::size_t remaining =
+          tar.size() - data_off - static_cast<std::size_t>(size);
+      if (pad > remaining) {
+        return Status::Error(ErrorCode::kParse, "tar 数据被截断");
+      }
+      pos = data_off + static_cast<std::size_t>(size) + pad;
+    }
 
     if (type == 'L') {  // GNU 长文件名：数据就是下一个条目的名字
       long_name.assign(block + kTarBlock, static_cast<std::size_t>(size));

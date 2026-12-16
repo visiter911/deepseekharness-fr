@@ -56,9 +56,18 @@ class Scheduler final {
   Scheduler& operator=(const Scheduler&) = delete;
 
   /// 起后台线程；重复调用是幂等的。线程起不来时退化为手动 TickOnce。
+  ///
+  /// 重复启动（Stop 之后再 Start）总是**新建线程**，不复用可能已被 Stop 自线程
+  /// detach 的旧 worker_——detach 后 get_id 不再可查，复用会让「后来析构时
+  /// join」变成不可预期的阻塞。
   void Start();
 
-  /// 停后台线程；幂等，重复调用安全。也可在 fire 钩子里调用（内部会 detach 而不是 join 自己）。
+  /// 停后台线程；幂等，重复调用安全，也**可以**在 fire 钩子里调用。
+  ///
+  /// 自线程调用走「排空」路径：只置 stop_requested_ / running_ / parked_ 并
+  /// detach，绝不 join 自己、也不读 store_ / hooks_（调用方可能正处于析构）；
+  /// 被 detach 的线程其后的轮次不再投递，析构方最多等 1 秒它收尾。
+  /// 其它线程调用是普通停机：移出 worker_ 并在锁外 join。
   void Stop();
 
   /// 跑一轮：取 due 任务逐个投递。线程内由 RunLoop 调用，测试也可直接调。
@@ -67,15 +76,28 @@ class Scheduler final {
  private:
   void RunLoop();
 
-  ScheduleStore* store_ = nullptr;  ///< 不持有所有权
+  /// 从 fire 钩子线程（worker 自己）里调 Stop() 时进入「排空」路径。
+  ///
+  /// 只置 stop_requested_ / running_ / parked_ 三个标志并把 worker_ 移出后
+  /// detach —— **不读** store_、hooks_ 等成员，因为调用方可能正处于析构里；
+  /// 被 detach 的线程其后的 TickOnce 轮次也不再碰 store_ 与 hooks_，
+  /// 直到 ticks_parked_ 归零（见 .cc 的完整说明）。
+  void ParkFromWorker();
+
+  /// 排空标志的快速读：为 true 时调用方不得读 store_ / 调 hooks_.fire。
+  bool IsParked() const;
+
+  ScheduleStore* store_ = nullptr;  ///< 不持有所有权（排空后不再读它）
   SchedulerHooks hooks_;
 
   mutable std::mutex mu_;          ///< 内部状态唯一的一把锁
   std::condition_variable cv_;     ///< Stop() 用它立刻打断 1 秒等待
-  std::thread worker_;             ///< Start() 后非空；Stop() 移出后 join
+  std::thread worker_;             ///< Start() 起；正常 Stop 移出后 join，自线程 Stop 移出后 detach
   bool running_ = false;           ///< 线程已起且未停
   bool stop_requested_ = false;    ///< 让 RunLoop 退出
   bool ticking_ = false;           ///< 防止两轮 TickOnce 并发重入
+  bool parked_ = false;            ///< 本对象已被 Stop（析构排空）：此后 TickOnce 不再投递
+  int ticks_parked_ = 0;           ///< 排空后仍在跑、还没到守卫收尾的 TickOnce 轮数
   std::map<std::string, int> retry_counts_;  ///< 每条 id 的连续 retry 次数
 };
 

@@ -205,6 +205,58 @@ RUN_TEST(Subagent_NullToolsIsNoop) {
   EXPECT_TRUE(true);
 }
 
+RUN_TEST(Ordinal_IsMonotonicAndNeverReused) {
+  // 1.9.21 审计 #13：名字序号不能复用。第一个 agent-1 结束后，第二个必须是
+  // agent-2 —— 否则父会话/日志里两个不同子代理同名。
+  int seq = 0;
+  int active = 0;
+  const dsh::subagent::SubagentOrdinal first =
+      dsh::subagent::AllocateSubagentOrdinal(&seq, &active);
+  EXPECT_TRUE(first.seq == 1);
+  EXPECT_TRUE(first.active_after == 1);
+  // 第一个子代理结束：活跃数减回去，但**序号计数不动**。
+  active--;
+  const dsh::subagent::SubagentOrdinal second =
+      dsh::subagent::AllocateSubagentOrdinal(&seq, &active);
+  EXPECT_TRUE(second.seq == 2);      // <- 关键：#13 修的就是这里曾是 1
+  EXPECT_TRUE(second.active_after == 1);  // 活跃数仍为 1（名额没被虚占）
+  // 序号继续单调：第三个是 3。
+  active--;
+  const dsh::subagent::SubagentOrdinal third =
+      dsh::subagent::AllocateSubagentOrdinal(&seq, &active);
+  EXPECT_TRUE(third.seq == 3);
+}
+
+RUN_TEST(Ordinal_ActiveCountIsIndependentOfSeq) {
+  // 活跃数必须独立于序号：多个并发子代理时活跃数 == 并发数，序号 == 累计数。
+  int seq = 0;
+  int active = 0;
+  for (int i = 0; i < 8; ++i) {
+    const dsh::subagent::SubagentOrdinal a =
+        dsh::subagent::AllocateSubagentOrdinal(&seq, &active);
+    EXPECT_TRUE(a.seq == i + 1);
+    EXPECT_TRUE(a.active_after == i + 1);
+  }
+  // 满额判定：第 8 个之后活跃数已达上限，调用方据此拒绝第 9 个。
+  EXPECT_TRUE(active == dsh::subagent::kMaxActiveSubagents);
+  // 分配器本身**不做**限额判断（限额在派发点），所以再分配仍会推进双方。
+  const dsh::subagent::SubagentOrdinal over =
+      dsh::subagent::AllocateSubagentOrdinal(&seq, &active);
+  EXPECT_TRUE(over.active_after == dsh::subagent::kMaxActiveSubagents + 1);
+}
+
+RUN_TEST(Ordinal_NullCountersAreNoop) {
+  // 防御分支：任何一方为空都返回 0，绝不崩（装配层误用时也不至于拖垮引擎）。
+  const dsh::subagent::SubagentOrdinal a =
+      dsh::subagent::AllocateSubagentOrdinal(nullptr, nullptr);
+  EXPECT_TRUE(a.seq == 0 && a.active_after == 0);
+  int seq = 5;
+  const dsh::subagent::SubagentOrdinal b =
+      dsh::subagent::AllocateSubagentOrdinal(&seq, nullptr);
+  EXPECT_TRUE(b.seq == 0);
+  EXPECT_TRUE(seq == 5);  // 未被修改
+}
+
 RUN_TEST(Subagent_StopReasonConstants) {
   // 三个终态与内核 AgentLoop 实际写的 turn/end.reason.kind 一一对应。
   EXPECT_EQ_STR(dsh::subagent::kStopCompleted, "completed");

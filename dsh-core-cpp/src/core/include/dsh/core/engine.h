@@ -218,7 +218,7 @@ class Engine final {
   ///
   /// 为什么放在 public：`src/core/endpoints.cc` 的 SessionList 与单测都要用；
   /// 实现本身只读，不改变任何会话状态。
-  bool SessionOriginUnlisted(const std::string& session_id) const;
+  bool SessionOriginUnlisted(const std::string& session_id);
 
   /// 运行期缓存里的 origin；**调用方必须已持 `mu_`**（本函数不自锁）。
   ///
@@ -552,11 +552,31 @@ class Engine final {
   // 不要与 auto_resume_mu_ 共用锁：子会话线程结束时要向**父会话** AppendEvent，
   // 那条路径会取 mu_；若共用 auto_resume_mu_ 会引入新的锁序环。
   mutable std::mutex subagent_mu_;
-  /// 子会话线程句柄。Stop() 前 join 全部（见 StopSubagentWorkers）。
-  std::vector<std::thread> subagent_workers_;
+  /// 子会话线程句柄 + 完成标志（1.9.21 审计 #12）。
+  ///
+  /// 早先只把 `std::thread` 塞进 vector、仅 Stop 时才 join —— 长期运行下 vector
+  /// 无限增长，已退出但未 join 的线程仍占栈/句柄。现在每个 worker 结束时置
+  /// `done`，`SpawnSubagent` 在起新线程前把已完成的那些 join 并移出。
+  struct SubagentWorker {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> done;
+  };
+  std::vector<SubagentWorker> subagent_workers_;
+  /// join 并移出所有已完成的 worker（幂等；Spawn 前与 Stop 时调用）。
+  ///
+  /// 为什么不能 join 自己：本函数在父线程/其它子代理线程上被调用，而 worker 自己
+  /// 从不调用它（它只置 done 标志）。StopSubagentWorkers 的 `swap + join` 语义不变：
+  /// 那里仍是「全部 join」，只是来源从裸 thread 变成 SubagentWorker。
+  void ReapFinishedSubagentWorkers();
   /// 每个根会话当前有多少个一次性子级在跑（原版按树根分池的计数，S1-a 只用于
   /// 「Stop 之后不再派生新子会话」与调试可观测性；限额在后续切片再加）。
   std::map<std::string, int> subagent_active_;
+  /// 根会话 → **单调递增**的子代理序号（1.9.21 审计 #13）。
+  ///
+  /// 与 `subagent_active_` 分开：后者是「当前活跃数」（满额判定用，结束即减），
+  /// 若拿它做名字序号，第一个 agent-1 结束后下一个又拿到 agent-1，父会话/日志里
+  /// 会出现两个不同子代理同名。本表**永不清零**（只在树根消失时顺带清）。
+  std::map<std::string, int> subagent_seq_;
   /// 定稿停止位：Stop 之后拒绝再起子会话。
   bool subagent_stopping_ = true;
   /// 停掉并 join 全部子会话线程（幂等；由 Stop() 调用）。

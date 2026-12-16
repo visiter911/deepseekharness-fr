@@ -54,15 +54,24 @@ dsh-e2e-home/
 *.orig
 *.tmp
 *~
-_*.txt
-_*.js
-_*.log
-_*.png
-_seq*.js
-_wstest.js
-_diag*.png
-_e2e_*.log
-tmp_*.txt
+# 注意：这里**不加**任何无锚定的 `_*.js` 之类的规则。无锚定规则会按 glob 深度
+# 匹配任意子目录，历史上曾把 src/pluginhost/shims/_internal.js、
+# shims/test/_harness.js 这类**源码**一起忽略（1.9.21 审计高 #1）。
+# 一次性脚本与探针产物一律按目录限定（见下方各组），编译器/工具链产物按相对路径
+# 限定（pwsh-android 的 `_pwsh_host.*` 属于工具源码之外，各目录有自带规则覆盖）。
+# 工作区根上的散文件（_*.txt/_*.js/... 等）属于用户与 agent 的临时产物，不入库。
+/_*.txt
+/_*.js
+/_*.log
+/_*.png
+/_seq*.js
+/_wstest.js
+/_diag*.png
+/_e2e_*.log
+/_e2e_*.txt
+/_tmp*.txt
+/_tmp*.ps1
+/tmp_*.txt
 probe_asserts.dart
 __cmake_systeminformation/
 %SystemDrive%/

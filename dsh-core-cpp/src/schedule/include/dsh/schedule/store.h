@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -111,8 +112,15 @@ std::string RenderSessionTitle(const Task& task, std::int64_t now_ms);
 
 /// 定时任务表：内存是权威，整表落 `$DSH_HOME/schedules.json`。
 ///
-/// 线程安全：所有 public 方法内部持一把互斥量；Find 返回的指针在下一次写操作
-/// 后可能失效，调用方若要跨调用持有请先拷贝。
+/// 线程安全：所有 public 方法内部持同一把互斥量（mutex_），且互斥量包住
+/// **每一次**对 tasks_ 的读写（含重载、落盘写入任务副本）。任务一律按值进出：
+/// Find/DueTasks 返回拷贝，Create/Edit 输出副本 —— 不向调用方交出内部元素的
+/// 指针或引用，因此任何调用都可以跨越别的线程的写操作持有返回值。
+///
+/// 为什么必须是值语义（1.9.21 审查高 #3）：Scheduler::TickOnce 取到任务后要
+/// 调 fire 钩子，钩子会跑几百毫秒并回头调 BindDeliveredSession / 读任务字段；
+/// 同一时段 RPC 线程的 schedule/create 会 tasks_.push_back 触发 vector 重分配，
+/// 旧实现交出的 const Task* 随即悬垂（use-after-free）。
 class ScheduleStore final {
  public:
   /// @param home_dir DSH home 目录（文件落在其下的 schedules.json）。
@@ -120,6 +128,21 @@ class ScheduleStore final {
 
   ScheduleStore(const ScheduleStore&) = delete;
   ScheduleStore& operator=(const ScheduleStore&) = delete;
+
+  /// 值语义快照：{tasks, home_dir}（1.9.21 审查高 #3 的连带修复）。
+  ///
+  /// 只给「排空」用（Scheduler::Stop 要把 fire 钩子从调度对象里摘出来，让
+  /// 仍被 detach 线程使用的临时 store 独立于被析构的 store_）。故意不用拷贝
+  /// 构造：mutex_ 不可拷贝，且拷贝语义容易被误用来「fork 一个可写 store」。
+  /// 来源 store 的 home_dir 为空时，快照里的 home_dir 也为空。
+  struct Snapshot {
+    std::vector<Task> tasks;
+    std::string home_dir;
+  };
+  Snapshot CaptureSnapshot() const;  ///< 持锁拷贝整表 + home_dir。
+
+  /// 用快照重建一个 store；写方法只作用于这份独立副本，与源 store 无关。
+  static ScheduleStore FromSnapshot(Snapshot snapshot);
 
   /// 读回整表；文件不存在视为首次启动（清空并成功返回）。
   Status Load();
@@ -140,8 +163,9 @@ class ScheduleStore final {
   std::vector<Task> Page(bool has_active_filter, bool active, int limit, int offset,
                          int* out_total) const;
 
-  /// @returns 命中的任务；不存在返回 nullptr（指向内部存储，不可跨写操作持有）。
-  const Task* Find(const std::string& id) const;
+  /// @returns 命中任务的一份拷贝；不存在返回 std::nullopt。
+  /// 拷贝在返回后与本表完全无关 —— 调用方可任意跨写操作持有（1.9.21 审查高 #3）。
+  std::optional<Task> Find(const std::string& id) const;
 
   /// schedule/create：校验 request 后追加并落盘。
   /// @param out 成功时写入新任务；不可为 nullptr。
@@ -155,8 +179,12 @@ class ScheduleStore final {
   /// @returns expectedUpdatedAt 不符时 code=kGatewayInternal（message 带 schedule_conflict）。
   Status Edit(const Json& request, Json* result);
 
-  /// @returns 所有 scheduled_at_ms <= now_ms 且 status=='active' 的 id（不改状态）。
-  std::vector<std::string> DueTasks(std::int64_t now_ms);
+  /// @returns 所有 scheduled_at_ms <= now_ms 且 status=='active' 的任务**拷贝**（不改状态）。
+  ///
+  /// 原实现只回 id，调度器再逐条 Find；两段之间任务可能被删或改，且两次取快照
+  /// 之间存在不必要的 TOCTOU 窗口。这里一次持锁取齐，返回的副本与表无关
+  /// （1.9.21 审查高 #3 的修复点之一）。
+  std::vector<Task> DueTasks(std::int64_t now_ms) const;
 
   /// 一次触发后的推进：after/at 置 ended，其余算下一次 scheduledAt。
   Status Advance(const std::string& id, std::int64_t now_ms);
