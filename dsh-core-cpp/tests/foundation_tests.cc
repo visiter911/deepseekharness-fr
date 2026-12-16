@@ -17,6 +17,7 @@
 #include "dsh/core/json.h"
 #include "dsh/core/status.h"
 #include "dsh/llm/openai.h"
+#include "dsh/team/team_tools.h"
 
 namespace dsh_test {
 
@@ -664,4 +665,106 @@ RUN_TEST(LlmPureImageHistoryYieldsNonEmptyContent) {
   const dsh::Json* url = parts.array()[0].find("image_url");
   EXPECT_TRUE(url != nullptr);
   EXPECT_TRUE(url->get_string("url").rfind("data:image/png;base64,", 0) == 0);
+}
+
+// ---- 1.9.21：工具 schema 里的 required 必须是 object 顶层的数组 ----
+//
+// 真机 400 INVALID_REQUEST：`at '/properties/subject/required': true is not of type
+// "array"`。property 内部的布尔 required 不是 JSON Schema，严格上游会整份拒掉
+// schema，于是 tools 非法的每一次请求都 400（用户发「你好」立即失败）。
+namespace {
+
+/// 递归检查一份 schema：**任何 property 自身都不能带 required 键**。
+/// @returns 出问题的路径集合（空 = 合法）。
+void CollectPropertyRequiredViolations(const dsh::Json& node, const std::string& path,
+                                       std::vector<std::string>* out) {
+  if (!node.is_object()) return;
+  const dsh::Json* properties = node.find("properties");
+  if (properties != nullptr && properties->is_object()) {
+    for (const auto& kv : properties->object()) {
+      const std::string here = path + "/properties/" + kv.first;
+      if (kv.second.is_object() && kv.second.find("required") != nullptr) {
+        out->push_back(here + "/required");
+      }
+      CollectPropertyRequiredViolations(kv.second, here, out);
+    }
+  }
+  // items 同样递归（数组项的 object schema 也要合法）。
+  if (const dsh::Json* items = node.find("items"); items != nullptr) {
+    CollectPropertyRequiredViolations(*items, path + "/items", out);
+  }
+}
+
+}  // namespace
+
+RUN_TEST(TeamToolSchemasUseTopLevelRequired) {
+  // 直接调静态声明函数（AppendTeamToolDeclarations 在 team_tools.cc 内，单编也可用，
+  // 但这里只用静态成员，确保不引入 team_board 的实现依赖）。
+  std::vector<dsh::Json> tools;
+  tools.push_back(dsh::team::TeamTools::CreateDeclaration());
+  tools.push_back(dsh::team::TeamTools::ListDeclaration());
+  tools.push_back(dsh::team::TeamTools::GetDeclaration());
+  tools.push_back(dsh::team::TeamTools::UpdateDeclaration());
+  EXPECT_EQ(static_cast<int>(tools.size()), 4);
+
+  for (const dsh::Json& tool : tools) {
+    const dsh::Json* fn = tool.find("function");
+    EXPECT_TRUE(fn != nullptr);
+    const dsh::Json* params = (fn != nullptr) ? fn->find("parameters") : nullptr;
+    EXPECT_TRUE(params != nullptr);
+    if (params == nullptr) continue;
+    // 1) 没有任何 property 内含 required。
+    std::vector<std::string> violations;
+    CollectPropertyRequiredViolations(*params, "", &violations);
+    EXPECT_TRUE(violations.empty());
+    // 2) 顶层 required 若是数组，元素必须是已声明的属性名。
+    if (const dsh::Json* required = params->find("required"); required != nullptr) {
+      EXPECT_TRUE(required->is_array());
+      const dsh::Json* properties = params->find("properties");
+      for (const dsh::Json& name : required->array()) {
+        EXPECT_TRUE(properties != nullptr && properties->find(name.as_string()) != nullptr);
+      }
+    }
+  }
+
+  // 3) 逐个工具的顶层 required 集合（照原版 rc2 的必填字段）。
+  auto required_of = [](const dsh::Json& tool) -> std::vector<std::string> {
+    std::vector<std::string> out;
+    const dsh::Json* fn = tool.find("function");
+    const dsh::Json* params = (fn != nullptr) ? fn->find("parameters") : nullptr;
+    const dsh::Json* required = (params != nullptr) ? params->find("required") : nullptr;
+    if (required != nullptr && required->is_array()) {
+      for (const dsh::Json& name : required->array()) out.push_back(name.as_string());
+    }
+    return out;
+  };
+  auto names = [](const dsh::Json& tool) {
+    const dsh::Json* fn = tool.find("function");
+    const dsh::Json* name = (fn != nullptr) ? fn->find("name") : nullptr;
+    return name == nullptr ? std::string() : name->get_string("name");
+  };
+  for (const dsh::Json& tool : tools) {
+    const std::string name = names(tool);
+    const std::vector<std::string> required = required_of(tool);
+    if (name == "team_task_create") {
+      EXPECT_TRUE(required == std::vector<std::string>({"subject", "description"}));
+    } else if (name == "team_task_list") {
+      EXPECT_TRUE(required.empty());  // 六个参数全可选
+    } else if (name == "team_task_get") {
+      EXPECT_TRUE(required == std::vector<std::string>({"task_id"}));
+    } else if (name == "team_task_update") {
+      EXPECT_TRUE(required == std::vector<std::string>({"task_id", "expected_revision",
+                                                        "action"}));
+    }
+  }
+
+  // 4) 输出 schema（TaskView / TaskListValue）同样不能有属性级 required。
+  for (const dsh::Json& schema :
+       {dsh::team::TeamTools::TaskViewSchema(), dsh::team::TeamTools::TaskListValueSchema()}) {
+    std::vector<std::string> violations;
+    CollectPropertyRequiredViolations(schema, "", &violations);
+    EXPECT_TRUE(violations.empty());
+    const dsh::Json* required = schema.find("required");
+    EXPECT_TRUE(required != nullptr && required->is_array());
+  }
 }

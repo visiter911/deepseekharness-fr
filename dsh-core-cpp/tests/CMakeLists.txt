@@ -23,6 +23,28 @@ target_include_directories(dsh_subagent_ops_test PRIVATE
 target_compile_features(dsh_subagent_ops_test PRIVATE cxx_std_20)
 target_link_libraries(dsh_subagent_ops_test PUBLIC dsh_foundation)
 target_link_libraries(dsh_tests PRIVATE dsh_subagent_ops_test)
+# team 工具声明（1.9.21 的 schema bug：属性级 required 让上游 400）。
+#
+# 不能链 dsh_team：team_board.cc 用了 clock_gettime/CLOCK_REALTIME，MSVC 编不过
+# （既有平台限制，非本次改动引入）。所以只单独编 team_tools.cc 并**只调用它自己的
+# 纯数据函数**（CreateDeclaration 等静态成员），不碰 RunList/SaveState 那些要链
+# team_board 实现的路径 —— 单编时它们只产生未解析符号，只要不被引用就不会链接失败。
+# 只编**声明面**那个 TU（team_tool_schema.cc）：它不碰 team_board，
+# 所以 MSVC 能编、链得上。
+add_library(dsh_team_tools_test STATIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/team/team_tool_schema.cc)
+target_include_directories(dsh_team_tools_test PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/team/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/tools/include
+)
+target_compile_features(dsh_team_tools_test PRIVATE cxx_std_20)
+target_link_libraries(dsh_team_tools_test PUBLIC dsh_foundation)
+target_link_libraries(dsh_tests PRIVATE dsh_team_tools_test)
+target_include_directories(dsh_tests PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/team/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/tools/include
+)
 target_compile_features(dsh_tests PRIVATE cxx_std_20)
 # subagent_ops.h 住在 src/core（不在公开 include 里），测试直接按相对路径取。
 target_include_directories(dsh_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/core)

@@ -107,11 +107,20 @@ bool OptionalIntArg(const Json& args, const char* key, std::int64_t* out, bool* 
 }
 
 /// 组装一条 OpenAI function 声明（与 jobs_tool.cc 的 Declaration 同形）。
-Json Declaration(const char* name, const char* description,
-                 JsonObject properties) {
+///
+/// @param required 必填字段名的**完整集合**；写成 object schema 顶层的
+///        `"required": ["a", "b"]` —— JSON Schema / OpenAI function parameters
+///        只认这个位置。空集合时不写该键（没有必填参数的工具，例如 team_task_list）。
+Json Declaration(const char* name, const char* description, JsonObject properties,
+                 std::initializer_list<const char*> required = {}) {
   JsonObject parameters;
   parameters.emplace_back("type", Json(std::string("object")));
   parameters.emplace_back("properties", Json(JsonObject(std::move(properties))));
+  if (required.size() > 0) {
+    JsonArray names;
+    for (const char* item : required) names.emplace_back(Json(std::string(item)));
+    parameters.emplace_back("required", Json(std::move(names)));
+  }
   JsonObject fn;
   fn.emplace_back("name", Json(std::string(name)));
   fn.emplace_back("description", Json(std::string(description)));
@@ -122,21 +131,32 @@ Json Declaration(const char* name, const char* description,
   return Json(JsonObject(std::move(entry)));
 }
 
-/// 参数字段：{type, required?, enum?, items?, description}，键序照原版
-/// schemastery 序列化出来的顺序（type -> items / enum -> description）。
+// 字段构造器只产出**属性 schema**（type / enum / items / description）。
+//
+// 1.9.21 真机 400 `INVALID_REQUEST`：`Invalid schema for function 'team_task_create':
+// at '/properties/subject/required': true is not of type "array"`。
+// 早先这里把必填性写成**属性级** `"required": true` —— 那不是 JSON Schema：
+// `required` 只能出现在 **object schema 的顶层**，值是属性名数组。属性里多一个
+// 布尔 `required` 会被严格的 OpenAI 兼容上游整份 schema 拒掉，`tools` 一旦非法
+// 整个请求就 400，用户表现为「发一句你好立即失败」。
+// 现在必填性由 Declaration 把「名字」收集成顶层 `required: ["..."]`。
+
+/// 参数字段：{type, enum?, items?, description}，键序照原版 schemastery 的顺序。
+/// @param required 仅用于**标记**必填（由调用方 Declaration 收集成顶层数组），
+///        绝不写进属性本身。
 Json Field(const char* type, const char* description, bool required = false) {
+  (void)required;  // 仅调用方可见的语义标记；属性 schema 里不放 required
   JsonObject out;
   out.emplace_back("type", Json(std::string(type)));
-  if (required) out.emplace_back("required", Json(true));
   out.emplace_back("description", Json(std::string(description)));
   return Json(JsonObject(std::move(out)));
 }
 
 Json EnumField(const char* type, std::initializer_list<const char*> values,
                const char* description, bool required = false) {
+  (void)required;
   JsonObject out;
   out.emplace_back("type", Json(std::string(type)));
-  if (required) out.emplace_back("required", Json(true));
   JsonArray enum_values;
   for (const char* value : values) enum_values.emplace_back(Json(std::string(value)));
   out.emplace_back("enum", Json(std::move(enum_values)));
@@ -145,11 +165,11 @@ Json EnumField(const char* type, std::initializer_list<const char*> values,
 }
 
 Json ArrayOfStringsField(const char* description, bool required = false) {
+  (void)required;
   JsonObject items;
   items.emplace_back("type", Json(std::string("string")));
   JsonObject out;
   out.emplace_back("type", Json(std::string("array")));
-  if (required) out.emplace_back("required", Json(true));
   out.emplace_back("items", Json(JsonObject(std::move(items))));
   out.emplace_back("description", Json(std::string(description)));
   return Json(JsonObject(std::move(out)));
@@ -435,101 +455,10 @@ ToolResult TeamTools::RunUpdate(const std::string& session_id, const Json& args)
   return SuccessResult(NamedTaskViewJson(state, outcome.task));
 }
 
-// ---------------------------------------------------------------- schema / 声明
-
-Json TeamTools::TaskViewSchema() {
-  // index.ts:36-51 逐字（含 additionalProperties:false 与 required 标记）。
-  JsonObject properties;
-  properties.emplace_back("id", Field("string", "", true));
-  properties.emplace_back("revision", Field("integer", "", true));
-  properties.emplace_back("subject", Field("string", "", true));
-  properties.emplace_back("description", Field("string", "", true));
-  properties.emplace_back("status",
-                          EnumField("string",
-                                    {"pending", "in_progress", "completed", "deleted"},
-                                    "", true));
-  // 模型面把负责人压成单字段 owner（字符串）；没有 required 标记。
-  properties.emplace_back("owner", Field("string", "", false));
-  properties.emplace_back("blockedBy", ArrayOfStringsField("", true));
-  properties.emplace_back("writeScopes", ArrayOfStringsField("", true));
-  properties.emplace_back("ready", Field("boolean", "", true));
-  properties.emplace_back("writeScopeWarnings", ArrayOfStringsField("", true));
-  JsonObject out;
-  out.emplace_back("type", Json(std::string("object")));
-  out.emplace_back("additionalProperties", Json(false));
-  out.emplace_back("properties", Json(JsonObject(std::move(properties))));
-  return Json(JsonObject(std::move(out)));
-}
-
-Json TeamTools::TaskListValueSchema() {
-  // index.ts:53-60 逐字：{tasks: TeamTaskView[], nextCursor?: integer}。
-  JsonObject tasks_field;
-  tasks_field.emplace_back("type", Json(std::string("array")));
-  tasks_field.emplace_back("items", TaskViewSchema());
-  tasks_field.emplace_back("required", Json(true));
-  JsonObject properties;
-  properties.emplace_back("tasks", Json(JsonObject(std::move(tasks_field))));
-  properties.emplace_back("nextCursor", Field("integer", "", false));
-  JsonObject out;
-  out.emplace_back("type", Json(std::string("object")));
-  out.emplace_back("additionalProperties", Json(false));
-  out.emplace_back("properties", Json(JsonObject(std::move(properties))));
-  return Json(JsonObject(std::move(out)));
-}
-
-namespace {
-
-/// 原版参数说明里有 required 标记的那些字段：description 是必填的，用 Field(…, true)。
-Json RequiredField(const char* type, const char* description) {
-  return Field(type, description, true);
-}
-
-}  // namespace
-
-Json TeamTools::CreateDeclaration() {
-  // index.ts:118-129：name/description/parameters 逐字。
-  JsonObject properties;
-  properties.emplace_back("subject", RequiredField("string", "Concise task title."));
-  properties.emplace_back("description",
-                          RequiredField("string",
-                                        "Complete task details and acceptance criteria."));
-  properties.emplace_back("blocked_by",
-                          ArrayOfStringsField("Task ids that must complete first."));
-  properties.emplace_back("write_scopes",
-                          ArrayOfStringsField("Advisory workspace-relative file or directory "
-                                              "prefixes this task expects to modify."));
-  return Declaration("team_task_create",
-                     "Create one unowned pending task on the shared Team task board.",
-                     std::move(properties));
-}
-
-Json TeamTools::ListDeclaration() {
-  // index.ts:144-157：六个可选过滤/分页参数，说明逐字。
-  JsonObject properties;
-  properties.emplace_back("status",
-                          EnumField("string", {"pending", "in_progress", "completed"},
-                                    "Optional exact status filter."));
-  properties.emplace_back("owner",
-                          Field("string",
-                                "Optional owner agent name filter; cannot be combined with "
-                                "unowned."));
-  properties.emplace_back("unowned",
-                          Field("boolean",
-                                "Filter tasks by whether they have no owner; cannot be "
-                                "combined with owner."));
-  properties.emplace_back("ready", Field("boolean", "Optional readiness filter."));
-  properties.emplace_back("cursor", Field("integer", "Zero-based result offset. Defaults to 0."));
-  properties.emplace_back("limit",
-                          Field("integer", "Number of rows, 1 through 100. Defaults to 50."));
-  return Declaration(
-      "team_task_list",
-      "List shared tasks, including readiness, owner, revision, blockers, and "
-      "write-scope warnings.",
-      std::move(properties));
-}
+// ---------------------------------------------------------------- 分派
 
 ToolResult TeamTools::Run(const std::string& name, const std::string& session_id,
-                         const Json& args) {
+                          const Json& args) {
   if (name == "team_task_create") return RunCreate(session_id, args);
   if (name == "team_task_list") return RunList(session_id, args);
   if (name == "team_task_get") return RunGet(session_id, args);
@@ -537,45 +466,10 @@ ToolResult TeamTools::Run(const std::string& name, const std::string& session_id
   return ArgsError("unknown team tool: " + name);
 }
 
-Json TeamTools::GetDeclaration() {
-  // index.ts:185-189.
-  JsonObject properties;
-  properties.emplace_back("task_id", RequiredField("string", "Shared task id."));
-  return Declaration(
-      "team_task_get",
-      "Read the complete latest value of one shared task before changing or executing it.",
-      std::move(properties));
-}
-
-Json TeamTools::UpdateDeclaration() {
-  // index.ts:201-217：九个参数，说明逐字。
-  JsonObject properties;
-  properties.emplace_back("task_id", RequiredField("string", "Shared task id."));
-  properties.emplace_back("expected_revision",
-                          RequiredField("integer",
-                                        "Current task revision used as the CAS precondition."));
-  properties.emplace_back(
-      "action",
-      EnumField("string",
-                {"claim", "release", "edit", "set_dependencies", "complete", "reopen",
-                 "reassign", "delete"},
-                "Task transition to apply.", true));
-  properties.emplace_back("subject", Field("string", "Replacement title for edit."));
-  properties.emplace_back("description", Field("string", "Replacement details for edit."));
-  properties.emplace_back("blocked_by",
-                          ArrayOfStringsField("Complete blocker list for set_dependencies."));
-  properties.emplace_back("write_scopes",
-                          ArrayOfStringsField("Replacement advisory write scopes for edit."));
-  properties.emplace_back("owner",
-                          Field("string",
-                                "Agent name of the root or any continuable descendant for "
-                                "root-only reassign; omit to unassign."));
-  return Declaration(
-      "team_task_update",
-      "Compare-and-set a shared task action using the latest revision from "
-      "team_task_get or team_task_list.",
-      std::move(properties));
-}
+// ---------------------------------------------------------------- 声明面
+//
+// 四份工具声明与两份 output.schema 的构造在 team_tool_schema.cc（单独的 TU，
+// 不依赖 team_board，因而在 MSVC 上也能编译并被测试断言）。
 
 bool IsTeamTool(const std::string& name) {
   return name == "team_task_create" || name == "team_task_list" ||

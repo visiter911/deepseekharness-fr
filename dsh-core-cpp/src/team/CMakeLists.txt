@@ -2,6 +2,9 @@ add_library(dsh_team STATIC
   team_board.cc
   # 原版 dsh-tool-agent-team 的四个工具（team_task_create/list/get/update）。
   team_tools.cc
+  # 工具声明面单独一个 TU：不依赖 team_board，因而 MSVC 也能编、测试也能断言
+  # schema 结构（1.9.21 的属性级 required 就是这样漏出去的）。
+  team_tool_schema.cc
 )
 target_include_directories(dsh_team PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/../../include

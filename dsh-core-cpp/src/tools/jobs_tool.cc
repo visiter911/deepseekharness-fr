@@ -428,9 +428,12 @@ namespace {
 /// 所以这里把同一份 JSON Schema 放进 meta 的 $schema 字段，让卡片侧能按原版口径
 /// 校验（不改变模型可见文本）。
 Json PublicJobSchema() {
+  // 1.9.21：`required` 只能出现在 **object 顶层**且必须是属性名数组。
+  // 早先这份 schema 把必填性写成属性级 `"required": true`（与 team_tools.cc 同一
+  // 个错误），严格校验的消费方会整份拒掉。现在改成顶层数组；
+  // detail / finishedAt 可选，其余五个必填（与原版 index.ts:77-93 一致）。
   JsonObject status;
   status.emplace_back("type", Json(std::string("string")));
-  status.emplace_back("required", Json(true));
   JsonArray values;
   for (const char* value : {"running", "stopping", "completed", "killed", "failed"}) {
     values.emplace_back(Json(std::string(value)));
@@ -438,22 +441,28 @@ Json PublicJobSchema() {
   status.emplace_back("enum", Json(std::move(values)));
 
   JsonObject properties;
-  properties.emplace_back("id", Json(JsonObject{{"type", Json(std::string("string"))},
-                                                 {"required", Json(true)}}));
-  properties.emplace_back("kind", Json(JsonObject{{"type", Json(std::string("string"))},
-                                                   {"required", Json(true)}}));
-  properties.emplace_back("label", Json(JsonObject{{"type", Json(std::string("string"))},
-                                                    {"required", Json(true)}}));
+  properties.emplace_back("id",
+                          Json(JsonObject{{"type", Json(std::string("string"))}}));
+  properties.emplace_back("kind",
+                          Json(JsonObject{{"type", Json(std::string("string"))}}));
+  properties.emplace_back("label",
+                          Json(JsonObject{{"type", Json(std::string("string"))}}));
   properties.emplace_back("status", Json(JsonObject(std::move(status))));
   properties.emplace_back("detail", Json(JsonObject{{"type", Json(std::string("string"))}}));
-  properties.emplace_back("startedAt", Json(JsonObject{{"type", Json(std::string("integer"))},
-                                                        {"required", Json(true)}}));
-  properties.emplace_back("finishedAt", Json(JsonObject{{"type", Json(std::string("integer"))}}));
+  properties.emplace_back("startedAt",
+                          Json(JsonObject{{"type", Json(std::string("integer"))}}));
+  properties.emplace_back("finishedAt",
+                          Json(JsonObject{{"type", Json(std::string("integer"))}}));
 
   JsonObject schema;
   schema.emplace_back("type", Json(std::string("object")));
   schema.emplace_back("additionalProperties", Json(false));
   schema.emplace_back("properties", Json(JsonObject(std::move(properties))));
+  JsonArray required;
+  for (const char* name : {"id", "kind", "label", "status", "startedAt"}) {
+    required.emplace_back(Json(std::string(name)));
+  }
+  schema.emplace_back("required", Json(std::move(required)));
   return Json(JsonObject(std::move(schema)));
 }
 
