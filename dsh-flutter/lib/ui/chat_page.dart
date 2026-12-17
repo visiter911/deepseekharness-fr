@@ -461,9 +461,31 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   /// 覆盖路由状态变化：关掉时重读设置（字号/外观改完立即生效，不用重启）。
+  ///
+  /// 还必须在同一次「回到聊天页」里刷新**模型目录**：设置页里新增/修改了
+  /// provider 或 model 之后，内核的 `models/catalog`（或 `session/modelCatalog`）
+  /// 才反映新条目，而本客户端的 `_modelOptions` 只在 connect 与 selectModel 时
+  /// 加载（`client.dart:1248` 的 `_loadModels`）。早先这里只重读主题，于是新模型
+  /// 要重启 App 才出现（真机 1.9.24 反馈）。
   void _onCoveringChanged(AnimationStatus status) {
     if (status != AnimationStatus.dismissed) return;
     unawaited(_applyStoredTheme());
+    // 目录刷新与主题重读并行：都只是读内核状态，失败各自吞掉。
+    unawaited(_refreshModelsAfterSettings());
+  }
+
+  /// 回到聊天页时刷新模型目录（真机 1.9.24：设置里加模型后菜单看不到）。
+  ///
+  /// 原版目录由宿主经 IPC 读取、`ModelSelect` 的 `reload()`（`ModelSelect.tsx:153-156`）
+  /// 主动重拉；本内核不推设置变更事件，所以等价时机就是「覆盖路由关闭」。
+  ///
+  /// 只调 `reloadModels`，**不动** `selectModel`：当前会话已选的模型由内核的
+  /// `session/selectModel` 热切换，目录的 `default` 是「当前选择」（内核
+  /// `endpoints.cc:1219-1222` 的 `def.model = selected`），所以刷新目录不会把
+  /// 用户的选择重置成别的模型。
+  Future<void> _refreshModelsAfterSettings() async {
+    if (_client.sessionId == null) return;
+    await _client.reloadModels();
   }
 
   Future<void> _connect() async {

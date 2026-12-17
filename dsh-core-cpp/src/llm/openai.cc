@@ -727,17 +727,20 @@ std::string BuildRequestHead(const LlmRequest& req, const UrlParts& url,
 Status HttpErrorStatus(const ResponseHead& head, const std::string& body) {
   const std::string detail = body.empty() ? std::string() : (": " + Truncate(body, 512));
   const std::string text = Truncate(body, 512);
-  // 原版 isQuotaExceededError（dsh-llm/src/error.ts:155-161）的三类措辞：
-  //   "insufficient quota|balance|credits"、"quota|usage limit exceeded|exhausted|reached"、
-  //   "balance|credits exhausted|depleted"、"out of credits|budget"。
+  // 原版 isQuotaExceededError（dsh-llm/src/error.ts:158-166）的五条正则，逐条移植在
+  // 头文件的 dsh::IsQuotaExceededWording 里（大小写不敏感、\s/_/- 等价、\b 边界），
+  // 与 ErrorFromJson（流内 in-band error）共用同一份实现。
+  //
+  // 早先这里是手写的 has(...) 前缀判断：漏了原版多条分支（quota reached、
+  // exceeding your current quota、credits depleted 等），却**多收**了裸
+  // "usage limit"（原版要求后面还必须跟 exceeded/exhausted/reached）—— 任何
+  // body 里出现这两个词的非 2xx 都会被误判成 QUOTA，界面就说「当前请求的额度
+  // 已用尽」（真机 1.9.24 的误报）。
+  const bool quota_wording = IsQuotaExceededWording(text);
+  // 原版 isContextWindowExceededError（error.ts:141-147）里最稳的两类措辞。
   auto has = [&text](const char* needle) {
     return text.find(needle) != std::string::npos;
   };
-  const bool quota_wording = has("insufficient quota") || has("insufficient balance") ||
-                             has("insufficient credits") || has("quota exceeded") ||
-                             has("quota exhausted") || has("usage limit") ||
-                             has("out of credits") || has("out of budget");
-  // 原版 isContextWindowExceededError（error.ts:141-147）里最稳的两类措辞。
   const bool context_wording = has("context length") || has("context window") ||
                                has("maximum context") || has("too long for this model");
 
@@ -813,11 +816,9 @@ Status ErrorFromJson(const Json& root) {
   if (detail.find("authentication_error") != std::string::npos ||
       detail.find("permission_error") != std::string::npos) {
     failure = ErrorCode::kLlmAuth;  // :30
-  } else if (detail.find("insufficient quota") != std::string::npos ||
-             detail.find("insufficient balance") != std::string::npos ||
-             detail.find("insufficient credits") != std::string::npos ||
-             detail.find("quota exceeded") != std::string::npos ||
-             detail.find("out of credits") != std::string::npos) {
+  } else if (IsQuotaExceededWording(detail)) {
+    // 与 HttpErrorStatus 同一份实现（原版 error.ts:158-166 的五条正则）：
+    // 大小写不敏感、\s/_/- 等价、\b 边界齐全，且不认裸 "usage limit"。
     failure = ErrorCode::kLlmQuota;  // :31
   } else if (detail.find("rate_limit_error") != std::string::npos) {
     failure = ErrorCode::kLlmRateLimit;  // :32
@@ -1909,6 +1910,23 @@ Status OpenAiClient::StreamResponses(const LlmRequest& req, DeltaCallback on_del
     if (!st) return st;
   }
   return Status();
+}
+
+}  // namespace dsh
+
+namespace dsh {
+
+// ---- 测试入口（声明在 openai.h 末尾；分类逻辑仍只有本文件那一份）----
+Status ClassifyHttpErrorForTest(int status, std::string_view body) {
+  ResponseHead head;
+  head.status = status;
+  return HttpErrorStatus(head, std::string(body));
+}
+
+Status ClassifyStreamErrorForTest(const Json& error_value) {
+  Json root(JsonObject{});
+  root["error"] = error_value;
+  return ErrorFromJson(root);
 }
 
 }  // namespace dsh

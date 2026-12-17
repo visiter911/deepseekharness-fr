@@ -474,6 +474,13 @@ class DshClient extends ChangeNotifier {
     _testRpcTransport = transport;
   }
 
+  /// 测试入口：模拟「用户在会话里选了某个模型」（不经过 `session/selectModel`），
+  /// 用来验证刷新目录时当前选择不被目录 default 重置。
+  void setSelectedModelForTest(String modelId) {
+    _selectedModel = modelId;
+    notifyListeners();
+  }
+
   /// 测试入口：装上替身并重拉一次目录，用来驱动主名/回退两条分支。
   Future<void> loadModelsWithTransportForTest(DshRpcTransport transport) async {
     _testRpcTransport = transport;
@@ -2971,8 +2978,20 @@ class DshClient extends ChangeNotifier {
             .toList(growable: false)
         : const <String>[];
     final Map<String, dynamic> def = asMap(catalog['default']);
-    _selectedModel = def['model'] as String? ??
-        (_models.isNotEmpty ? _models.first : null);
+    // 目录里的 default 就是内核的「当前选择」（`endpoints.cc:1210-1222` 的
+    // `current = selected`、`def.model = current`），有它就以它为准。
+    final String? defModel = def['model'] as String?;
+    if (defModel != null && defModel.isNotEmpty) {
+      _selectedModel = defModel;
+    } else if (_selectedModel != null && _models.contains(_selectedModel)) {
+      // **没有 default**（老内核形状）：注释早就写着「保持原选择」，但早先的实现
+      // 会退化成 `_models.first`。真机 1.9.24 的后果是：设置页返回时重拉目录，
+      // 目录不含 default 就把用户当前会话的模型悄悄换回目录第一个 —— 之后发的
+      // 请求用的就是另一个模型（也正是「额度已用尽」这类误报的温床，见报告）。
+      // 当前选择仍在目录里 → 原样保留；不在目录里（模型被删掉）才落到目录第一个。
+    } else {
+      _selectedModel = _models.isNotEmpty ? _models.first : null;
+    }
     // 'default' 是内核给旧式单网关配置补的占位 provider，不算真 provider。
     final defProvider = def['provider'] as String?;
     if (defProvider != null &&

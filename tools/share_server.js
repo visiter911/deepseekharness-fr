@@ -79,9 +79,29 @@ const NOTES = {
     lines: ['上一轮构建，保留作回退'],
   },
 
+  'DSH-1.9.25-arm64-v8a.apk': {
+    title: 'DSH 1.9.25 · arm64-v8a',
+    tag: '推荐',
+    lines: [
+      '设置页返回后模型目录刷新，新模型无需重启即可选；QUOTA 判定按原版收紧',
+      '实测状态：x86_64 在 android-16 模拟器实测启动正常、无 Flutter exception/FATAL；设置 → 插件管理 → 「打开插件页」可正常打开并列出运行时插件（此前无响应）；「设置返回后免重启选新模型」与「你好」回复待下一轮补测；arm64 提交用户真机验证',
+      'versionCode 2046',
+    ],
+  },
+  'DSH-1.9.25-x86_64.apk': {
+    title: 'DSH 1.9.25 · x86_64',
+    tag: '模拟器',
+    lines: [
+      '安卓模拟器 / x86 设备用这个',
+      '与 arm64 版功能完全相同，只是 ABI 不同',
+      '已在 android-16 x86_64 模拟器实测：对话正常、插件页可打开（运行时插件清单可见）',
+      'versionCode 4046',
+    ],
+  },
+
   'DSH-1.9.24-arm64-v8a.apk': {
     title: 'DSH 1.9.24 · arm64-v8a',
-    tag: '推荐',
+    tag: '历史',
     lines: [
       '审查报告剩余修复：lan-bridge 配对鉴权加固、WS/JSON 加固、shell 进程组与 PTY 时限、OpenAI 流式 tool call、FFI 命名空间与 Dart 错误串释放、下载页保留名、插件页按钮接线',
       '实测状态：x86_64 在 android-16 模拟器实测「你好」正常回复无 400；设置 → 插件管理 → 「打开插件页」可正常打开并列出运行时插件（此前无响应）；logcat 无 Flutter exception/FATAL；arm64 提交用户真机验证',
@@ -90,7 +110,7 @@ const NOTES = {
   },
   'DSH-1.9.24-x86_64.apk': {
     title: 'DSH 1.9.24 · x86_64',
-    tag: '模拟器',
+    tag: '历史',
     lines: [
       '安卓模拟器 / x86 设备用这个',
       '与 arm64 版功能完全相同，只是 ABI 不同',

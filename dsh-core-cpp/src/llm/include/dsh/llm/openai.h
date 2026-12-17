@@ -742,4 +742,285 @@ inline Json UserContentParts(std::string_view text,
 
 }  // namespace llm_headers
 
+/// 配额/余额类措辞判定（原版 `dsh-llm/src/error.ts:158-166` 的
+/// `isQuotaExceededError`，逐条移植）。
+///
+/// 为什么放在头文件、用 inline 纯函数实现：两张协议（openai.cc 的
+/// `HttpErrorStatus`/`ErrorFromJson` 与 anthropic.cc 的同类判定）共用同一条
+/// 语义；分成两份实现迟早在某个分支上漂移。只依赖标准库，便于单测。
+///
+/// 规则（与原版五条正则一一对应，且**逐字**对齐其边界）：
+///   1. `/\binsufficient[\s_-]+(?:quota|balance|credits?)\b/i`
+///   2. `/\b(?:quota|usage[\s_-]+limit)[\s_-]+(?:exceeded|exhausted|reached)\b/i`
+///   3. `/\bexceed(?:ed|s)?[\s_-]+(?:(?:your|the)[\s_-]+)?(?:current[\s_-]+)?quota\b/i`
+///   4. `/\b(?:balance|credits?)[\s_-]+(?:exhausted|depleted)\b/i`
+///   5. `/\bout[\s_-]+of[\s_-]+(?:credits?|budget)\b/i`
+/// 大小写不敏感；`\s` / `_` / `-` 互相等价；`\b` 按「字母数字与下划线算词字符」
+/// 判（`.NET/MDU` 与 JS 的 `\b` 同一口径，下划线是词字符）。
+///
+/// **裸 `usage limit` 不命中**：原版第 2 条要求它后面还必须跟
+/// exceeded/exhausted/reached。早先本内核用的是裸 `has("usage limit")`，
+/// 任何 body 里出现这两个词的非 2xx 都会被判 QUOTA —— 这是把普通业务错误
+/// 说成「额度已用尽」的来源之一（真机 1.9.24 的误报）。
+namespace llm_quota {
+
+inline bool IsWordChar(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9') || c == '_';
+}
+
+inline char LowerAscii(char c) {
+  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+/// 整段按 ASCII 规则小写；顺带把 UTF-8 里 EF BC A0-`EF BC 9A`（全角 A-Z）与
+/// C3 80-`C3 9E`（À-Þ）折成 ASCII —— 网关偶尔用全角字母回错误文本，正则的 `/i`
+/// 在 JS 里同样能匹配它们。其它非 ASCII 字节原样保留（不影响 ASCII 关键字的边界判）。
+inline std::string FoldAsciiLower(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    const char c = text[i];
+    if (i + 2 < text.size() && static_cast<unsigned char>(c) == 0xEF &&
+        static_cast<unsigned char>(text[i + 1]) == 0xBC) {
+      const unsigned char tail = static_cast<unsigned char>(text[i + 2]);
+      if (tail >= 0xA1 && tail <= 0xBA) {  // 全角 A-Z -> 半角 a-z
+        out.push_back(static_cast<char>('a' + (tail - 0xA1)));
+        i += 2;
+        continue;
+      }
+      if (tail >= 0x80 && tail <= 0x9A) {  // 全角 a-z 原样
+        out.push_back(static_cast<char>('a' + (tail - 0x80)));
+        i += 2;
+        continue;
+      }
+    }
+    if (i + 1 < text.size() && static_cast<unsigned char>(c) == 0xC3) {
+      const unsigned char tail = static_cast<unsigned char>(text[i + 1]);
+      if (tail >= 0x80 && tail <= 0x9E) {  // À-Þ
+        out.push_back(static_cast<char>('a' + (tail - 0x80)));
+        i += 1;
+        continue;
+      }
+    }
+    out.push_back(LowerAscii(c));
+  }
+  return out;
+}
+
+/// 位置 i 是否位于词边界（`\b`）：文本端点或两侧词性不同。
+inline bool AtWordBoundary(std::string_view t, std::size_t i) {
+  if (i > t.size()) return false;
+  const bool left = i > 0 && IsWordChar(t[i - 1]);
+  const bool right = i < t.size() && IsWordChar(t[i]);
+  return left != right;
+}
+
+/// 从 i 起按 `[\s_-]+` 吃掉分隔符；至少一个返回新位置，否则 npos。
+inline std::size_t SkipSeparators(std::string_view t, std::size_t i) {
+  const std::size_t begin = i;
+  while (i < t.size()) {
+    const char c = t[i];
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' ||
+        c == '\v' || c == '_' || c == '-') {
+      ++i;
+      continue;
+    }
+    if (c == '\xC2' && i + 1 < t.size() &&
+        static_cast<unsigned char>(t[i + 1]) == 0xA0) {  // U+00A0 为 JS \s
+      i += 2;
+      continue;
+    }
+    if (c == '\xE2' && i + 2 < t.size() &&
+        static_cast<unsigned char>(t[i + 1]) == 0x80 &&
+        static_cast<unsigned char>(t[i + 2]) == 0xAF) {  // U+202F
+      i += 3;
+      continue;
+    }
+    if (c == '\xE3' && i + 2 < t.size() &&
+        static_cast<unsigned char>(t[i + 1]) == 0x80 &&
+        static_cast<unsigned char>(t[i + 2]) == 0x80) {  // U+3000 全角空格
+      i += 3;
+      continue;
+    }
+    break;
+  }
+  return i == begin ? std::string_view::npos : i;
+}
+
+/// 吃掉分隔符之后再匹配 word：用于正则里分隔段之后的那个词。
+///
+/// 为什么不能像 JS 那样用词边界判：下划线是 JS 的词字符，所以
+/// insufficient_quota 里下划线与 q 之间没有词边界；但正则里的分隔段
+/// 已经吃掉了那个下划线，接下来按 q 逐字匹配即可（正则本身不要求再补边界）。
+inline std::size_t MatchWordAfterSeparators(std::string_view t, std::size_t i,
+                                            std::string_view word) {
+  if (i + word.size() > t.size()) return std::string_view::npos;
+  for (std::size_t k = 0; k < word.size(); ++k) {
+    if (LowerAscii(t[i + k]) != word[k]) return std::string_view::npos;
+  }
+  return i + word.size();
+}
+
+/// 在 i 处（要求词边界）匹配一整词 word；命中返回其后位置，否则 npos。
+inline std::size_t MatchWord(std::string_view t, std::size_t i,
+                             std::string_view word) {
+  if (i > t.size() || !AtWordBoundary(t, i)) return std::string_view::npos;
+  if (i + word.size() > t.size()) return std::string_view::npos;
+  for (std::size_t k = 0; k < word.size(); ++k) {
+    if (LowerAscii(t[i + k]) != word[k]) return std::string_view::npos;
+  }
+  return i + word.size();
+}
+
+/// 在 i 处匹配「可选前缀 + 必须词」：opt 为空表示没有该可选段。
+/// 命中返回末尾位置（已要求末尾是词边界或后面跟分隔符可继续）。
+inline std::size_t MatchOptionalThen(std::string_view t, std::size_t i,
+                                     std::string_view opt,
+                                     std::string_view word) {
+  std::size_t p = i;
+  if (!opt.empty()) {
+    p = SkipSeparators(t, i);
+    if (p == std::string_view::npos) return std::string_view::npos;
+    p = MatchWord(t, p, opt);
+    if (p == std::string_view::npos) return std::string_view::npos;
+  }
+  p = SkipSeparators(t, p);
+  if (p == std::string_view::npos) return std::string_view::npos;
+  return MatchWordAfterSeparators(t, p, word);
+}
+
+/// 末尾是否词边界（`\b` 在词后也成立 = 后面不是词字符）。
+inline bool EndsAtWordBoundary(std::string_view t, std::size_t end) {
+  if (end > t.size()) return false;
+  return end == t.size() || !IsWordChar(t[end]);
+}
+
+/// 第 2 条：`(quota|usage[\s_-]+limit)[\s_-]+(exceeded|exhausted|reached)`。
+inline bool HasSubjectExceeded(std::string_view lower, std::size_t i) {
+  std::size_t p = std::string_view::npos;
+  if (MatchWord(lower, i, "quota") != std::string_view::npos) {
+    p = SkipSeparators(lower, i + 5);
+  } else if (const std::size_t q = MatchWord(lower, i, "usage");
+             q != std::string_view::npos) {
+    const std::size_t sep = SkipSeparators(lower, q);
+    if (sep == std::string_view::npos) return false;
+    if (MatchWordAfterSeparators(lower, sep, "limit") == std::string_view::npos) return false;
+    p = SkipSeparators(lower, sep + 5);
+  }
+  if (p == std::string_view::npos) return false;
+  for (std::string_view verb : {std::string_view("exceeded"),
+                                std::string_view("exhausted"),
+                                std::string_view("reached")}) {
+    const std::size_t end = MatchWordAfterSeparators(lower, p, verb);
+    if (end != std::string_view::npos && EndsAtWordBoundary(lower, end)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// 原版 `isQuotaExceededError(text)`：五条正则的完整语义（大小写不敏感）。
+inline bool IsQuotaExceededWording(std::string_view text) {
+  const std::string lower = FoldAsciiLower(text);
+
+  for (std::size_t i = 0; i < lower.size(); ++i) {
+    if (!AtWordBoundary(lower, i)) continue;
+
+    // 1) insufficient (quota|balance|credits?); 5) out of (credits?|budget)。
+    if (const std::size_t a = MatchWord(lower, i, "insufficient");
+        a != std::string_view::npos) {
+      for (std::string_view n : {std::string_view("quota"),
+                                 std::string_view("balance"),
+                                 std::string_view("credit"),
+                                 std::string_view("credits")}) {
+        const std::size_t end = MatchOptionalThen(lower, a, std::string_view(), n);
+        if (end != std::string_view::npos && EndsAtWordBoundary(lower, end)) return true;
+      }
+    }
+    // 5) out of (credits?|budget)。
+    if (const std::size_t o = MatchWord(lower, i, "out");
+        o != std::string_view::npos) {
+      const std::size_t sep = SkipSeparators(lower, o);
+      if (sep != std::string_view::npos &&
+          MatchWordAfterSeparators(lower, sep, "of") != std::string_view::npos) {
+        const std::size_t sep2 = SkipSeparators(lower, sep + 2);
+        if (sep2 != std::string_view::npos) {
+          for (std::string_view n : {std::string_view("credit"),
+                                     std::string_view("credits"),
+                                     std::string_view("budget")}) {
+            const std::size_t end = MatchWordAfterSeparators(lower, sep2, n);
+            if (end != std::string_view::npos && EndsAtWordBoundary(lower, end)) return true;
+          }
+        }
+      }
+    }
+    // 2) (quota|usage limit) (exceeded|exhausted|reached)。
+    if (HasSubjectExceeded(lower, i)) return true;
+    // 3) exceed(ed|s)? ((your|the) )?current? ?quota。
+    if (const std::size_t e = MatchWord(lower, i, "exceed");
+        e != std::string_view::npos) {
+      // exceed(?:ed|s)? —— 紧接读取，不是分隔后续读：ed/s 直接粘在 exceed 后面。
+      std::size_t after = e;
+      if (e + 2 <= lower.size() && lower.substr(e, 2) == "ed") {
+        after = e + 2;
+      } else if (e + 1 <= lower.size() && lower.substr(e, 1) == "s") {
+        after = e + 1;
+      }
+      // ((your|the) )?
+      std::size_t q = after;
+      for (std::string_view det : {std::string_view("your"),
+                                    std::string_view("the")}) {
+        const std::size_t sep = SkipSeparators(lower, after);
+        if (sep == std::string_view::npos) break;
+        if (const std::size_t det_end = MatchWordAfterSeparators(lower, sep, det);
+            det_end != std::string_view::npos) {
+          q = det_end;
+          break;
+        }
+      }
+      // (current )?
+      if (const std::size_t sep = SkipSeparators(lower, q);
+          sep != std::string_view::npos &&
+          MatchWordAfterSeparators(lower, sep, "current") != std::string_view::npos) {
+        q = sep + 7;
+      }
+      const std::size_t kw = SkipSeparators(lower, q);
+      if (kw != std::string_view::npos &&
+          MatchWordAfterSeparators(lower, kw, "quota") != std::string_view::npos) {
+        return true;
+      }
+    }
+    // 4) (balance|credits?) (exhausted|depleted)。
+    for (std::string_view subject : {std::string_view("balance"),
+                                      std::string_view("credit"),
+                                      std::string_view("credits")}) {
+      const std::size_t end = MatchWord(lower, i, subject);
+      if (end == std::string_view::npos) continue;
+      for (std::string_view verb : {std::string_view("exhausted"),
+                                    std::string_view("depleted")}) {
+        const std::size_t v = MatchOptionalThen(lower, end, std::string_view(), verb);
+        if (v != std::string_view::npos && EndsAtWordBoundary(lower, v)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+}  // namespace llm_quota
+
+inline bool IsQuotaExceededWording(std::string_view text) {
+  return llm_quota::IsQuotaExceededWording(text);
+}
+
+// ---- 测试入口（只暴露给 tests/，生产路径不经这里）----
+//
+// HttpErrorStatus / ErrorFromJson 是 openai.cc 的匿名命名空间函数，测试看不到；
+// 为了能对**真实分类器**做端到端断言（而不是只测措辞纯函数），这里给两个薄壳：
+//   * ClassifyHttpErrorForTest(status, body)：等价于 HttpErrorStatus(head{status}, body)；
+//   * ClassifyStreamErrorForTest(errorJson)：等价于 ErrorFromJson({error: <json>})。
+// 两个薄壳只做「构造参数 + 转发」，分类逻辑本身仍只有 openai.cc 里那一份。
+Status ClassifyHttpErrorForTest(int status, std::string_view body);
+Status ClassifyStreamErrorForTest(const Json& error_value);
+
 }  // namespace dsh

@@ -46,7 +46,8 @@ publish_to: 'none'
 # 1.9.22+43：修复 team_task_create 等工具 schema 的 required 类型错误（object 级数组），解决 400 Invalid schema for function
 # 1.9.23+44：审查修复——shims 被 .gitignore 误伤/embed FATAL、调度 fire UAF、tar size 溢出、Crc32 竞争、subagent 锁/线程回收/序号/异常回滚/SessionOriginUnlisted
 # 1.9.24+45：审查报告剩余修复——lan-bridge 配对鉴权加固、WS/JSON 加固、shell 进程组/PTY、OpenAI 流式 tool call、FFI 命名空间/Dart 错误串释放、下载页保留名、插件页按钮接线
-version: 1.9.24+45
+# 1.9.25+46：设置页返回后重拉模型目录（新模型无需重启即可选；无 default 不覆盖当前选择）；QUOTA 措辞按原版收紧/补全（裸 usage limit 不再误判额度用尽）
+version: 1.9.25+46
 
 environment:
   sdk: ^3.14.0
