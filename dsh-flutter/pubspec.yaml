@@ -51,7 +51,8 @@ publish_to: 'none'
 # 1.9.27+48：修 1.9.24～1.9.26 的 shell 截断回归（ApplyTruncationNote 只对触顶输出收口，短输出原样返回，不再补 NUL 到约 1 MiB/流）
 # 1.9.28+49：shell 输出上限对齐原版 64,000 B/流 + 64 MiB spill + 路径提示；设置页加载先出页头；pwsh cwd→会话目录、[stderr] 分段与退出码文本；provider 优先级；一次性 6 位配对码；自动压缩按阈值在每 step pre-step 触发（阶段 2）
 # 1.9.29+50：pwsh PATH shim（在 HOME/bin 建绝对路径 shim 并前置 PATH，不再枚举 /system/bin）；新「+」菜单「授权文件给 Agent」：系统文件选择器逐次授权、持久 URI、复制到 workspace/_grants
-version: 1.9.29+50
+# 1.9.30+51：预置 CPython 3.14.11 基础包（官方 Android embeddable 裁剪 x64/arm64，首启解压到 dsh/python，pwsh 内 python3/python 可用）
+version: 1.9.30+51
 
 environment:
   sdk: ^3.14.0
@@ -121,6 +122,13 @@ flutter:
     # 为什么打 zip 而不是原样铺 250 个文件：APK 里 zip 还能再压一次，
     # 直接铺 flat 会让 flutter_assets 多 250 个 entry 且不再压缩。
     - assets/pwsh/
+    # 预置 CPython 3.14.11 基础包（官方 Android embeddable 裁剪，两架构各一份
+    # zip + manifest.json；首启时 Flutter 侧按 ABI 选一份解压到 <home>/python，
+    # 并在 pwsh 的 PATH 前置 <home>/bin 的 python3/python wrapper，见
+    # lib/dsh/python_install.dart）。
+    # 这一行 w3 的接线漏了：不在 assets 列表里，APK 的 flutter_assets 里就没有
+    # manifest 与两个 zip，首启解压必然 "Unable to load asset"。
+    - assets/python/
 
 
 

@@ -595,6 +595,21 @@ Status PwshHosted::EnsureChildLocked() {
     (void)::mkdir(pwsh_cache.c_str(), 0700);
     ::setenv("HOME", pwsh_home.c_str(), 1);
     ::setenv("XDG_CACHE_HOME", pwsh_cache.c_str(), 1);
+    // 稳定 bin 目录：<home>/bin（= install_dir 的上一级 = <home>，与 dsh/python 同根）。
+    // Flutter 的 PythonInstaller 在这里写 python3/python wrapper；这里把它前置进 PATH，
+    // 于是 pwsh 里 `python3` 直接可用（wrapper 用 exec 绝对路径 + LD_LIBRARY_PATH，
+    // 不依赖 PATH 解析，也不受 <pwsh>/home/bin 重装影响）。
+    {
+      const std::filesystem::path stable_bin = install_dir_.parent_path() / "bin";
+      std::error_code ec_bin;
+      if (std::filesystem::is_directory(stable_bin, ec_bin)) {
+        const std::string bin_dir = stable_bin.string();
+        const char* old_path = ::getenv("PATH");
+        const std::string new_path =
+            bin_dir + ":" + (old_path != nullptr ? old_path : "");
+        ::setenv("PATH", new_path.c_str(), 1);
+      }
+    }
     const HostFxr fxr = LoadHostFxr(install_dir_);
     if (fxr.handle == nullptr || fxr.startupinfo == nullptr) {
       // 子进程不写 ready 文件，父进程会按「等不到就绪」报错。

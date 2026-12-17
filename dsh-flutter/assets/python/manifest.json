@@ -1,0 +1,20 @@
+{
+  "version": "3.14.11",
+  "upstream": {
+    "arm64": "https://www.python.org/ftp/python/3.14.11/python-3.14.11-aarch64-linux-android.tar.gz",
+    "x64": "https://www.python.org/ftp/python/3.14.11/python-3.14.11-x86_64-linux-android.tar.gz"
+  },
+  "license": "PSF-2.0 (lib/python3.14/LICENSE.txt)",
+  "assets": {
+    "arm64": {
+      "file": "python-3.14.11-arm64.zip",
+      "bytes": 12364986,
+      "sha256": "cd1bd3dd532741fdb1076edf9abe0cd27576f4deeba6a3338f44c84897b7787d"
+    },
+    "x64": {
+      "file": "python-3.14.11-x64.zip",
+      "bytes": 12756157,
+      "sha256": "0f63946c3b7af3853caa1cba63096ed44b3f6abddf30e8e76f36a4fe7d7c9179"
+    }
+  }
+}

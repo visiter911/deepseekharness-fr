@@ -79,9 +79,38 @@ const NOTES = {
     lines: ['上一轮构建，保留作回退'],
   },
 
+  'DSH-1.9.30-arm64-v8a.apk': {
+    title: 'DSH 1.9.30 · arm64-v8a',
+    tag: '推荐',
+    lines: [
+      '真机（绝大多数安卓手机/平板）用这个',
+      '新增预置 CPython 3.14.11 基础包（官方 Android embeddable 裁剪版：arm64 12,364,986 B、x64 12,756,157 B，约 12.4–12.8 MB）',
+      '裁剪口径：无 pip、无第三方包；test / idlelib / tkinter 等已剔除；保留 ssl / sqlite3 / ctypes / zlib',
+      '首次启动按 ABI 选一份解压到 <home>/python；pwsh 内可直接用 python3 / python（稳定 wrapper 在 dsh/bin，PATH 已前置）',
+      '本包已更新 pwsh 宿主（VERSION 6DE5F763D76C-202612180245 / 7C0FF07F4577-202612180245，_pwsh_host.dll 17,920 B）：python3/python 改为注册成 pwsh 函数，经 /system/bin/sh 调 linker64 wrapper（应用数据目录里的 ELF 不能直接 execve，解压后补了 chmod 755）',
+      'python3 / python 是 pwsh 函数：→ /system/bin/sh → <home>/python/bin 下的 linker64 形态 wrapper（应用数据目录的 ELF 不能直接 execve）；首次解压后补 chmod 755',
+      '实测（x86_64 模拟器，vC 4051，App 域清空 dsh/python+marker+bin 模拟首启）：自动解压后 bin/python3 与 python/bin/python3 均为 755；pwsh `python3 --version` → Python 3.14.11（退出 0）；`python3 -c` 导入 ssl/sqlite3/ctypes/zlib 全部成功（ssl = OpenSSL 3.5.10、sqlite 3.53.4、ctypes 64 位、zlib 1.2.8，退出 0）',
+      '边界：只在 pwsh（PowerShell）里可用——shell 工具里直接敲 python3 不可用；arm64 版尚未真机实测；无 pip、无第三方包',
+      '体积说明：每份 APK 里都同时打进 x64 与 arm64 两个 python zip（单包约 +24.9 MB）；若以后按 ABI 拆分可再省约 12 MB，需要另改打包脚本',
+      'versionCode 2051',
+    ],
+  },
+  'DSH-1.9.30-x86_64.apk': {
+    title: 'DSH 1.9.30 · x86_64',
+    tag: '模拟器',
+    lines: [
+      '安卓模拟器 / x86 设备用这个',
+      '与 arm64 版功能完全相同，只是 ABI 不同',
+      '同样内置 CPython 3.14.11 基础包（x64 12,756,157 B 裁剪 embeddable），首启解压到 <home>/python，pwsh 内 python3/python 可用',
+      '本包已更新 pwsh 宿主（VERSION 7C0FF07F4577-202612180245）：python3/python 经 linker64 wrapper 启动（不 execve 应用数据目录 ELF）',
+      '实测通过（本模拟器）：首启自动解压后 python3 --version → Python 3.14.11（退出 0）；ssl/sqlite3/ctypes/zlib 导入全部成功（OpenSSL 3.5.10、sqlite 3.53.4、ctypes 64 位、zlib 1.2.8）',
+      'python3 / python 是 pwsh 函数 → /system/bin/sh → linker64 wrapper（解压后 chmod 755）；只在 pwsh 内可用，shell 工具裸 python3 不可用；无 pip / 无第三方包',
+      'versionCode 4051',
+    ],
+  },
   'DSH-1.9.29-arm64-v8a.apk': {
     title: 'DSH 1.9.29 · arm64-v8a',
-    tag: '推荐',
+    tag: '历史',
     lines: [
       '真机（绝大多数安卓手机/平板）用这个',
       'pwsh 的 PATH 改为 App 内绝对路径 shim：启动时在 HOME/bin 下按已知命令名逐个建 wrapper 并前置 PATH，不再依赖枚举 /system/bin——避免在受限目录里枚举失败导致命令全找不到（本轮随本包内置的 pwsh 宿主一起生效）',
@@ -97,7 +126,7 @@ const NOTES = {
   },
   'DSH-1.9.29-x86_64.apk': {
     title: 'DSH 1.9.29 · x86_64',
-    tag: '模拟器',
+    tag: '历史',
     lines: [
       '安卓模拟器 / x86 设备用这个',
       '与 arm64 版功能完全相同，只是 ABI 不同',

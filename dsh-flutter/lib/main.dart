@@ -3,6 +3,7 @@ import 'package:flutter/scheduler.dart';
 
 import 'dsh/native_kernel.dart';
 import 'dsh/paths.dart';
+import 'dsh/python_install.dart';
 import 'dsh/pwsh_install.dart';
 import 'dsh/theme.dart';
 import 'ui/chat_page.dart';
@@ -79,6 +80,16 @@ void main() async {
       logPwshInstall(installed);
     } catch (e) {
       debugPrint('[pwsh] install exception: $e');
+    }
+    // 内置 CPython 3.14 基础包：解压到 <home>/python，并在 <home>/bin 写 python3/python
+    // wrapper（内核 pwsh_hosted.cc 会把 <home>/bin 前置进 PATH，pwsh 与 shell 工具都能用）。
+    // 与 pwsh 同一条原则：失败只记日志，绝不影响启动。
+    try {
+      final py = PythonInstaller(homeDir: root);
+      final pyInstalled = await py.ensureInstalled();
+      logPythonInstall(pyInstalled);
+    } catch (e) {
+      debugPrint('[python] install exception: $e');
     }
     final external = await DshPaths.externalFilesDir();
     final workspaceRoot = external != null

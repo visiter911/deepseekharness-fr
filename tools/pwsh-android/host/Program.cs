@@ -379,7 +379,60 @@ namespace DshPwshHost
             // 必须带 ExitTrackingHost：exit 的退出码只能从 SetShouldExit 拿到（见 ExitTrackingHost 注释）。
             var runspace = RunspaceFactory.CreateRunspace(ExitTrackingHost.Instance, iss);
             runspace.Open();
+            RegisterAppBinFunctions(runspace);
             return runspace;
+        }
+
+        /// <summary>
+        /// 在 runspace 里注册 `python3` / `python` 两个函数。
+        ///
+        /// 为什么不能用 PATH shim：Android untrusted_app 禁止 execve App 私有目录里的文件
+        /// （logcat 实测 `avc: denied { execute_no_trans } path=".../dsh/bin/python3"`）。
+        /// PowerShell 解析裸 `python3` 时按 Application 去 execve 那个 shim，必然被拒；
+        /// 改名成别的也不行 —— 问题在 exec 私有 ELF，不在名字。
+        ///
+        /// 可行的做法是把调用改写成 `/system/bin/sh <shim> @[args]`（sh 本身在系统目录，允许 exec），
+        /// 而 shim 里再经 `/system/bin/linker64 <python>/bin/python3` 加载真正的解释器（同样允许）。
+        /// 函数优先于 PATH 查找，所以 Get-Command python3 变成 Function，其它系统命令的 PATH shim 不受影响。
+        ///
+        /// 稳定 bin 目录 = `<dsh>/bin`，即 <pwsh>/home 的上两级 + bin（由 PythonInstaller 写入）。
+        /// 没有 python3 shim 时什么都不做（没装 Python 的用户无感）。
+        /// </summary>
+        private static void RegisterAppBinFunctions(Runspace runspace)
+        {
+            var shimDir = StableBinDir();
+            if (shimDir == null) return;
+            foreach (var name in new[] { "python3", "python" })
+            {
+                var shim = Path.Combine(shimDir, name);
+                if (!File.Exists(shim)) continue;
+                // 函数体：/system/bin/sh '<shim>' @args。@args 会把调用者参数按 PowerShell 规则传进去。
+                var body = "/system/bin/sh '" + shim.Replace("'", "''") + "' @args";
+                try
+                {
+                    using (var ps = PowerShell.Create())
+                    {
+                        ps.Runspace = runspace;
+                        ps.AddCommand("Set-Item")
+                          .AddParameter("Path", "function:" + name)
+                          .AddParameter("Value", body);
+                        ps.Invoke();
+                    }
+                }
+                catch (Exception)
+                {
+                    // 注册失败不致命：裸 python3 不可用，其它命令不受影响。
+                }
+            }
+        }
+
+        /// <summary>稳定 bin 目录 `<dsh>/bin`（HOME=<dsh>/pwsh/home 时取上两级的 bin）。</summary>
+        private static string StableBinDir()
+        {
+            var home = Environment.GetEnvironmentVariable("HOME");
+            if (String.IsNullOrEmpty(home)) return null;
+            var dsh = Path.GetDirectoryName(Path.GetDirectoryName(home.TrimEnd('/')));
+            return dsh == null ? null : Path.Combine(dsh, "bin");
         }
 
         /// <summary>
