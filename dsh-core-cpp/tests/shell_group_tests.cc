@@ -15,9 +15,11 @@
 
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <sstream>
 #include <unistd.h>
 
+#include <sys/stat.h>
 #include "dsh/tools/shell.h"
 
 namespace {
@@ -33,6 +35,13 @@ bool ProcessAlive(long long pid) {
   if (pid <= 0) return false;
   if (kill(static_cast<pid_t>(pid), 0) == 0) return true;
   return access(("/proc/" + std::to_string(pid)).c_str(), F_OK) == 0;
+}
+
+/// 文件字节数；不存在返回 0。
+std::size_t FileSize(const std::string& path) {
+  struct stat st {};
+  if (::stat(path.c_str(), &st) != 0) return 0;
+  return static_cast<std::size_t>(st.st_size);
 }
 
 std::string ReadPidFile(const std::string& path) {
@@ -113,16 +122,21 @@ RUN_TEST(TimeoutKillsTheWholeProcessGroup) {
   std::remove(pidfile.c_str());
 }
 
+// r5：单流上限改为原版口径 64,000 字节，截断时保留尾部并追加「完整输出在哪」的提示。
 RUN_TEST(TruncationKeepsOutputWithinCap) {
   dsh::ShellTool shell;
   const std::string cmd = "od -An -v -tx1 /dev/zero | head -c 1300000";
   const dsh::ShellResult result = shell.Run(RunArgs(cmd, 180000));
-  const std::size_t cap = 1024u * 1024u;
+  const std::size_t cap = 64000u;
   EXPECT_TRUE(result.stdout_text.size() <= cap);
-  const std::string tail = "[output truncated at 1 MiB]";
+  const std::string tail = "[output truncated; full output: ";
   EXPECT_TRUE(result.stdout_text.size() >= tail.size());
-  EXPECT_TRUE(result.stdout_text.compare(result.stdout_text.size() - tail.size(),
-                                        tail.size(), tail) == 0);
+  EXPECT_TRUE(result.stdout_text.find(tail) != std::string::npos);
+  // 提示指向的 spill 文件必须真的存在，且长度不小于内存里的尾部。
+  EXPECT_TRUE(!result.stdout_spill_path.empty());
+  const std::size_t spill = FileSize(result.stdout_spill_path);
+  EXPECT_TRUE(spill > cap);
+  std::remove(result.stdout_spill_path.c_str());
 }
 
 /// 一个字符串里有没有 NUL（1.9.24 回归的特征：短输出被 resize 后补零）。
@@ -146,4 +160,54 @@ RUN_TEST(ShortOutputPassesThroughUnchanged) {
   // 提示只应出现在触顶的输出上。
   EXPECT_TRUE(result.stdout_text.find("[output truncated") == std::string::npos);
   EXPECT_TRUE(result.stderr_text.find("[output truncated") == std::string::npos);
+}
+
+// r5：64,000 B 上限下，文本恰好有界、尾部保留（丢的是最旧的字节）。
+// r5：64,000 B 上限下文本恰好有界、保留的是尾部（丢的是最旧的一端），提示有路径，
+// spill 文件里是完整输出。实测窗口：60000 行数字里保留的最后一段起于 49xxx。
+RUN_TEST(TruncationKeepsTailWithinCap) {
+  dsh::ShellTool shell;
+  const std::string cmd =
+      "i=0; while [ $i -lt 60000 ]; do i=$((i+1)); echo $i; done | tail -c 70000";
+  const dsh::ShellResult result = shell.Run(RunArgs(cmd, 120000));
+  EXPECT_TRUE(result.stdout_text.size() == 64000u);
+  EXPECT_TRUE(result.stdout_text.find("[output truncated; full output: ") != std::string::npos);
+  // 尾部保留：窗口里能看到接近末尾的行（实测起于 49xxx，末尾是 60000 行）。
+  EXPECT_TRUE(result.stdout_text.find("56000") != std::string::npos);
+  // 最旧的一端已丢弃。
+  EXPECT_TRUE(result.stdout_text.find("1\n2\n3\n") == std::string::npos);
+  // 无 NUL。
+  EXPECT_TRUE(!HasNul(result.stdout_text));
+  // spill 里是完整输出：70000 字节（> 内存里的 64000）。
+  EXPECT_EQ(FileSize(result.stdout_spill_path), static_cast<std::size_t>(70000));
+  std::remove(result.stdout_spill_path.c_str());
+}
+RUN_TEST(ShortOutputBytesIdentical) {
+  dsh::ShellTool shell;
+  const std::string cmd = "printf abc; printf xyz >&2";
+  const dsh::ShellResult r = shell.Run(RunArgs(cmd, 30000));
+  EXPECT_TRUE(r.stdout_text == "abc");
+  EXPECT_TRUE(r.stderr_text == "xyz");
+  EXPECT_TRUE(!HasNul(r.stdout_text));
+  EXPECT_TRUE(r.stdout_spill_path.empty());
+  EXPECT_TRUE(r.stderr_spill_path.empty());
+}
+
+// r5 复核回归：SpillSink 超过窗口上限时要**保留尾部**（旧实现用 O_WRONLY 打开、
+// DropFront 里的 read 会 EBADF，文件被清空/写乱）。这里把窗口压到 64 字节，
+// 用 40 字节一段写 4 次（共 160 字节），能真切到滚动分支而不必真吐 64 MiB。
+RUN_TEST(SpillKeepsTailWhenOverWindow) {
+  // 目录用 /data/local/tmp（设备上可写；桌面 POSIX 改成 TMPDIR）。
+  const char* env = std::getenv("TMPDIR");
+  const std::string dir = std::string(env != nullptr ? env : "/tmp") + "/dsh_spill_test_dir";
+  ::system(("mkdir -p " + dir).c_str());
+  const std::vector<std::string> chunks = {std::string(40, 'A'), std::string(40, 'B'),
+                                           std::string(40, 'C'), std::string(40, 'D')};
+  const dsh::spill_test::Result r = dsh::spill_test::Run(dir, 64u, chunks);
+  EXPECT_TRUE(r.opened);
+  // 上限 64：文件里只留最新 64 字节；总共写了 160，丢了 96。
+  EXPECT_EQ(r.stored, static_cast<std::size_t>(64));
+  EXPECT_EQ(r.dropped, static_cast<std::size_t>(96));
+  // 保留的是尾部：末尾 64 字节 = 40×C + 24×D 的最后 16 字节必然全是 'D'。
+  EXPECT_TRUE(r.tail == std::string(16, 'D'));
 }

@@ -14,6 +14,12 @@ add_executable(dsh_tests
   # 审查 #11：OpenAI 流式 tool call 的累积/交付（StreamToolAccumulator 是纯数据，
   # 只 include openai.h + Json；名字拼接与 flush 幂等在此逐条断言）。
   openai_stream_tool_call_tests.cc
+  # 1.9.27 pwsh 自测：cwd 三级回落 / 结果文本分段与退出码标记 / provider 优先。
+  # 纯函数（pwsh_result_text.h + tests/llm_settings_priority.h），不依赖 Engine 与常驻宿主。
+  pwsh_result_tests.cc
+  # rc3 自动压缩 pre-step 判定（DecidePressure / ShouldCompact）：纯数据，只 include
+  # compaction.h，链接沿用下面的 dsh_session。
+  compaction_pressure_tests.cc
 )
 # dsh_llm 只为 include 其公开头（openai.h 的 EndpointPathFor 是 inline，不需要链接实现）。
 # dsh_wire 只依赖 dsh_foundation（1.9.21 审查 #8 的 WS 帧长/分片上限测试在这里跑）。
@@ -55,6 +61,8 @@ target_include_directories(dsh_tests PRIVATE
 target_compile_features(dsh_tests PRIVATE cxx_std_20)
 # subagent_ops.h 住在 src/core（不在公开 include 里），测试直接按相对路径取。
 target_include_directories(dsh_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/core)
+# pwsh_result_tests.cc 的 llm_settings_priority.h 住在 tests/ 自己目录里。
+target_include_directories(dsh_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME dsh_tests COMMAND dsh_tests)
 
 # 1.9.21 审计高 #4：tar 解包的 size 整数溢出。用例直接包含 fetch.cc，所以这个

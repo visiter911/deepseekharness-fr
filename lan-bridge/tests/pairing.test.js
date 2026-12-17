@@ -9,7 +9,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { PairingGate, admitPairing } from '../src/pairing.js'
+import {
+  PairingGate, admitPairing, createPairingCode, pairingCodeMatches, PAIRING_CODE_DIGITS,
+} from '../src/pairing.js'
 import { upsertPeer, findPeer, revokePeer } from '../src/state.js'
 import {
   createTicketSecret, decodeRawPublicKey, encodeRawPublicKey, issueTicket, validateTicket,
@@ -56,25 +58,25 @@ test('a negative duration opens nothing', () => {
 
 test('one address is throttled after repeated failures, another is not', () => {
   const { gate } = makeGate({ maxAttemptsPerIp: 3 })
-  gate.openWindow()
+  gate.openWindow({ code: '123456' })
   for (let i = 0; i < 3; i += 1) gate.recordFailure('192.168.1.9')
-  assert.equal(gate.admit({ ip: '192.168.1.9' }), 'pairing-limited')
-  assert.equal(gate.admit({ ip: '192.168.1.10' }), undefined)
+  assert.equal(gate.admit({ ip: '192.168.1.9', code: '123456' }), 'pairing-limited')
+  assert.equal(gate.admit({ ip: '192.168.1.10', code: '123456' }), undefined)
 })
 
 test('throttling decays, and a success refills the budget', () => {
   const { gate, advance } = makeGate({ maxAttemptsPerIp: 2, attemptDecayMs: 60_000 })
-  gate.openWindow()
+  gate.openWindow({ code: '123456' })
   gate.recordFailure('192.168.1.9')
   gate.recordFailure('192.168.1.9')
-  assert.equal(gate.admit({ ip: '192.168.1.9' }), 'pairing-limited')
+  assert.equal(gate.admit({ ip: '192.168.1.9', code: '123456' }), 'pairing-limited')
   advance(60_001)
-  assert.equal(gate.admit({ ip: '192.168.1.9' }), undefined, 'decayed')
+  assert.equal(gate.admit({ ip: '192.168.1.9', code: '123456' }), undefined, 'decayed')
 
   // 'admit' only decides; the budget is refunded by 'recordSuccess' on a real
   // pairing, so one malformed attempt that merely passed 'admit' still counts.
   gate.recordFailure('192.168.1.11')
-  assert.equal(gate.admit({ ip: '192.168.1.11' }), undefined, 'admit lets it through')
+  assert.equal(gate.admit({ ip: '192.168.1.11', code: '123456' }), undefined, 'admit lets it through')
   assert.equal(gate.remainingAttempts('192.168.1.11'), 1, 'the failure still counts')
   gate.recordSuccess('192.168.1.11')
   assert.equal(gate.remainingAttempts('192.168.1.11'), 2, 'a success refunds it')
@@ -171,7 +173,8 @@ test('decision: a valid attempt inside an open window pairs exactly one device',
   gate.openWindow()
   const peers = { peers: [] }
   const verdict = admitPairing({ gate, ip: '192.168.1.20',
-    body: { deviceId: 'phone-c', pubKey: goodPubKey(), name: 'C' }, peers, decodeRawPublicKey })
+    body: { deviceId: 'phone-c', pubKey: goodPubKey(), name: 'C', code: gate.currentCode() },
+    peers, decodeRawPublicKey })
   assert.equal(verdict.ok, true)
   assert.equal(verdict.status, 200)
   assert.equal(peers.peers.length, 1)
@@ -184,7 +187,8 @@ test('decision: re-pairing a known deviceId answers 409 and keeps the original k
   const original = goodPubKey()
   const peers = { peers: [{ deviceId: 'phone-d', pubKey: original, name: 'D', pairedAt: 1 }] }
   const verdict = admitPairing({ gate, ip: '192.168.1.20',
-    body: { deviceId: 'phone-d', pubKey: goodPubKey() }, peers, decodeRawPublicKey })
+    body: { deviceId: 'phone-d', pubKey: goodPubKey(), code: gate.currentCode() },
+    peers, decodeRawPublicKey })
   assert.equal(verdict.status, 409)
   assert.equal(verdict.error, 'already-paired')
   assert.equal(peers.peers[0].pubKey, original, 'the paired key is untouched')
@@ -196,11 +200,13 @@ test('decision: repeated bad attempts from one address end at 429', () => {
   const peers = { peers: [] }
   for (let i = 0; i < 2; i += 1) {
     const verdict = admitPairing({ gate, ip: '192.168.1.20',
-      body: { deviceId: 'phone-e', pubKey: 'not-a-key' }, peers, decodeRawPublicKey })
+      body: { deviceId: 'phone-e', pubKey: 'not-a-key', code: gate.currentCode() },
+      peers, decodeRawPublicKey })
     assert.equal(verdict.status, 400)
   }
   const blocked = admitPairing({ gate, ip: '192.168.1.20',
-    body: { deviceId: 'phone-e', pubKey: goodPubKey() }, peers, decodeRawPublicKey })
+    body: { deviceId: 'phone-e', pubKey: goodPubKey(), code: gate.currentCode() },
+    peers, decodeRawPublicKey })
   assert.equal(blocked.status, 429)
   assert.equal(blocked.error, 'pairing-limited')
   assert.equal(peers.peers.length, 0)
@@ -213,6 +219,99 @@ test('decision: a garbage body still costs budget', () => {
   admitPairing({ gate, ip: '10.0.0.3', body: undefined, peers, decodeRawPublicKey })
   admitPairing({ gate, ip: '10.0.0.3', body: { deviceId: '', pubKey: 'x' }, peers, decodeRawPublicKey })
   const third = admitPairing({ gate, ip: '10.0.0.3',
-    body: { deviceId: 'phone-f', pubKey: goodPubKey() }, peers, decodeRawPublicKey })
+    body: { deviceId: 'phone-f', pubKey: goodPubKey(), code: gate.currentCode() },
+    peers, decodeRawPublicKey })
   assert.equal(third.error, 'pairing-limited')
+})
+// ---- one-time six-digit code (code review 1.9.21 high #2, closed end to end) ----
+
+test('code: a window always carries a six-digit code, and a new window mints a new one', () => {
+  // Deterministic integer source: index 7 then 7 again (same call, distinct windows).
+  const { gate } = makeGate({ randomInt: () => 7 })
+  gate.openWindow()
+  assert.equal(gate.currentCode(), '000007')
+  assert.equal(gate.currentCode().length, PAIRING_CODE_DIGITS)
+  gate.closeWindow()
+  assert.equal(gate.currentCode(), undefined, 'a closed window has no code to show')
+  gate.openWindow()
+  assert.match(gate.currentCode(), /^[0-9]{6}$/)
+})
+
+test('code: createPairingCode keeps leading zeros and exact length', () => {
+  assert.equal(createPairingCode(() => 0), '000000')
+  assert.equal(createPairingCode(() => 999999), '999999')
+  assert.equal(createPairingCode(() => 1_000_000), '000000', 'out-of-range is folded, not truncated')
+  const real = createPairingCode()
+  assert.match(real, /^[0-9]{6}$/, 'default source is real randomness, still six digits')
+})
+
+test('code: comparison is exact and length-safe', () => {
+  assert.equal(pairingCodeMatches('123456', '123456'), true)
+  assert.equal(pairingCodeMatches('123457', '123456'), false)
+  assert.equal(pairingCodeMatches('12345', '123456'), false)
+  assert.equal(pairingCodeMatches(undefined, '123456'), false)
+  assert.equal(pairingCodeMatches('123456', undefined), false)
+})
+
+test('code: a wrong or missing code is refused and charged to the address', () => {
+  const { gate } = makeGate({ maxAttemptsPerIp: 3 })
+  gate.openWindow()
+  assert.equal(gate.admit({ ip: '10.1.0.1' }), 'pairing-code-invalid', 'no code at all')
+  assert.equal(gate.admit({ ip: '10.1.0.1', code: '000000' }), 'pairing-code-invalid')
+  assert.equal(gate.admit({ ip: '10.1.0.1', code: gate.currentCode() }), undefined, 'the real code passes')
+})
+
+test('code: guessing from one address is throttled long before 10^6', () => {
+  const { gate } = makeGate({ maxAttemptsPerIp: 5 })
+  gate.openWindow()
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    assert.equal(gate.admit({ ip: '10.1.0.9', code: String(attempt).padStart(6, '0') }),
+      'pairing-code-invalid')
+  }
+  assert.equal(gate.admit({ ip: '10.1.0.9', code: gate.currentCode() }), 'pairing-limited')
+  assert.equal(gate.admit({ ip: '10.1.0.10', code: gate.currentCode() }), undefined,
+    'another address is untouched')
+})
+
+test('code: the code dies with the window (expiry, not just close)', () => {
+  const { gate, advance } = makeGate({ windowMs: 60_000 })
+  gate.openWindow()
+  const code = gate.currentCode()
+  advance(60_001)
+  assert.equal(gate.currentCode(), undefined, 'expired window shows no code')
+  assert.equal(gate.admit({ ip: '10.2.0.1', code }), 'pairing-disabled',
+    'the old code is worthless once the window expired')
+})
+
+test('code: one successful pairing consumes it (single use)', () => {
+  const { gate } = makeGate()
+  gate.openWindow()
+  const code = gate.currentCode()
+  const peers = { peers: [] }
+  const first = admitPairing({ gate, ip: '10.3.0.1',
+    body: { deviceId: 'phone-g', pubKey: goodPubKey(), code }, peers, decodeRawPublicKey })
+  assert.equal(first.status, 200)
+  // A second host replaying the same code right after gets nothing.
+  const replay = admitPairing({ gate, ip: '10.3.0.2',
+    body: { deviceId: 'phone-h', pubKey: goodPubKey(), code }, peers, decodeRawPublicKey })
+  assert.equal(replay.status, 403)
+  assert.equal(replay.error, 'pairing-disabled', 'the window was consumed by the first pairing')
+  assert.equal(peers.peers.length, 1, 'only the first device was recorded')
+})
+
+test('code: end to end — wrong code pairs nobody, right code pairs once', () => {
+  const { gate } = makeGate()
+  gate.openWindow()
+  const peers = { peers: [] }
+  const wrong = admitPairing({ gate, ip: '10.4.0.1',
+    body: { deviceId: 'phone-i', pubKey: goodPubKey(), code: '999999' },
+    peers, decodeRawPublicKey })
+  assert.equal(wrong.status, 429, 'code refusals surface as 429 (pairing-code-invalid)')
+  assert.equal(wrong.error, 'pairing-code-invalid')
+  assert.equal(peers.peers.length, 0)
+  const right = admitPairing({ gate, ip: '10.4.0.1',
+    body: { deviceId: 'phone-i', pubKey: goodPubKey(), code: gate.currentCode() },
+    peers, decodeRawPublicKey })
+  assert.equal(right.status, 200)
+  assert.equal(peers.peers.length, 1)
 })

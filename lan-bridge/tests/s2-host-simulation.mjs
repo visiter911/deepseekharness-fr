@@ -14,6 +14,8 @@ import { spawnSync } from 'node:child_process'
 import { Agent, request as httpsRequest } from 'node:https'
 import { pathToFileURL } from 'node:url'
 
+import { createPairingCode } from '../src/pairing.js'
+
 const DSH_INSTALL = process.env.DSH_INSTALL_DIR
   ?? join(process.env.LOCALAPPDATA ?? join(process.env.USERPROFILE ?? '.', 'AppData', 'Local'), 'Programs', 'DeepSeek Harness', 'resources', 'app', 'dsh')
 const M = DSH_INSTALL + '/node_modules'
@@ -143,17 +145,36 @@ const call = (p, path, body, headers) => new Promise((resolve, reject) => {
 let reachable = false
 for (let i = 0; i < 80 && !reachable; i += 1) {
   await new Promise(r => setTimeout(r, 50))
-  try { await call(port, '/bridge/pair', {}); reachable = true } catch { /* not yet */ }
+  // 探测用不会消耗配对额度的路由（/bridge/auth 对未知设备只回 403，不 charge）。
+  try { await call(port, '/bridge/auth', { deviceId: 'probe' }); reachable = true } catch { /* not yet */ }
 }
 check(reachable, '隔离监听器在 ' + String(port) + ' 上可达（TCP+TLS 都通）')
 
 // ---- 四条路由 ----
 const badPair = await call(port, '/bridge/pair', {})
-check(badPair.status === 400, '/bridge/pair 拒绝空请求')
+check(badPair.status === 429 && badPair.json.error === 'pairing-code-invalid',
+  '/bridge/pair 无配对码被拒（pairing-code-invalid）')
+
+// 配对窗口里的码由桌面 {日志/设置} 展示；模拟里读服务句柄上的 currentCode。
+const gateCode = ctx.get('lanBridgePairing').currentCode()
+check(typeof gateCode === 'string' && /^[0-9]{6}$/.test(gateCode), '配对窗口展示一个 6 位一次性码')
+
+const wrongCode = await call(port, '/bridge/pair', {
+  deviceId: 'sim-evil', pubKey: identity.generateDeviceKeyPair().publicKeyText, name: 'Evil', code: '000000',
+})
+check(wrongCode.status === 429 && wrongCode.json.error === 'pairing-code-invalid', '错误配对码被拒')
+const readers = await import(pathToFileURL(BRIDGE + '/src/state.js').href)
+const peerFile = readers.statePaths(home).peers
+const peerJson = await readFile(peerFile, 'utf8').then(t => JSON.parse(t), () => { throw new Error('peers.json missing') })
+check(Array.isArray(peerJson.peers) && peerJson.peers.length === 1,
+  '错误配对码不让任何设备落盘（只有后面的 sim-phone 一行）')
 
 const device = identity.generateDeviceKeyPair()
-const paired = await call(port, '/bridge/pair', { deviceId: 'sim-phone', pubKey: device.publicKeyText, name: 'Sim' })
+const paired = await call(port, '/bridge/pair', {
+  deviceId: 'sim-phone', pubKey: device.publicKeyText, name: 'Sim', code: gateCode,
+})
 check(paired.status === 200 && paired.json.ok === true, '配对成功并落盘 peers.json')
+check(ctx.get('lanBridgePairing').isOpen() === false, '配对成功后窗口关闭（码一次性）')
 check((await import(pathToFileURL(BRIDGE + '/src/state.js').href)).statePaths(home).dir && true, 'state 目录已创建')
 
 const challenge = await call(port, '/bridge/auth', { deviceId: 'sim-phone' })

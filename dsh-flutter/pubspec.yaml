@@ -49,7 +49,8 @@ publish_to: 'none'
 # 1.9.25+46：设置页返回后重拉模型目录（新模型无需重启即可选；无 default 不覆盖当前选择）；QUOTA 措辞按原版收紧/补全（裸 usage limit 不再误判额度用尽）
 # 1.9.26+47：图片上传前压缩（最长边 1568、约 ≤300KB）+ 内核单次请求图片总预算 512KB（原始字节，超限跳过最旧）（修 CONTEXT_WINDOW_EXCEEDED）；窄屏底部统计 dock 换行不再被截成「2 轮…」「10…」
 # 1.9.27+48：修 1.9.24～1.9.26 的 shell 截断回归（ApplyTruncationNote 只对触顶输出收口，短输出原样返回，不再补 NUL 到约 1 MiB/流）
-version: 1.9.27+48
+# 1.9.28+49：shell 输出上限对齐原版 64,000 B/流 + 64 MiB spill + 路径提示；设置页加载先出页头；pwsh cwd→会话目录、[stderr] 分段与退出码文本；provider 优先级；一次性 6 位配对码；自动压缩按阈值在每 step pre-step 触发（阶段 2）
+version: 1.9.28+49
 
 environment:
   sdk: ^3.14.0

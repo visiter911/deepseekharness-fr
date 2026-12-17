@@ -653,13 +653,40 @@ export function apply(ctx, config) {
   })
 
   // One handle for the GUI/settings surface to open a window on demand.
+  // The phone must type a one-time code shown **here**: the surface reads
+  // 'currentCode()' while a window is open and renders it next to the settings row.
+  // The code is minted per window and consumed by the first successful pairing.
+  const announce = () => {
+    const code = pairingGate.currentCode()
+    if (code === undefined) {
+      ctx.logger.info('lan-bridge: pairing closed')
+      return
+    }
+    // Logged, not just held in memory: the operator has to read it onto the phone.
+    ctx.logger.info('lan-bridge: pairing open, code ' + code
+      + ' (one-time, single use, expires in '
+      + String(Math.max(0, Math.round((pairingGate.openUntil - Date.now()) / 1000)))
+      + ' s)')
+  }
+  const gatedPairing = {
+    openWindow: options => {
+      const until = pairingGate.openWindow(options)
+      announce()
+      return until
+    },
+    closeWindow: () => {
+      pairingGate.closeWindow()
+      announce()
+    },
+  }
   ctx.set('lanBridgePairing', {
-    openWindow: options => pairingGate.openWindow(options),
-    closeWindow: () => pairingGate.closeWindow(),
+    ...gatedPairing,
     isOpen: () => pairingGate.isOpen(),
+    currentCode: () => pairingGate.currentCode(),
   })
   ctx.logger.info('lan-bridge: listener on ' + host + ':' + String(config.port ?? 53900)
     + (pairingGate.isOpen() ? ' (pairing open for this window)' : ' (pairing closed)'))
+  if (pairingGate.isOpen()) announce()
 }
 
 // No default export: the Loader prefers `.default` and would then lose the

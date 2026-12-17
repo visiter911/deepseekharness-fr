@@ -698,13 +698,17 @@ class _ModelsSectionState extends State<ModelsSection> {
   @override
   Widget build(BuildContext context) {
     final pal = widget.pal;
+    // 首次进入时**先画页头**（标题「模型」+ 简介），正文位置换成一行
+    // 「正在读取设置…」+ 小 spinner。整页只剩一个转圈会让用户以为点击没生效，
+    // 慢网时尤其明显。加载完成后照旧走下面的完整列表。
     if (_data.loading) {
-      return const Center(
-        child: SizedBox(
-          width: 18,
-          height: 18,
-          child: CircularProgressIndicator(strokeWidth: 1.6),
-        ),
+      return ListView(
+        padding: EdgeInsets.zero,
+        children: <Widget>[
+          _header(pal),
+          const SizedBox(height: 12),
+          _loadingLine(pal),
+        ],
       );
     }
     final providers = _providers;
@@ -736,6 +740,25 @@ class _ModelsSectionState extends State<ModelsSection> {
           const SizedBox(height: 8),
         ] else
           _addButton(pal),
+      ],
+    );
+  }
+
+  /// 读取中的一行：18×18 转圈 + 「正在读取设置…」（与 SettingsData.loading 同义）。
+  Widget _loadingLine(DshPalette pal) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        const SizedBox(
+          width: 18,
+          height: 18,
+          child: CircularProgressIndicator(strokeWidth: 1.6),
+        ),
+        const SizedBox(width: 8),
+        Text(
+          '正在读取设置…',
+          style: TextStyle(fontSize: 13, height: 20 / 13, color: pal.labelTertiary),
+        ),
       ],
     );
   }

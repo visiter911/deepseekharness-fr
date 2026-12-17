@@ -30,6 +30,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -41,8 +42,12 @@
 namespace dsh {
 namespace {
 
-// 单流输出上限：与原版 maxOutputBytes(64 KiB) 不同，这里按任务约定取 1 MiB。
-constexpr std::size_t kOutputCap = 1024u * 1024u;
+// 单流输出上限（与原版 0.3.0-rc.3 对齐）：默认 maxOutputBytes = 64,000 字节/流。
+// 为什么不是 64 KiB(65,536)：原版取的就是十进制 64,000（r5 任务口径）；
+// 1.9.24 曾把它放到 1 MiB，配合短输出补 NUL 造成 CONTEXT_WINDOW_EXCEEDED。
+constexpr std::size_t kOutputCap = 64000u;
+// 完整输出落盘（spill）的单流上限：超过它的部分连 spill 文件里也丢弃（保留尾部）。
+constexpr std::size_t kMaxSpillBytes = 64u * 1024u * 1024u;
 // 与原版一致：缺省 timeoutMs = 120000，上限 maxTimeoutMs = 600000。
 constexpr std::int64_t kDefaultTimeoutMs = 120000;
 constexpr std::int64_t kMaxTimeoutMs = 600000;
@@ -237,7 +242,7 @@ std::wstring QuoteWindowsArg(const std::wstring& arg) {
   return out;
 }
 
-// 单根管道的接收端。超过上限时丢最旧的一段、只保留末尾 1 MiB，
+// 单根管道的接收端。超过上限时丢最旧的一段、只保留末尾 kOutputCap（64,000 B），
 // 与原版「截断保留 tail」一致，并把丢弃量在正文前注明。
 struct PipeSink {
   std::string bytes;
@@ -257,7 +262,7 @@ struct PipeSink {
     }
   }
 
-  // 截断说明也算进 1 MiB 上限，保证调用方拿到的字符串长度不超过 kOutputCap；
+  // 截断说明也算进上限，保证调用方拿到的字符串长度不超过 kOutputCap；
   // 说明里的字节数必须和真正保留的长度一致，所以两轮定稿：
   // 第一轮按最坏位数算预留，第二轮用真实保留字节数重写说明。
   std::string Finish() const {
@@ -275,7 +280,9 @@ struct PipeSink {
   }
 
   static std::string BuildNote(std::size_t dropped_bytes, std::size_t kept_bytes) {
-    return "[shell: output truncated, dropped first " + std::to_string(dropped_bytes) +
+    // Windows 分支**不做** spill（完整输出不落盘），所以提示里不给路径；
+    // （POSIX 分支的提示形状是 `[output truncated; full output: <path>]`。）
+    return "[shell: output truncated at 64,000 bytes, dropped first " + std::to_string(dropped_bytes) +
            " bytes; showing the last " + std::to_string(kept_bytes) + " bytes]\n";
   }
 };
@@ -308,6 +315,7 @@ std::string LastErrorText(DWORD code) {
 }
 
 }  // namespace
+
 
 ShellResult ShellTool::Run(const Json& args) {
   ShellResult result;
@@ -517,7 +525,7 @@ ShellResult ShellTool::Run(const Json& args) {
   result.stdout_text = out_sink.Finish();
   result.stderr_text = err_sink.Finish();
   if (timed_out) {
-    // 超时说明追加在 stderr 尾部，但仍受 1 MiB 上限约束：不够位置就从头部让。
+    // 超时说明追加在 stderr 尾部，但仍受 kOutputCap 上限约束：不够位置就从头部让。
     std::string note = "\n[shell: timed out after " + std::to_string(spec.timeout_ms) +
                        " ms; process tree terminated]";
     if (note.size() > kOutputCap) note.resize(kOutputCap);
@@ -532,41 +540,145 @@ ShellResult ShellTool::Run(const Json& args) {
 
 #else  // !_WIN32 (POSIX: Android / Linux / macOS)
 
+
 namespace {
 
-/// 追加读到的字节，超过上限就截断并记账（与 Windows 版同一口径）。
+/// 追加读到的字节；超过 kOutputCap 就**丢最旧**、只留尾部 (r5：与原版一致）。
+///
+/// 与 1.9.24 的差异：这里不再「截到上限就停止追加」，而是持续滑动窗口；
+/// 短输出（< kOutputCap）逐字节不变，不会补任何 NUL。
 void AppendCapped(std::string* out, const char* data, std::size_t n) {
-  if (out->size() >= kOutputCap) return;
-  const std::size_t room = kOutputCap - out->size();
-  out->append(data, n < room ? n : room);
+  if (n >= kOutputCap) {
+    out->assign(data + (n - kOutputCap), kOutputCap);
+    return;
+  }
+  out->append(data, n);
+  if (out->size() > kOutputCap) out->erase(0, out->size() - kOutputCap);
 }
 
-/// 1 MiB 截断的尾部提示（POSIX 侧）。
+/// 完整输出落盘器：把**每一个**读到的字节都写进 spill 文件（最多 kMaxSpillBytes）。
 ///
-/// 这里不含数字以外的变量，长度固定；调用方按它的长度**预留**空间，
-/// 保证「正文 + 提示」总长不超过 kOutputCap（1.9.21 审查中 #10 的第三项：
-/// 旧代码先截到 kOutputCap 再追加提示，结果比上限多出提示本身）。
-constexpr std::string_view kTruncationNote = "\n[output truncated at 1 MiB]";
+/// 为什么不用内存缓冲：一次命令可能吐几百 MB，内存里只留尾部 64,000 B，
+/// 完整内容走文件。超过 kMaxSpillBytes 之后改成「滚动窗口」：定期把文件前半段
+/// 丢掉、保留尾部，只在超限时才发生一次退避式重写（不逐字节搬迁）。
+class SpillSink {
+ public:
+  ~SpillSink() { if (fd_ >= 0) ::close(fd_); }
 
-/// 按上限收口（POSIX 侧）：**只有触顶才截断并追加提示**，短输出原样返回。
+  /// 在 @p dir 下建一个只给本进程用的文件；失败留空（调用方退回只有内存尾部的路径）。
+  /// @param dir 已存在的可写目录。
+  /// @param tag 区分 stdout/stderr 的短标签。
+  /// @returns 是否可用。
+  bool Open(const std::string& dir, const char* tag,
+            std::size_t max_bytes = kMaxSpillBytes) {
+    max_bytes_ = max_bytes == 0 ? kMaxSpillBytes : max_bytes;
+    path_ = dir + "/shell-" + std::to_string(static_cast<long>(::getpid())) + "-" + tag +
+            "-spill.log";
+    // O_RDWR 而不是 O_WRONLY：超过 kMaxSpillBytes 后 DropFront 要把尾部读回来再就地重写，
+    // 只写打开会让那一读 EBADF（1.9.27 r5 复核发现）。
+    fd_ = ::open(path_.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+    return fd_ >= 0;
+  }
+
+  bool ok() const { return fd_ >= 0; }
+  const std::string& path() const { return path_; }
+  /// spill 文件里已经丢掉的最旧字节数（0 = 文件就是完整输出）。
+  std::size_t dropped() const { return dropped_; }
+  /// spill 文件里当前的字节数。
+  std::size_t stored() const { return stored_; }
+  /// 是否发生过 spill 侧丢弃。
+  bool truncated() const { return dropped_ > 0; }
+
+  /// 追加一段输出；累计超过 kMaxSpillBytes 后丢最旧、保留尾部。
+  void Write(const char* data, std::size_t n) {
+    if (fd_ < 0 || n == 0) return;
+    // 一次写入本身就超过整个窗口：只留它自己的尾部。
+    if (n >= max_bytes_) {
+      dropped_ += stored_ + (n - max_bytes_);
+      (void)::ftruncate(fd_, 0);
+      (void)::lseek(fd_, 0, SEEK_SET);
+      (void)::write(fd_, data + (n - max_bytes_), max_bytes_);
+      stored_ = max_bytes_;
+      return;
+    }
+    const std::size_t to_write = n;
+    if (stored_ + to_write > max_bytes_) {
+      const std::size_t drop = stored_ + to_write - max_bytes_;
+      DropFront(drop);
+    }
+    (void)::write(fd_, data, to_write);
+    stored_ += to_write;
+  }
+
+ private:
+  /// 丢掉文件中最旧的 @p bytes 个字节。只在超出窗口时调用。
+  void DropFront(std::size_t bytes) {
+    if (bytes == 0) return;
+    const std::size_t keep = stored_ - bytes;
+    std::string tail(keep, '\0');
+    if (keep > 0) {
+      (void)::lseek(fd_, static_cast<off_t>(bytes), SEEK_SET);
+      std::size_t got = 0;
+      while (got < keep) {
+        const ssize_t r = ::read(fd_, tail.data() + got, keep - got);
+        if (r <= 0) break;
+        got += static_cast<std::size_t>(r);
+      }
+      tail.resize(got);
+    }
+    (void)::ftruncate(fd_, 0);
+    (void)::lseek(fd_, 0, SEEK_SET);
+    if (!tail.empty()) (void)::write(fd_, tail.data(), tail.size());
+    dropped_ += bytes;
+    stored_ = tail.size();
+  }
+
+  int fd_ = -1;
+  std::string path_;
+  std::size_t max_bytes_ = kMaxSpillBytes;  ///< 本文件的窗口上限（可注入，便于单测）
+  std::size_t stored_ = 0;   ///< 文件里当前的字节数
+  std::size_t dropped_ = 0;  ///< 已丢弃的最旧字节数
+
+};
+/// 读文件末尾 n 个字节（自测用）；文件不存在返回空串。
+std::string ReadTailOf(const std::string& path, std::size_t n) {
+  std::string all;
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) return all;
+  char buf[4096];
+  while (true) {
+    const ssize_t r = ::read(fd, buf, sizeof(buf));
+    if (r <= 0) break;
+    all.append(buf, static_cast<std::size_t>(r));
+  }
+  ::close(fd);
+  return all.size() <= n ? all : all.substr(all.size() - n);
+}
+
+/// 截断提示的形状（r5，按原版 0.3.0-rc.3 的输出上限口径）：
+/// `[output truncated; full output: <spill 路径>]`，追加在**保留的尾部**之后。
+/// 提示本身也算进 kOutputCap：正文让出提示所需的长度，保证文本总长 ≤ kOutputCap。
 ///
-/// 判据是 `size() >= kOutputCap`：AppendCapped 恰好把正文截在 kOutputCap，
-/// 所以不满 1 MiB 的输出一个字节都不改。43c791f 引入的旧写法无条件
-/// `resize(kOutputCap - note_len)`，把一次 echo 的几行输出 resize 成 1 MiB
-/// （多出来的部分是 NUL），stdout+stderr 合计 2 MiB，下一轮请求直接
-/// CONTEXT_WINDOW_EXCEEDED（1.9.24 回归）。
-/// @param text 已受 AppendCapped 约束的输出；触顶时被就地收口，否则原样不动。
-void ApplyTruncationNote(std::string* text) {
-  // 判据只看「长度 ≥ 一 MiB」：AppendCapped 恰好把正文截在下限，不满下限的短输出
-  // 一个字节都不改（不补零、不加提示）；旧写法无条件 resize，把几行输出撑成 1 MiB。
-  if (text->size() < kOutputCap) return;
-  const std::size_t note_len = kTruncationNote.size();
+/// 小写、单行、不含换行前导 —— 与 1.9.24 的 `\n[output truncated at 1 MiB]` 不同：
+/// 新形状要能指到完整输出的落盘文件。
+std::string BuildTruncationNote(const std::string& spill_path) {
+  return "\n[output truncated; full output: " + spill_path + "]";
+}
+
+/// 收口一条流（POSIX 侧）：只有**真的发生过截断**才截断并追加提示，短输出原样返回。
+///
+/// 保留 1.9.27 的零填充修复：判据是「有没有丢过字节」（dropped > 0），而不是
+/// 「长度是否恰好等于上限」。短输出（< kOutputCap）一个字节都不改，绝不补 NUL。
+/// @param text 内存里的尾部（已由 AppendCapped 约束在 kOutputCap 内）。
+/// @param spill_path 完整输出文件路径；空表示落盘不可用（提示里写 (unavailable)）。
+void ApplyTruncationNote(std::string* text, const std::string& spill_path) {
+  const std::string note = BuildTruncationNote(
+      spill_path.empty() ? std::string("(unavailable)") : spill_path);
+  const std::size_t note_len = note.size();
   const std::size_t keep = kOutputCap > note_len ? kOutputCap - note_len : 0;
-  if (text->size() > keep) text->resize(keep);  // 把尾部让给提示，不补任何字节
-  text->append(kTruncationNote);
-  if (text->size() > kOutputCap) text->resize(kOutputCap);  // 防御：极端 note 长度
+  if (text->size() > keep) text->resize(keep);
+  text->append(note);
 }
-
 /// 把子进程拖进它自己的进程组（父、子两边都要调一次，谁先谁赢）。
 ///
 /// 为什么要独立进程组（1.9.21 审查中 #10 的第一项）：超时杀进程时若只发
@@ -594,11 +706,50 @@ void KillProcessGroup(pid_t pid, int* status) {
 
 }  // namespace
 
+// ---- POSIX spill 自测入口（测试专用；不进产品调用路径）----
+namespace spill_test {
+
+/// 用给定窗口上限跑一次「依次写 chunks」的 spill。
+/// @param dir 写文件的目录（需已存在）。
+/// @param max_bytes 窗口上限（压小后可真触发 DropFront）。
+/// @param chunks 依次写入的文本。
+/// @returns 文件里的字节数 / 已丢弃字节数 / 文件末尾 16 字节。
+Result Run(const std::string& dir, std::size_t max_bytes,
+           const std::vector<std::string>& chunks) {
+  Result out;
+  SpillSink sink;
+  if (!sink.Open(dir, "selftest", max_bytes)) return out;
+  out.opened = true;
+  for (const std::string& chunk : chunks) sink.Write(chunk.data(), chunk.size());
+  out.stored = sink.stored();
+  out.dropped = sink.dropped();
+  out.tail = ReadTailOf(sink.path(), 16);
+  std::remove(sink.path().c_str());
+  return out;
+}
+
+}  // namespace spill_test
+
 ShellResult ShellTool::Run(const Json& args) {
   ShellResult result;
   RunSpec spec;
   result.status = ParseRunArgs(args, &spec);
   if (!result.status.ok()) return result;
+
+  // 完整输出的落盘目录（只在真的截断时才建文件）。
+  // 优先级：args.spill_dir > <home>/shell-spill > $TMPDIR/shell-spill。
+  // 为什么默认放在 home 下：Android 上只有应用私有目录一定可写，且内核的 read
+  // 工具能按绝对路径读它（模型据此可以自己去看完整输出）。
+  std::string spill_dir = args.get_string("spill_dir");
+  if (spill_dir.empty()) {
+    const char* home = std::getenv("DSH_HOME");
+    if (home != nullptr && home[0] != '\0') spill_dir = std::string(home) + "/shell-spill";
+  }
+  if (spill_dir.empty()) {
+    const char* tmp = std::getenv("TMPDIR");
+    spill_dir = std::string(tmp != nullptr && tmp[0] != '\0' ? tmp : "/tmp") +
+                "/shell-spill";
+  }
 
   // 用 /bin/sh -c 执行：Android 的 bionic 一定有 sh，不必假设 bash。
   int out_pipe[2] = {-1, -1};
@@ -655,17 +806,46 @@ ShellResult ShellTool::Run(const Json& args) {
   fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
   fcntl(err_pipe[0], F_SETFL, O_NONBLOCK);
 
+  // spill 目录按需创建：只有真的超过 kOutputCap 才落盘，普通命令不产生任何文件。
+  SpillSink out_spill;
+  SpillSink err_spill;
+  bool spill_dir_ready = false;
+  // 一次性建好 spill 目录；单个文件按需在「第一次越界」时打开（失败则退回只有内存尾部）。
+  const auto prepare_spill_dir = [&]() -> void {
+    for (std::size_t i = 1; i <= spill_dir.size(); ++i) {
+      if (i != spill_dir.size() && spill_dir[i] != '/') continue;
+      (void)::mkdir(spill_dir.substr(0, i).c_str(), 0700);
+    }
+  };
+  // 首次「本段读入 + 已有尾部」要超过上限时，把此刻内存里已有的尾部先写进新文件，
+  // 再把本段写进去；这样 spill 从第一个字节起就是完整输出（丢失的最早一段除外）。
+  const auto maybe_open_spill = [&](SpillSink* sink, const char* segment,
+                                   std::size_t n, const std::string& tailored,
+                                   const char* tag) -> void {
+    if (sink->ok() || tailored.size() + n <= kOutputCap) return;
+    if (!spill_dir_ready) { prepare_spill_dir(); spill_dir_ready = true; }
+    if (!sink->Open(spill_dir, tag)) return;
+    if (!tailored.empty()) sink->Write(tailored.data(), tailored.size());
+    (void)segment;
+  };
   const auto started = std::chrono::steady_clock::now();
   bool out_open = true;
   bool err_open = true;
+  std::size_t out_dropped = 0;  // 内存尾部丢掉的字节（>0 即发生截断）
+  std::size_t err_dropped = 0;
   bool exited = false;
   int status = 0;
   char buf[8192];
   while (out_open || err_open || !exited) {
+    // 只有输出真的大到会截断时才落盘：靠「本段读入 + 既有尾部」是否超过上限判断。
     if (out_open) {
       const ssize_t n = read(out_pipe[0], buf, sizeof(buf));
       if (n > 0) {
+        maybe_open_spill(&out_spill, buf, static_cast<std::size_t>(n), result.stdout_text, "stdout");
+        const std::size_t before = result.stdout_text.size();
         AppendCapped(&result.stdout_text, buf, static_cast<std::size_t>(n));
+        out_dropped += before + static_cast<std::size_t>(n) - result.stdout_text.size();
+        out_spill.Write(buf, static_cast<std::size_t>(n));
       } else if (n == 0) {
         out_open = false;
       }
@@ -673,7 +853,11 @@ ShellResult ShellTool::Run(const Json& args) {
     if (err_open) {
       const ssize_t n = read(err_pipe[0], buf, sizeof(buf));
       if (n > 0) {
+        maybe_open_spill(&err_spill, buf, static_cast<std::size_t>(n), result.stderr_text, "stderr");
+        const std::size_t before = result.stderr_text.size();
         AppendCapped(&result.stderr_text, buf, static_cast<std::size_t>(n));
+        err_dropped += before + static_cast<std::size_t>(n) - result.stderr_text.size();
+        err_spill.Write(buf, static_cast<std::size_t>(n));
       } else if (n == 0) {
         err_open = false;
       }
@@ -701,10 +885,15 @@ ShellResult ShellTool::Run(const Json& args) {
   for (int pass = 0; pass < 2; ++pass) {
     const int fd = pass == 0 ? out_pipe[0] : err_pipe[0];
     std::string* dst = pass == 0 ? &result.stdout_text : &result.stderr_text;
+    SpillSink* sink = pass == 0 ? &out_spill : &err_spill;
+    std::size_t* dropped = pass == 0 ? &out_dropped : &err_dropped;
     while (true) {
       const ssize_t n = read(fd, buf, sizeof(buf));
       if (n <= 0) break;
+      const std::size_t before = dst->size();
       AppendCapped(dst, buf, static_cast<std::size_t>(n));
+      *dropped += before + static_cast<std::size_t>(n) - dst->size();
+      sink->Write(buf, static_cast<std::size_t>(n));
     }
   }
   ::close(out_pipe[0]);
@@ -717,9 +906,18 @@ ShellResult ShellTool::Run(const Json& args) {
   } else {
     result.exit_code = -1;
   }
-  // 截断提示按剩余空间扣减，最终长度不超过 kOutputCap（见 ApplyTruncationNote）。
-  ApplyTruncationNote(&result.stdout_text);
-  ApplyTruncationNote(&result.stderr_text);
+  // ---- 截断收口（r5：默认 64,000 B/流，保留尾部，完整输出落盘）----
+  //
+  // 只有「内存尾部真的丢过字节、或 spill 侧丢过字节」才算截断；短输出在这里
+  // 一个字节都不改（1.9.27 的零填充回归正是按长度判导致的，这里改判「丢过字节」）。
+  if (out_dropped > 0 || out_spill.truncated()) {
+    result.stdout_spill_path = out_spill.ok() ? out_spill.path() : std::string();
+    ApplyTruncationNote(&result.stdout_text, result.stdout_spill_path);
+  }
+  if (err_dropped > 0 || err_spill.truncated()) {
+    result.stderr_spill_path = err_spill.ok() ? err_spill.path() : std::string();
+    ApplyTruncationNote(&result.stderr_text, result.stderr_spill_path);
+  }
   return result;
 }
 

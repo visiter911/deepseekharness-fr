@@ -207,6 +207,13 @@ Future<_FakeClient> _pump(
   return fake;
 }
 
+/// 配对码输入框（hint 是它唯一的稳定标识）。
+Finder _pairCodeField() => find.byWidgetPredicate(
+  (Widget w) =>
+      w is TextField &&
+      (w.decoration?.hintText ?? '') == '电脑上显示的 6 位配对码',
+);
+
 void main() {
   testWidgets('六个桥接字段都渲染（标题 + schema 描述/兜底描述）', (
     WidgetTester tester,
@@ -215,7 +222,9 @@ void main() {
       'bridge/status': _status(connected: false, paired: false),
     });
 
-    expect(find.byType(TextField), findsNWidgets(6));
+    // 6 个桥接字段 + 1 个「一次性 6 位配对码」输入框（1.9.21 审计：配对必须带码）。
+    expect(find.byType(TextField), findsNWidgets(7));
+    expect(_pairCodeField(), findsOneWidget);
 
     final String text = _texts(tester);
     for (final String title in <String>[
@@ -445,12 +454,16 @@ void main() {
       },
     );
 
+    await tester.enterText(_pairCodeField(), '123456');
     await tester.tap(
       find.byKey(const ValueKey<String>('bridge-pair-button')),
     );
     await _settle(tester);
 
     expect(fake.countOf('bridge/pair'), 1);
+    final (String, Map<String, dynamic>) pairCall =
+        fake.calls.firstWhere((c) => c.$1 == 'bridge/pair');
+    expect(pairCall.$2['code'], '123456');
     // SnackBar 里是真实 deviceId，不是「配对成功」这种空话。
     expect(_texts(tester).contains('phone-abc'), isTrue);
     // 票必须摊到用户能看见的地方：ticket 输入框（第 4 个字段，索引 3）。
@@ -475,6 +488,7 @@ void main() {
       },
     });
 
+    await tester.enterText(_pairCodeField(), '123456');
     await tester.tap(
       find.byKey(const ValueKey<String>('bridge-pair-button')),
     );
@@ -681,5 +695,20 @@ void main() {
     expect(_texts(tester).contains('已清除设备身份'), isTrue);
     // 身份没了，界面上那张票必须一起消失。
     expect(_fieldValue(tester, 3), isEmpty);
+  });
+
+  testWidgets('no pairing code: bridge/pair is never called', (
+    WidgetTester tester,
+  ) async {
+    final _FakeClient fake = await _pump(tester, responses: <String, Map<String, dynamic>>{
+      'bridge/status': _status(connected: false, paired: false),
+      'bridge/pair': <String, dynamic>{'ok': true, 'deviceId': 'phone-x', 'ticket': 'tk'},
+    });
+
+    await tester.tap(find.byKey(const ValueKey<String>('bridge-pair-button')));
+    await _settle(tester);
+
+    expect(fake.countOf('bridge/pair'), 0);
+    expect(_texts(tester).contains('6 位配对码'), isTrue);
   });
 }

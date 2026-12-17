@@ -28,7 +28,31 @@ struct ShellResult {
   bool timed_out = false;
   /// 启动层面的失败原因；kOk 表示命令确实跑起来了（退出码非零不算失败）。
   Status status;
+  /// 输出被截断时写出的完整输出文件（POSIX；没有截断或落盘失败时为空）。
+  /// 文本里已经带了 `[output truncated; full output: <path>]` 形状的提示。
+  std::string stdout_spill_path;
+  /// stderr 侧的同类落盘文件。
+  std::string stderr_spill_path;
 };
+
+
+#if !defined(_WIN32)
+/// POSIX spill 自测的面（测试专用；产品路径不调用）。
+namespace spill_test {
+/// 一次自测的观测值。
+struct Result {
+  bool opened = false;
+  std::size_t stored = 0;
+  std::size_t dropped = 0;
+  /// 文件末尾 16 字节（用来证明保留的是尾部）。
+  std::string tail;
+};
+/// 用 @p max_bytes 的窗口上限依次写入 @p chunks，返回观测值。
+/// @param dir 写文件的目录（需已存在）。
+Result Run(const std::string& dir, std::size_t max_bytes,
+           const std::vector<std::string>& chunks);
+}  // namespace spill_test
+#endif
 
 /// 命令执行工具。args = {command, cwd?, timeout_ms?}。
 /// Run() 不抛异常、可并发调用（每次调用各自持有管道与 Job Object）。
@@ -36,6 +60,8 @@ class ShellTool final {
  public:
   /// 执行一条命令。
   /// @param args 必须含非空 command；cwd 缺省沿用父进程目录；timeout_ms 缺省 120000，上限 600000。
+  ///        可选 spill_dir：截断时的完整输出落盘目录（缺省 "<home>/shell-spill"，
+  ///        再缺省 $TMPDIR 下 shell-spill）。
   /// @returns 进程输出与退出码；参数非法/平台不支持/CreateProcess 失败时 status 非 kOk。
   ShellResult Run(const Json& args);
 

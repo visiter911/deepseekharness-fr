@@ -45,11 +45,26 @@ decay), and a `deviceId` that already exists is refused with `409 already-paired
 pairing is insert-only, so a host cannot overwrite a paired device's public key, and
 a revoked device cannot be resurrected by pairing again. Revocation is permanent.
 
-A short code shown on the desktop is **not** implemented: the wire protocol
-([`LAN-BRIDGE-WIRE.md`](../notes/LAN-BRIDGE-WIRE.md) §1) has no code field and the
-phone side does not present one, so a code today would be checked against nothing.
-`PairingGate.openWindow` already accepts an optional code and `admit` verifies it,
-so adding the field on both ends later is a wire change, not a redesign.
+### One-time six-digit code (code review 1.9.21 high #2, closed end to end)
+
+Every open window mints **one** six-digit code (`createPairingCode`, 000000-999999,
+leading zeros kept) and `POST /bridge/pair` must carry it as `code`:
+
+| Property | Where | How |
+|---|---|---|
+| Shown on the desktop | `lanBridgePairing.currentCode()`; also logged as `code XXXXXX` when the window opens | `index.js` `announce()` |
+| Expires with the window | `PairingGate.currentCode()` returns nothing once `isOpen()` is false | `pairing.js` |
+| Single use | the first successful pairing calls `closeWindow()`, so a replayed code finds the window shut | `recordSuccess` |
+| Guessing throttled | wrong/missing code answers `429 pairing-code-invalid` and charges the source address | `admit` |
+
+The phone types the code in Settings → 桥接 → 配对 (cell `bridge-pair-code`), and the
+kernel sends it as the `code` field of `bridge/pair`. `openWindow({ code })` still
+accepts an explicit override for tests or an out-of-band token.
+
+Residual limitation: the window itself is still opened by the desktop operator (config
+`pairingEnabled` at boot, or the `lanBridgePairing` service), and whoever can read the
+desktop log sees the code — the code proves possession of a desktop-shown secret, not
+a per-device approval dialog.
 
 ## Policy
 
@@ -121,7 +136,7 @@ node tools/run-tests.mjs
 | `s1-bridge-e2e` | Real TLS listener: pair → sign → ticket → forward → refuse → revoke |
 | `s1-mux-e2e` | Real TLS listener: `wss` mux with a ticket → 3 items + end, `open-failed` for a refused endpoint, 401 handshake, cancel and disconnect both stop the upstream iterators |
 | `s2-apply` | The plugin's own `apply` beside a live GUI listener: routes land on the isolated instance and the GUI port exposes none of them |
-| `s2-host-simulation` | A real Cordis host with stubbed gateway/persistence: pair → auth → rpc → mux → import, all four routes end to end |
+| `s2-host-simulation` | A real Cordis host with stubbed gateway/persistence: wrong code refused → code from the live window pairs → auth → rpc → mux → import |
 | `s3-convert` | A real 12-event phone capture converts into a balanced v4 draft |
 | `s3-import` | The import sequence — create → append → flush → close — against a contract-enforcing stub |
 
@@ -152,7 +167,7 @@ desktop store.
   items into the conversation.
 - The phone UI has no "move to desktop" entry yet; `POST /bridge/import` is reachable
   only from the kernel/probe side.
-- Pairing has no local human confirmation step; `pairingEnabled` is the only gate.
+- Pairing is gated by a desktop-shown one-time six-digit code **and** a deliberate window; there is no per-device confirmation dialog. The operator still opens the window (`pairingEnabled` at boot or the `lanBridgePairing` service), and anyone reading the desktop log can read the code.
 - No mDNS discovery: the device is configured with an explicit address.
 - Reverse import (desktop → phone) is not implemented; a v4 log carries request
   bodies and replay state the phone kernel does not model, so a reverse converter

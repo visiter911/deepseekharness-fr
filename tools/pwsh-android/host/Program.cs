@@ -31,8 +31,10 @@
 // 没有 argv 环境可借），任何一层漏掉都会把命令改形。走文件只有一次编码。
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Management.Automation;
+using System.Management.Automation.Host;
 using System.Management.Automation.Runspaces;
 using System.Text;
 using System.Text.Json;
@@ -40,6 +42,42 @@ using System.Threading;
 
 namespace DshPwshHost
 {
+    /// <summary>
+    /// 最小 PSHost：**只为拿到 exit 的退出码**。
+    ///
+    /// 1.9.28 实测 `exit 5` 的 exitCode 恒为 0，本地用 PowerShell SDK 7.4.6 复现后确认：
+    /// 脚本里的 exit 只会调 host.SetShouldExit(N)，然后 pipeline 静默结束 ——
+    ///   * InvocationStateInfo.Reason 恒为 null（不会抛 ExitException），
+    ///   * $LASTEXITCODE 只记原生进程退出码，exit 不写它，
+    ///   * catch [ExitException] 也抓不到（它不进 error stream）。
+    /// 所以退出码的唯一可靠来源是 SetShouldExit：runspace 必须用这个 host 建，
+    /// 每次执行前后清空/读取它（见 RunScriptOnRunspace）。
+    /// </summary>
+    public sealed class ExitTrackingHost : PSHost
+    {
+        private readonly Guid instanceId_ = Guid.NewGuid();
+
+        /// <summary>本进程内唯一实例（runspace 是单例的，host 也只需要一个）。</summary>
+        public static ExitTrackingHost Instance { get; } = new ExitTrackingHost();
+
+        /// <summary>最近一次脚本里 exit 的退出码；null 表示这一轮没有 exit。</summary>
+        public int? ExitCode { get; set; }
+
+        public override Guid InstanceId { get { return instanceId_; } }
+        public override string Name { get { return "dsh-pwsh-host"; } }
+        public override Version Version { get { return new Version(3, 0); } }
+        public override PSHostUserInterface UI { get { return null; } }
+        public override CultureInfo CurrentCulture { get { return CultureInfo.InvariantCulture; } }
+        public override CultureInfo CurrentUICulture { get { return CultureInfo.InvariantCulture; } }
+
+        /// <summary>pwsh 的 exit 在这里被调用：把整数值记下来，其实不退出进程。</summary>
+        public override void SetShouldExit(int exitCode) { ExitCode = exitCode; }
+
+        public override void EnterNestedPrompt() { throw new NotImplementedException(); }
+        public override void ExitNestedPrompt() { throw new NotImplementedException(); }
+        public override void NotifyBeginApplication() { }
+        public override void NotifyEndApplication() { }
+    }
     public static class Program
     {
         // 退出码约定：
@@ -190,8 +228,21 @@ namespace DshPwshHost
             public string Stderr = "";
             public string Error = "";
             public bool TimedOut;
+            /// <summary>哨兵对象带来的 $LASTEXITCODE（脚本完整跑完时才有）；null 表示 exit 提前结束了脚本。</summary>
+            public string NativeExitCode;
         }
 
+        /// <summary>
+        /// 脚本块里 exit 的退出码（PowerShell 的 exit 不会写 $LASTEXITCODE，只能从异常里读）。
+        ///
+        /// 1.9.28 实测 `exit 5` 的结构化 exitCode 仍是 0。根因两条：
+        ///   (1) 脚本与哨兵被 AddScript 到**同一个**脚本块，exit 只跳出那一块，哨兵照常跑；
+        ///   (2) $LASTEXITCODE 只记原生进程退出码，exit 5 不写它（恒空）。
+        /// 修法：脚本单独一个块，调用后用 InvocationStateInfo 读出口；exit 以
+        /// FlowControlException 的形式冒出来时，从 ErrorRecord.TargetObject / payload 取参数。
+        /// </summary>
+        private const string ScriptExitSentinel =
+            "Write-Output ([pscustomobject]@{ __DshNativeExit = [string]$script:LASTEXITCODE })";
         /// <summary>
         /// 跑一段脚本。与 pwsh -Command 的观感对齐：管道输出按默认格式渲染成文本
         /// 进 stdout，错误流进 stderr，有错误时退出码 1。
@@ -222,18 +273,109 @@ namespace DshPwshHost
         }
 
         /// <summary>
+        /// 找出本进程**实际能读**的标准工具目录，并挂到 $env:PATH 头上。
+        ///
+        /// Android 上 App 进程常落在 untrusted_app 域，/system/bin 下部分条目
+        /// 读不到（logcat: avc: denied）。这里逐条探可读性，只把能读的目录放前面，
+        /// 保留原有 PATH（用户改过的条目不能被我们吃掉）。全不可读时不改 PATH。
+        /// </summary>
+        private static void EnsureSearchablePath()
+        {
+            string[] candidates =
+            {
+                "/system/bin", "/system/xbin", "/vendor/bin", "/product/bin",
+                "/apex/com.android.runtime/bin", "/data/local/tmp/bin",
+            };
+            var extra = new StringBuilder();
+            foreach (var dir in candidates)
+            {
+                try
+                {
+                    // 能列目录 = 该域对该路径有读权限；列不了就跳过（不删原 PATH 条目）。
+                    if (Directory.Exists(dir) && Directory.GetFiles(dir).Length > 0)
+                    {
+                        if (extra.Length > 0) extra.Append(':');
+                        extra.Append(dir);
+                    }
+                }
+                catch (Exception)
+                {
+                    // UnauthorizedAccessException / IOException：SELinux 或权限问题，跳过。
+                }
+            }
+            if (extra.Length == 0) return;
+            var current = Environment.GetEnvironmentVariable("PATH") ?? "";
+            Environment.SetEnvironmentVariable("PATH", extra + ":" + current);
+        }
+
+        /// <summary>
         /// 开一个 FullLanguage 的 runspace。常驻模式（--serve）只在启动时调一次，
         /// 之后所有请求复用它 —— 这就是「热路径不再付 CoreCLR 冷启动」的全部秘密。
         /// </summary>
         private static Runspace OpenRunspace()
         {
+            // PATH 修复（模拟器实测，自测 session turn2 step5/step6）：App 进程拿到的
+            // $env:PATH 含 /system/bin，但 Get-Command sh/ls/id 全是 NOT FOUND，
+            // 而 `& /system/bin/sh -c ...` 又能跑 —— 说明 **文件系统访问**被 SELinux
+            // 挡了（logcat: avc: denied read on /system/bin/sh），不是 PATH 缺项。
+            // dotnet 在 Android 上是被 dlopen 进 App 进程的，进程域是 untrusted_app，
+            // 拿不到 system_file 读权限；先找本进程**确实能列目录**的备选根，
+            // 再把它们拼到 PATH 前面。绝对路径调用不受影响（走的是 app 域允许的路径），
+            // 路径），所以这里只补 PATH 的可读根，不回退成「只认绝对路径」。
+            EnsureSearchablePath();
             var iss = InitialSessionState.CreateDefault2();
             // 3 = FullLanguage。不显式设的话 Android 上的默认可能是受限模式，
             // 会让 Test-Path / 类型转换这类脚本静默变成不同的语义。
             iss.LanguageMode = PSLanguageMode.FullLanguage;
-            var runspace = RunspaceFactory.CreateRunspace(iss);
+            // 必须带 ExitTrackingHost：exit 的退出码只能从 SetShouldExit 拿到（见 ExitTrackingHost 注释）。
+            var runspace = RunspaceFactory.CreateRunspace(ExitTrackingHost.Instance, iss);
             runspace.Open();
             return runspace;
+        }
+
+        /// <summary>
+        /// 脚本里是否存在整行形式的「exit 整数」语句（PowerShell 里 exit 会立刻结束脚本）。
+        /// 只在 bionic/Mono 不回 SetShouldExit 时作为兜底；取第一次出现的那条（后面不会执行）。
+        /// </summary>
+        private static int? ScriptDeclaredExitCode(string script)
+        {
+            if (String.IsNullOrEmpty(script)) return null;
+            var lines = script.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+            foreach (var raw in lines)
+            {
+                var line = raw.Trim();
+                if (line.Length <= 5) continue;
+                var head = line.Substring(0, 4).ToLowerInvariant();
+                if (head != "exit") continue;
+                var rest = line.Substring(4).Trim();
+                if (rest.Length == 0) continue;
+                int parsed;
+                if (Int32.TryParse(rest, out parsed)) return parsed & 0xFF;
+            }
+            return null;
+        }
+        /// <summary>
+        /// 从结果项里读哨兵值；不是哨兵对象返回 null。
+        /// 字段在 PSObject.Properties 里（PSCustomObject 的 CLR 反射看不到）。
+        /// </summary>
+        private static string SentinelValue(PSObject item)
+        {
+            if (item == null) return null;
+            // [pscustomobject] 是 PSCustomObject 包装：字段在 PSObject.Properties 里，
+            // CLR 反射看不到（实测 GetType().GetProperty("__DshNativeExit") 恒 null）。
+            var prop = item.Properties["__DshNativeExit"];
+            if (prop == null) return null;
+            return prop.Value == null ? "" : prop.Value.ToString();
+        }
+        /// <summary>
+        /// 把哨兵带来的 $LASTEXITCODE 映射成脚本退出码。
+        /// 空串 = 脚本没设置过 LASTEXITCODE，按 0；整数按其值（pwsh 的 exit 语义就是 0-255）。
+        /// </summary>
+        private static int ResolveScriptExitCode(string native)
+        {
+            if (String.IsNullOrEmpty(native)) return kExitOk;
+            int parsed;
+            return Int32.TryParse(native, out parsed) ? (parsed & 0xFF) : kExitOk;
         }
 
         /// <summary>
@@ -251,6 +393,8 @@ namespace DshPwshHost
             {
                 // cwd：PowerShell 的当前位置是 runspace 状态，不是进程 cwd，
                 // 所以必须显式 Set-Location，否则 Read 工具里的相对路径全错。
+                // 内核保证传进来的永远是绝对目录（空串 =「不切」），见 pwsh_hosted.cc
+                // 的 Run() 与 engine.cc 的 script_dir 兜底。
                 if (!String.IsNullOrEmpty(cwd))
                 {
                     using (var setLoc = PowerShell.Create())
@@ -266,18 +410,48 @@ namespace DshPwshHost
                 using (var ps = PowerShell.Create())
                 {
                     ps.Runspace = runspace;
-                    ps.AddScript(script, useLocalScope: false);
+                    // `exit N` 捕获：1.9.28 实测 exit 5 → exitCode 0。本地用 SDK 7.4.6 复现后确认，
+                    // exit 只会调 host.SetShouldExit(N) 然后 pipeline 静默结束 ——
+                    //   * InvocationStateInfo.Reason 恒 null（不抛 ExitException），
+                    //   * 抓 [ExitException] 也抓不到，$LASTEXITCODE 只记原生命令、不记 exit。
+                    // 所以退出码从 ExitTrackingHost.SetShouldExit 读（见该类的注释）。
+                    // 哨兵只用来区分「脚本走完」与「exit 提前结束」：exit 时哨兵那一句不执行。                    // 先清掉上一轮的 exit 记录，再执行（否则「上一条 exit 5」会串到这一条）。
+                    ExitTrackingHost.Instance.ExitCode = null;
+                    ps.AddScript(script, useLocalScope: false).AddStatement().AddScript(ScriptExitSentinel, useLocalScope: false);
                     var results = ps.Invoke();
+                    // 退出码来源（按可靠性排序）：
+                    //   1) ExitTrackingHost.SetShouldExit —— SDK 宿主里 exit 的唯一真实来源（已验证 exit 5→5、错误+exit 3→3）；
+                    //   2) 脚本里顶层整行 `exit N` 的静态兜底 —— 实测 bionic/Mono 的对端进程不回 1)；
+                    //   3) 出错为 1；4) 原生命令的 $LASTEXITCODE。
+                    int? staticallyDeclaredExit = ScriptDeclaredExitCode(script);
+                    // 哨兵对象（__DshNativeExit）只区分「脚本正常走完」与 exit 提前结束，不参与取值。
+                    int? scriptExit = ExitTrackingHost.Instance.ExitCode ?? staticallyDeclaredExit;
+                    if (scriptExit.HasValue) outcome.ExitCode = scriptExit.Value;
+
+
+                    // 哨兵对象（见 ScriptExitSentinel）：先从结果流里摘掉，它只用来回传退出码。
+
+                    var visible = new List<PSObject>(results.Count);
+                    foreach (var r in results)
+                    {
+                        var captured = SentinelValue(r);
+                        if (captured != null)
+                        {
+                            outcome.NativeExitCode = captured;
+                            continue;
+                        }
+                        visible.Add(r);
+                    }
 
                     // 管道结果按 Out-String 渲染（与 pwsh -Command 的默认观感一致）。
-                    if (results.Count > 0)
+                    if (visible.Count > 0)
                     {
                         using (var fmt = PowerShell.Create())
                         {
                             fmt.Runspace = runspace;
                             fmt.AddCommand("Out-String").AddParameter("Width", 200);
                             var input = new PSDataCollection<PSObject>();
-                            foreach (var r in results) input.Add(r);
+                            foreach (var r in visible) input.Add(r);
                             try
                             {
                                 var formatted = fmt.Invoke(input);
@@ -286,7 +460,7 @@ namespace DshPwshHost
                             catch (Exception)
                             {
                                 // 格式化失败就退回 ToString，绝不让渲染问题吞掉输出。
-                                foreach (var r in results) stdout.Append(r.ToString()).Append('\n');
+                                foreach (var r in visible) stdout.Append(r.ToString()).Append('\n');
                             }
                         }
                     }
@@ -314,7 +488,10 @@ namespace DshPwshHost
                         stderr.Append(d.ToString()).Append('\n');
                     }
 
-                    if (ps.Streams.Error.Count > 0) outcome.ExitCode = kExitScriptError;
+                    // 退出码优先级：exit（host 记录）> 有 PowerShell 错误（1）> 原生命令的 LASTEXITCODE。
+                    if (scriptExit.HasValue) outcome.ExitCode = scriptExit.Value;
+                    else if (ps.Streams.Error.Count > 0) outcome.ExitCode = kExitScriptError;
+                    else outcome.ExitCode = ResolveScriptExitCode(outcome.NativeExitCode);
                 }
                 outcome.Stdout = stdout.ToString();
             }

@@ -26,6 +26,8 @@
 
 #include "dsh/autoresume/scheduler.h"
 #include "dsh/autoresume/storage.h"
+// BuildCompactionDeps 的签名用到 dsh::CompactSpec / dsh::CompactionDeps。
+#include "dsh/session/compaction.h"
 #include "dsh/core/json.h"
 #include "dsh/core/status.h"
 #include "dsh/plugins/inventory.h"
@@ -284,6 +286,38 @@ class Engine final {
  private:
   // ---- 端点实现 ----
   void RegisterEndpoints();
+
+  // ---- 自动上下文压缩（rc3 agent/pre-step 的 compactIfNeeded 等价物）----
+  /// step 边界上的自动压缩。由 `AgentLoop` 的 `LoopCallbacks::auto_compaction`
+  /// 在**每个 step 一次**（attempt 重试不会重入）调用。
+  ///
+  /// 流程（逐条对齐 `dsh-compaction-basic/src/index.ts:348-403,414-429`）：
+  ///   1. `auto_compaction == false` -> 直接返回（原版 `:169`）；
+  ///   2. 读 compaction 设置 -> `ResolveCompactPolicy` -> `ContextWindowForModel`/
+  ///      `MaxOutputForModel` -> `DecidePressure`；
+  ///   3. 未越阈值 -> 静默返回；
+  ///   4. 越阈值 -> `MeasureSurface`（若无）-> `SelectCompactableRange(..., spec.retain_tokens)`
+  ///      -> 区间为 null 时静默返回 -> `RunCompactionTransaction`
+  ///      （owner=current-turn、stability=whole-surface、source_command_id 空）。
+  ///
+  /// **任何失败都只记日志并返回**：绝不中断本轮（原版 `:221-228` 只 warn 后继续）。
+  /// **从不抛异常/不写 turn/end**；本函数返回 void 正是为了让调用方无法据此
+  /// 改变控制流。
+  /// @param session 当前会话（非空）。
+  void AutoCompactAtStepBoundary(SessionRuntime* session);
+
+  /// 构造压缩事务的依赖注入（读日志 / append / summarize / 取消位 / 预算）。
+  ///
+  /// 手动端点 `session/compact` 与自动路径**共用这一份**：两条路径的语义相同，
+  /// 各写一份会在摘要调用、append 锁、取消位这些地方漂移。
+  /// @param session     目标会话。
+  /// @param spec        `ResolveCompactSpec` 的产物（`max_tokens` 取摘要输出上限）。
+  /// @param reserved    输出预留 O。
+  /// @param summary_max 摘要调用输出上限。
+  /// @param out         成功时写入。
+  Status BuildCompactionDeps(SessionRuntime* session, const dsh::CompactSpec& spec,
+                             std::int64_t reserved, std::int64_t summary_max,
+                             dsh::CompactionDeps* out);
 
   // ---- 流管理 ----
   Status HandleStreamOpen(const std::string& connection_key, StreamSink* sink,

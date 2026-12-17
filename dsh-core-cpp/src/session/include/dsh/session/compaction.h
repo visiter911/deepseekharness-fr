@@ -176,6 +176,52 @@ Status ResolveCompactSpec(const CompactPolicy& policy, std::int64_t context_wind
                           std::int64_t reserved_completion_tokens,
                           const std::string& target_key, CompactSpec* out);
 
+// ------------------------------------------------------- 自动压缩判定（pre-step）
+
+/// 一次 pre-step 压力判定的结论（原版 compactIfNeeded('pressure') 的前半段）。
+struct PressureDecision {
+  /// 是否越过阈值、应当触发自动压缩。
+  bool should_compact = false;
+   /// 本次判定用的预算（`ResolveCompactSpec` 展开后原样带回，调用方据此选保留区）。
+  CompactSpec spec;
+  /// 实测请求压力（`TokenMeasurement::total_tokens`）。
+  double measured_tokens = 0;
+};
+
+/// 按 rc3 `agent/pre-step` 语义判定本次 step 是否需要自动压缩。
+///
+/// 原版 `dsh-compaction-basic/src/index.ts:369-374`：
+///   ```
+///   const spec = resolveCompactSpec(policy, info.context.contextWindow, reservedCompletionTokens(header, info.defaultMaxTokens))
+///   if (measurement.totalTokens < spec.thresholdTokens) return null   // 不压
+///   ```
+/// 即：**严格小于 threshold 才跳过**；等于或超过就要压。
+///
+/// 判定本身**只读**：不写事件、不改 surface，调用方拿到 `should_compact` 后再自行跑
+/// `SelectCompactableRange` + `RunCompactionTransaction`。
+///
+/// 与手动路径的关系：手动压缩无视阈值（原版 index.ts:334-340 的 `context-overflow`
+/// 同样绕过），所以这个函数**只用于自动路径**；手动仍直接调 `SelectCompactableRange`。
+///
+/// @param policy                     已校验的策略（`ResolveCompactPolicy` 的产物）。
+/// @param context_window             目标路由模型的上下文窗口（正整数；<=0 视为「无容量」，
+///                                   按原版 `TargetPressureConfigError` 语义返回错误）。
+/// @param reserved_completion_tokens 本次请求预留的输出 token（O）。
+/// @param target_key                 "provider/model"，只用于错误文本（原版 targetKey）。
+/// @param measurement                `MeasureSurface` 的产物。
+/// @param out                        成功时写入判定结论。
+Status DecidePressure(const CompactPolicy& policy, std::int64_t context_window,
+                      std::int64_t reserved_completion_tokens,
+                      const std::string& target_key,
+                      const TokenMeasurement& measurement, PressureDecision* out);
+
+/// 便捷判据：只回答「要不要压」，不返回预算。
+/// @returns `DecidePressure` 成功且 `should_compact` 为真时返回 true；失败按 `ok=false`。
+Status ShouldCompact(const CompactPolicy& policy, std::int64_t context_window,
+                     std::int64_t reserved_completion_tokens,
+                     const std::string& target_key,
+                     const TokenMeasurement& measurement, bool* should_compact);
+
 // ---------------------------------------------------------------- 选段（region.ts）
 
 /// 一个「当前 surface 位置区间」（原版 SurfaceSelection）。

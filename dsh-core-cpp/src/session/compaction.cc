@@ -664,6 +664,43 @@ Status BuildToolPairingCuts(const std::vector<Json>& events,
   return Status();
 }
 
+// ------------------------------------------------------- 自动压缩判定（pre-step）
+
+Status DecidePressure(const CompactPolicy& policy, std::int64_t context_window,
+                      std::int64_t reserved_completion_tokens,
+                      const std::string& target_key,
+                      const TokenMeasurement& measurement, PressureDecision* out) {
+  if (out == nullptr) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "DecidePressure: out is null");
+  }
+  *out = PressureDecision();
+  CompactSpec spec;
+  // 预算展开复用 ResolveCompactSpec，错误文本与约束（含 retain < threshold）全在那一份里。
+  const Status resolved = ResolveCompactSpec(policy, context_window, reserved_completion_tokens,
+                                            target_key, &spec);
+  if (!resolved) return resolved;
+  out->spec = spec;
+  out->measured_tokens = measurement.total_tokens;
+  // 原版 index.ts:374 `if (measurement.totalTokens < spec.thresholdTokens) return null`：
+  // **严格小于**才跳过；等于阈值就算越过（避免恰好卡在阈值上永远不压）。
+  out->should_compact = !(measurement.total_tokens < static_cast<double>(spec.threshold_tokens));
+  return Status();
+}
+
+Status ShouldCompact(const CompactPolicy& policy, std::int64_t context_window,
+                     std::int64_t reserved_completion_tokens,
+                     const std::string& target_key,
+                     const TokenMeasurement& measurement, bool* should_compact) {
+  if (should_compact == nullptr) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "ShouldCompact: should_compact is null");
+  }
+  PressureDecision decision;
+  const Status st = DecidePressure(policy, context_window, reserved_completion_tokens,
+                                   target_key, measurement, &decision);
+  if (!st) return st;
+  *should_compact = decision.should_compact;
+  return Status();
+}
 namespace {
 
 /// 在 nodes 里定位 seq；找不到返回 nodes.size()。

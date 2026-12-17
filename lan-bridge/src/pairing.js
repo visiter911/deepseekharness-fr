@@ -1,24 +1,43 @@
 /**
- * Pairing admission control: the deliberate-open window and per-IP throttling.
+ * Pairing admission control: the deliberate-open window, the one-time code, and
+ * per-IP throttling.
  *
  * Why this exists (code review 1.9.21, high #2): '/bridge/pair' used to accept any
  * LAN host that could generate an ed25519 key. A paired device then reaches the
  * default-allow Remote surface ('fs/readFile', 'session/prompt', 'commands/execute',
  * '/bridge/import'). Nothing in that flow made a human on the desktop agree.
  *
- * The wire protocol has no pairing-code field (notes/LAN-BRIDGE-WIRE.md section 1),
- * and the phone side ('BridgePair' in the kernel) neither shows nor accepts one, so
- * a code/PIN cannot be closed end-to-end today. The safest default that *is* closed:
- * pairing stays shut unless a human opens a short window, and even then the desktop
- * accepts only a bounded number of attempts per source address. Adding the code on
- * top later needs a wire change on both ends; this module already keeps the seam
- * ('openWindow' takes an optional code that 'admit' checks).
+ * Now every open window also carries a one-time six-digit code, shown on the
+ * desktop, that the device must echo in the pair body ('code'). The code is
+ * single use: the first successful pairing closes the window, so a code observed
+ * on the desktop cannot enrol a second host. Failures (wrong code, malformed
+ * body, bad key, re-pair of a known id) are charged per source address, so
+ * guessing the code inside a <= 5 minute window costs 5 attempts.
+ *
+ * The phone sends the code through its own UI (Settings -> Bridge -> 'pairing
+ * code' field, kernel 'bridge/pair' args.code); nothing is trusted from the
+ * network beyond that echo.
  */
+
+import { randomInt as cryptoRandomInt } from 'node:crypto'
 
 import { upsertPeer } from './state.js'
 
+/** Default source of integers in [0, max): Node's crypto randomInt. */
+const randomIntFromCrypto = max => cryptoRandomInt(0, max)
+
 /** How long one deliberate-open window lasts, in milliseconds. */
 export const DEFAULT_PAIRING_WINDOW_MS = 5 * 60_000
+
+/**
+ * Digits in the one-time pairing code shown on the desktop.
+ *
+ * Six digits: a human types it once from a desktop screen onto a phone. The code
+ * only ever guards a short open window, and failures are charged per source
+ * address (see PairingGate), so six digits is enough entropy against guessing —
+ * 5 failures per address inside a <= 5 minute window.
+ */
+export const PAIRING_CODE_DIGITS = 6
 
 /** Failed attempts allowed from one source address inside a window. */
 export const DEFAULT_MAX_ATTEMPTS_PER_IP = 5
@@ -26,6 +45,38 @@ export const DEFAULT_MAX_ATTEMPTS_PER_IP = 5
 /** How long a source address stays throttled after it exhausts its attempts. */
 export const DEFAULT_ATTEMPT_DECAY_MS = 10 * 60_000
 
+
+/**
+ * Mint a one-time six-digit pairing code.
+ *
+ * @param randomInt - injectable integer source; defaults to crypto.randomInt below.
+ * @returns a string of exactly PAIRING_CODE_DIGITS decimal digits (leading zeros kept).
+ */
+export function createPairingCode(randomInt) {
+  const total = 10 ** PAIRING_CODE_DIGITS
+  const pick = randomInt ?? (max => randomIntFromCrypto(max))
+  let value = Number(pick(total))
+  if (!Number.isInteger(value) || value < 0) value = 0
+  value %= total
+  return String(value).padStart(PAIRING_CODE_DIGITS, '0')
+}
+
+/**
+ * Constant-time-ish comparison for equal-length digit codes.
+ *
+ * @param presented - what the device sent.
+ * @param expected - the window's code.
+ * @returns whether they match exactly.
+ */
+export function pairingCodeMatches(presented, expected) {
+  if (typeof presented !== 'string' || typeof expected !== 'string') return false
+  if (presented.length !== expected.length) return false
+  let diff = 0
+  for (let index = 0; index < expected.length; index += 1) {
+    diff |= presented.charCodeAt(index) ^ expected.charCodeAt(index)
+  }
+  return diff === 0
+}
 
 /**
  * Validate and admit one pairing attempt, without touching HTTP.
@@ -99,14 +150,15 @@ export class PairingGate {
    */
   constructor({ now = () => Date.now(), windowMs = DEFAULT_PAIRING_WINDOW_MS,
     maxAttemptsPerIp = DEFAULT_MAX_ATTEMPTS_PER_IP,
-    attemptDecayMs = DEFAULT_ATTEMPT_DECAY_MS } = {}) {
+    attemptDecayMs = DEFAULT_ATTEMPT_DECAY_MS, randomInt } = {}) {
     this.now = now
     this.windowMs = windowMs
     this.maxAttemptsPerIp = maxAttemptsPerIp
     this.attemptDecayMs = attemptDecayMs
+    this.randomInt = randomInt
     /** Absolute time the current window closes; 0 means no window. */
     this.openUntil = 0
-    /** Optional one-time code the window demands. */
+    /** The one-time code the open window demands; always set while open. */
     this.requiredCode = undefined
     /** Source address -> failure budget row. */
     this.attempts = new Map()
@@ -115,10 +167,13 @@ export class PairingGate {
   /**
    * Open a window during which pairing requests are considered deliberate.
    *
+   * Every window carries **one** freshly minted code, so the desktop surface can
+   * always show the current code and a device has exactly one secret to type.
+   *
    * @param options - the window to open.
    * @param options.durationMs - requested span, clamped to the ceiling.
-   * @param options.code - optional one-time code a device must echo. Reserved for
-   *   a future wire field; ignored when absent.
+   * @param options.code - override code (tests / an out-of-band token); when
+   *   absent a six-digit code is minted.
    * @returns when the window closes, in milliseconds.
    */
   openWindow({ durationMs = this.windowMs, code } = {}) {
@@ -126,8 +181,19 @@ export class PairingGate {
     // must not be reachable by passing a big number.
     const span = Math.min(Math.max(Number(durationMs) || 0, 0), this.windowMs)
     this.openUntil = this.now() + span
-    this.requiredCode = typeof code === 'string' && code.length > 0 ? code : undefined
+    const given = typeof code === 'string' && code.length > 0 ? code : undefined
+    this.requiredCode = span > 0 ? (given ?? createPairingCode(this.randomInt)) : undefined
     return this.openUntil
+  }
+
+  /**
+   * The code the current window demands, or undefined when no window is open.
+   *
+   * Expired windows report nothing: the code dies with the window.
+   * @returns the live code, for the desktop surface to display.
+   */
+  currentCode() {
+    return this.isOpen() ? this.requiredCode : undefined
   }
 
   /** Close an open window immediately. */
@@ -168,7 +234,9 @@ export class PairingGate {
     const row = this.attempts.get(ip)
     if (row !== undefined && this.now() < row.resetAt
       && row.count >= this.maxAttemptsPerIp) return 'pairing-limited'
-    if (this.requiredCode !== undefined && code !== this.requiredCode) {
+    // Every open window has a code, so a missing/incorrect echo is a failure and
+    // costs the address one attempt (guessing is throttled, not free).
+    if (!pairingCodeMatches(code, this.requiredCode)) {
       this.recordFailure(ip)
       return 'pairing-code-invalid'
     }
@@ -189,6 +257,8 @@ export class PairingGate {
    */
   recordSuccess(ip) {
     this.attempts.delete(ip)
+    // Single use: one successful pairing consumes the code by closing the window.
+    this.closeWindow()
   }
 
   /**

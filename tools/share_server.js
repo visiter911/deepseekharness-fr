@@ -79,9 +79,37 @@ const NOTES = {
     lines: ['上一轮构建，保留作回退'],
   },
 
+  'DSH-1.9.28-arm64-v8a.apk': {
+    title: 'DSH 1.9.28 · arm64-v8a',
+    tag: '推荐',
+    lines: [
+      '真机（绝大多数安卓手机/平板）用这个',
+      'shell 输出上限对齐原版：默认 64,000 字节/流（此前是 1 MiB），保留尾部；完整输出落 spill 文件（单流上限 64 MiB），被截断时在文本尾部给出 `[output truncated; full output: <路径>]`，模型可按路径读全文',
+      '设置页改为「先出页头、数据随后」的加载态，进入设置不再整页空白等待',
+      'pwsh 工具的 cwd 改为会话目录；输出按 [stderr] 分段，并附退出码文本（exit N；exit N 的捕获已改用 PSHost.SetShouldExit 修好，待真机验证）',
+      'llm provider 选择按优先级生效（不再被低优先级 provider 覆盖）',
+      '配对改为一次性 6 位配对码：桌面显示码、手机输入，内核透传校验结果',
+      '自动压缩在每一步的 pre-step 按阈值触发（阶段 2 已接线）；Android x64 端到端 probe 通过（compaction start/summary/end 成对、历史缩小、auto=false 不压）',
+      '本包内置的 pwsh 宿主已更新（VERSION 2DB68B2472A4-202612171710 / 376D1E7D9424-202612171711，运行时会重新解压），exit N 的修复随宿主生效——需安装本包后才可见',
+      '注意：自动压缩还未做溢出重试钩子；PATH 与 SIGABRT 两项已知问题未修',
+      'versionCode 2049',
+    ],
+  },
+  'DSH-1.9.28-x86_64.apk': {
+    title: 'DSH 1.9.28 · x86_64',
+    tag: '模拟器',
+    lines: [
+      '安卓模拟器 / x86 设备用这个',
+      '与 arm64 版功能完全相同，只是 ABI 不同',
+      '同样包含 shell 64,000 B/流 + spill、设置页加载态、pwsh cwd/退出码（exit N 已修，待真机验证）、provider 优先级、6 位配对码、自动压缩阶段 2',
+      '自动压缩 Android x64 端到端 probe 通过；溢出重试钩子未做',
+      '内置 pwsh 宿主已更新（VERSION 2DB68B2472A4-202612171710），重装后运行时重新解压才生效',
+      'versionCode 4049',
+    ],
+  },
   'DSH-1.9.27-arm64-v8a.apk': {
     title: 'DSH 1.9.27 · arm64-v8a',
-    tag: '推荐',
+    tag: '历史',
     lines: [
       '真机（绝大多数安卓手机/平板）用这个',
       '修 1.9.24+45～1.9.26+47 的 shell 截断回归：短命令输出不再被 NUL 补到每流约 1MiB（两流合计约 2MiB），此前会让下一轮请求报 context length exceeded',
@@ -92,7 +120,7 @@ const NOTES = {
   },
   'DSH-1.9.27-x86_64.apk': {
     title: 'DSH 1.9.27 · x86_64',
-    tag: '模拟器',
+    tag: '历史',
     lines: [
       '安卓模拟器 / x86 设备用这个',
       '与 arm64 版功能完全相同，只是 ABI 不同',

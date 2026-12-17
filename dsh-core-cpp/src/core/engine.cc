@@ -68,6 +68,7 @@
 #include "dsh/tools/fs_tools.h"
 #include "dsh/tools/image_gen.h"
 #include "dsh/tools/pwsh_hosted.h"
+#include "dsh/tools/pwsh_result_text.h"
 #include "dsh/tools/jobs_tool.h"
 #include "dsh/tools/shell.h"
 // web_search / web_fetch（原版 dsh-tool-web 的两个面向模型工具）。
@@ -2632,6 +2633,10 @@ LlmRuntime Engine::CurrentLlm() const {
   // 但 std::string 不是 trivially copyable，这里用一把专用的 mutable 互斥量，
   // 避免让整个 Engine 的 mu_ 变成 mutable（会削弱 constness 语义）。
   bool has_explicit = false;
+  // provider 段是否真正命中了一个存在的 provider（见下面 models 段）：
+  // 命中后，旧式 llm.user 不得再覆盖它的 base_url / api_key（1.9.26 自测的
+  // 「后写的 llm.user 又盖回去」回归）。
+  bool provider_active = false;
   std::string explicit_provider;
   {
     std::lock_guard<std::mutex> lock(model_mu_);
@@ -2682,6 +2687,7 @@ LlmRuntime Engine::CurrentLlm() const {
               protocol_from_provider = true;
             }
           }
+          provider_active = true;
           // 关闭思考的写法：provider 显式给过就用它（带 deepseek 这类兼容网关）。
           {
             const std::string fmt = item.get_string("thinking_format");
@@ -2699,7 +2705,9 @@ LlmRuntime Engine::CurrentLlm() const {
   if (user == nullptr) return finalize(out);
 
   const std::string base_url = user->get_string("base_url");
-  if (!base_url.empty()) out.base_url = base_url;
+  // provider 优先：models.default_provider 指向的 provider 一旦命中，
+  // 旧式 llm.user 的 base_url / api_key 就不再覆盖它（只填它没给的部分）。
+  if (!base_url.empty() && !provider_active) out.base_url = base_url;
   // 设置层的 model 只作默认；显式选择优先（上面已设）。
   const std::string model = user->get_string("model");
   if (!model.empty() && !has_explicit) out.model = model;
@@ -2712,7 +2720,7 @@ LlmRuntime Engine::CurrentLlm() const {
   }
   // api_key 是 secret：value 里已被脱敏，只能从 user 层读原始值。
   const std::string api_key = user->get_string("api_key");
-  if (!api_key.empty()) out.api_key = api_key;
+  if (!api_key.empty() && !provider_active) out.api_key = api_key;
   // 关闭思考的写法：provider 没给时看 llm 层（单网关老配置也能用）。
   if (out.thinking_format.empty()) {
     const std::string fmt = user->get_string("thinking_format");
@@ -5329,84 +5337,138 @@ JsonArray RebuildHistoryFromEvents(const std::vector<Json>& events,
 // 线程模型：HTTP 线程同步调用；摘要是一次秒级网络往返。**不能**持 mu_ 跨网络，
 // 所以每一步 append 各自取锁（与 RunPrompt 的 append_session_event 同款），
 // 读快照/选段在锁外。
-Status Engine::SessionCompact(const Json& args, Json* value, void* user) {
-  Engine* e = static_cast<Engine*>(user);
-  if (value == nullptr) {
-    return Status::Error(ErrorCode::kArgumentsInvalid, "session/compact requires an output value");
-  }
-  // args 形状：扁平 {sessionId, sourceCommandId?, maxMessages?}（见 endpoints.cc 注册）。
-  const std::string session_id = args.get_string("sessionId");
-  if (session_id.empty()) {
-    return Status::Error(ErrorCode::kArgumentsInvalid, "sessionId 不能为空");
-  }
-  const std::string source_command_id = args.get_string("sourceCommandId");
-  SessionRuntime* session = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(e->mu_);
-    session = e->FindSession(session_id);
-    if (session == nullptr) {
-      return Status::Error(ErrorCode::kSessionNotFound, "no such session: " + session_id);
-    }
-    // 原版手动压缩要求 agent 空闲（runMaintenance 在活跃时直接抛 busy，
-    // dsh-compaction-basic/src/index.ts:452-458）。本内核唯一的「在跑」信号是
-    // event folder 的 running()（turn/start 置真、turn/end 置假）。
-    if (session->folder.running()) {
-      Json out(JsonObject{});
-      out["compactError"] = Json(std::string("busy"));
-      out["message"] = Json(std::string(
-          "Compaction is unavailable because this process has an active compaction, "
-          "or the agent is not idle."));
-      *value = std::move(out);
-      return Status();
-    }
-  }
-  // ---- 策略与预算 ----
-  // 设置层 compaction namespace -> 原版 CompactionPolicy -> 具体预算。
-  // 手动路径原版**不看阈值**（compactNow 直接 selectCompactableRange(...,0)，
-  // dsh-compaction-basic/src/index.ts:418-423），这里解析 spec 有两个真实用途：
-  //   1) 校验配置：坏配置必须当场报错（HeadroomTooBig/retain>=threshold），
-  //      而不是产出一次莫名其妙的空压缩；
-  //   2) 取摘要调用的输出上限（原版 config.maxTokens，缺省 = headroomTokens）。
-  const LlmRuntime llm = e->CurrentLlm();
-  if (llm.base_url.empty() || llm.model.empty()) {
-    return Status::Error(ErrorCode::kArgumentsInvalid,
-                         "还没有配置模型网关：请到 设置 → 模型 里填一个服务商和 API 密钥");
-  }
+void Engine::AutoCompactAtStepBoundary(SessionRuntime* session) {
+  if (session == nullptr) return;
+  // ---- 1. 开关：auto_compaction=false 一律不触发（原版 index.ts:169）----
   dsh::CompactPolicy policy;
   {
     Json policy_json(JsonObject{});
-    if (e->settings_ != nullptr) {
-      const settings::NamespaceView* view = e->settings_->Find("compaction");
+    if (settings_ != nullptr) {
+      const settings::NamespaceView* view = settings_->Find("compaction");
       if (view != nullptr) policy_json = view->has_user ? view->user : view->value;
     }
     const Status parsed = dsh::ResolveCompactPolicy(policy_json, &policy);
-    if (!parsed.ok()) return parsed;
+    if (!parsed.ok()) return;  // 坏配置：静默跳过（自动路径不得中断本轮）
   }
-  // O（输出预留）取模型目录的 max_output；读不到回退 8192（task-81 决策 1）。
-  std::int64_t reserved_completion = MaxOutputForModel(e->settings_.get(), llm.model);
-  if (reserved_completion <= 0) {
-    reserved_completion = 8192;
-    std::fprintf(stderr,
-                 "[compaction] 模型 %s 没有可用 max_output，O 回退 8192\n",
-                 llm.model.c_str());
-  }
-  std::int64_t context_window = ContextWindowForModel(e->settings_.get(), llm.model);
+  if (!policy.auto_compaction) return;
+
+  // ---- 2. 预算：与手动路径同一口径 ----
+  const LlmRuntime llm = CurrentLlm();
+  if (llm.base_url.empty() || llm.model.empty()) return;
+  std::int64_t reserved_completion = MaxOutputForModel(settings_.get(), llm.model);
+  if (reserved_completion <= 0) reserved_completion = 8192;
+  std::int64_t context_window = ContextWindowForModel(settings_.get(), llm.model);
   if (context_window <= 0) context_window = 128000;
-  dsh::CompactSpec spec;
-  {
-    const std::string target_key = e->config().llm_provider + "/" + llm.model;
-    const Status resolved =
-        dsh::ResolveCompactSpec(policy, context_window, reserved_completion, target_key, &spec);
-    if (!resolved.ok()) return resolved;
+
+  // ---- 3. 测量 + 判定（原版 index.ts:369-374）----
+  const std::string session_id = session->session_id;
+  std::vector<Json> events;
+  if (store_ == nullptr || !store_->ReadAll(session_id, &events).ok()) return;
+  dsh::SurfaceFoldResult surface;
+  if (!dsh::FoldSurface(events, &surface).ok()) return;
+  // tools 取最新 request/header 的声明表（与手动路径同一口径）。
+  Json tools;
+  bool has_tools = false;
+  for (std::size_t i = events.size(); i-- > 0;) {
+    if (events[i].get_string("type") != "request/header") continue;
+    const Json* data = events[i].find("data");
+    const Json* header = (data != nullptr && data->is_object()) ? data->find("header") : nullptr;
+    const Json* found = (header != nullptr && header->is_object()) ? header->find("tools") : nullptr;
+    if (found != nullptr && found->is_array() && !found->array().empty()) {
+      tools = *found;
+      has_tools = true;
+    }
+    break;
+  }
+  dsh::TokenMeasurement measurement;
+  if (!dsh::MeasureSurface(events, surface, has_tools ? &tools : nullptr, &measurement).ok()) return;
+
+  const std::string target_key = config_.llm_provider + "/" + llm.model;
+  dsh::PressureDecision decision;
+  if (!dsh::DecidePressure(policy, context_window, reserved_completion, target_key,
+                           measurement, &decision).ok()) {
+    std::fprintf(stderr, "[compaction] auto: 预算解析失败，跳过本 step\n");
+    return;
+  }
+  if (!decision.should_compact) return;
+
+  // ---- 4. 选区间：**用 spec.retain_tokens**（原版 :386），不是手动路径的 0 ----
+  std::optional<dsh::SurfaceSelection> selection;
+  if (!dsh::SelectCompactableRange(events, surface.nodes, measurement,
+                                   decision.spec.retain_tokens, &selection).ok()) {
+    return;  // 计价/表面不一致等硬错误：跳过本 step
+  }
+  // **必须判 optional 本身**：函数成功只代表「调用没有硬错误」，无可压区间时
+  // `*out == nullopt`（compaction.cc:774 的 `*out = std::nullopt;`）。直接解引用
+  // `selection->start` 会读到未初始化内存（实测 start seq 为垃圾大数，事务随即
+  // 报 `start seq ... not found in surface`）。原版 region.ts:387-393 同样在
+  // 这里静默跳过、一个字节都不写。
+  if (!selection.has_value()) return;
+
+  // ---- 5. 跑事务（owner=current-turn、stability=whole-surface、无 sourceCommandId）----
+  const std::int64_t summary_max_tokens =
+      decision.spec.max_tokens > 0 ? decision.spec.max_tokens : 65536;
+  dsh::CompactionDeps deps;
+  deps.read_events = [this, session_id](std::vector<Json>* out) {
+    return store_->ReadAll(session_id, out);
+  };
+  deps.append = [this, session](const dsh::PendingSessionEvent& event,
+                               std::int64_t* seq_out) -> Status {
+    std::lock_guard<std::mutex> lock(mu_);
+    SessionEvent ev;
+    ev.type = event.type;
+    ev.time = NowMs();
+    ev.data = event.data;
+    ev.surface_op = event.surface_op;
+    ev.source_event_seqs = event.source_event_seqs;
+    ev.seq = session->folder.cursor() + 1;
+    if (seq_out != nullptr) *seq_out = ev.seq;
+    AppendEvent(session, std::move(ev));
+    return Status();
+  };
+  // 依赖注入与手动路径**共用一份构造**（含 summarize 调用链）：自动压缩要真的能
+  // 产出 compaction/start -> summary -> end，就必须有 deps.summarize。
+  if (!BuildCompactionDeps(session, decision.spec, reserved_completion,
+                          summary_max_tokens, &deps).ok()) {
+    std::fprintf(stderr, "[compaction] auto: 构造依赖失败，本轮继续\n");
+    return;
   }
 
-  // ---- 依赖注入：事务本体不认识 Engine ----
-  const std::int64_t summary_max_tokens = spec.max_tokens > 0 ? spec.max_tokens : 65536;
-  dsh::CompactionDeps deps;
-  deps.read_events = [e, session_id](std::vector<Json>* out) {
-    return e->store_->ReadAll(session_id, out);
+  dsh::CompactionRequest request;
+  request.owner = dsh::CompactionOwner::kCurrentTurn;
+  request.stability = dsh::CompactionStability::kWholeSurface;
+  request.source_command_id.clear();
+  request.start = selection->start;
+  request.end = selection->end;
+  dsh::CompactionResult result;
+  dsh::CompactFailure failure = dsh::CompactFailure::kNone;
+  const Status status = dsh::RunCompactionTransaction(deps, request, &result, &failure);
+  if (!status.ok()) {
+    // **只记日志，绝不中断本轮**（原版 index.ts:221-228）。
+    std::fprintf(stderr, "[compaction] auto: 压缩失败（failure=%d）：%s；本轮继续\n",
+                 static_cast<int>(failure), status.message().c_str());
+    return;
+  }
+  std::fprintf(stderr, "[compaction] auto: 已压缩 %zu 节点 / 约 %lld tokens（保留 %lld）\n",
+               result.shadowed_seqs.size(),
+               static_cast<long long>(result.shadowed_token_count),
+               static_cast<long long>(decision.spec.retain_tokens));
+}
+
+Status Engine::BuildCompactionDeps(SessionRuntime* session, const dsh::CompactSpec& spec,
+                            std::int64_t reserved, std::int64_t summary_max,
+                            dsh::CompactionDeps* out) {
+  if (session == nullptr || out == nullptr) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "BuildCompactionDeps: null argument");
+  }
+  Engine* e = this;
+  (void)spec;
+  dsh::CompactionDeps* deps = out;
+  const LlmRuntime llm = CurrentLlm();
+  deps->read_events = [e, session](std::vector<Json>* out) {
+    return e->store_->ReadAll(session->session_id, out);
   };
-  deps.append = [e, session](const dsh::PendingSessionEvent& event,
+  deps->append = [e, session](const dsh::PendingSessionEvent& event,
                              std::int64_t* seq_out) -> Status {
     // 每条事件单独取锁：摘要（秒级）绝不能在持锁期间跑，否则所有 RPC 都被卡住。
     std::lock_guard<std::mutex> lock(e->mu_);
@@ -5428,7 +5490,7 @@ Status Engine::SessionCompact(const Json& args, Json* value, void* user) {
   // 摘要调用：复用对话的路由与工具声明（原版 summarizer.ts:120-181）。
   // 关键点：消息 = 上次请求的真前缀 + 末尾一条指令（指令让这次调用命中 KV cache）；
   // 只收 text 块；出现工具调用或空文本即失败（原版 :169/:214-221）。
-  deps.summarize = [llm, llm_provider, summary_max_tokens](
+  deps->summarize = [llm, llm_provider, summary_max](
                        const JsonArray& messages, const Json* tools, std::int64_t max_tokens,
                        dsh::SummaryRecord* out) -> Status {
     if (out == nullptr) return Status::Error(ErrorCode::kArgumentsInvalid, "out is null");
@@ -5437,7 +5499,7 @@ Status Engine::SessionCompact(const Json& args, Json* value, void* user) {
     request.api_key = llm.api_key;
     request.model = llm.model;
     request.stream = true;
-    request.max_tokens = static_cast<int>(max_tokens > 0 ? max_tokens : summary_max_tokens);
+    request.max_tokens = static_cast<int>(max_tokens > 0 ? max_tokens : summary_max);
     auto convert = [](const Json& message) {
       LlmMessage lm;
       lm.role = message.get_string("role");
@@ -5569,13 +5631,95 @@ Status Engine::SessionCompact(const Json& args, Json* value, void* user) {
     return Status();
   };
   // 取消位：HTTP 线程是同步调用；用户按「停止」会置 cancel_requested。
-  deps.is_cancelled = [session]() { return session->cancel_requested.load(); };
+  deps->is_cancelled = [session]() { return session->cancel_requested.load(); };
   // 持久化点：本内核的 SessionStore::Append 每行都 flush（store.cc 的 Append 末尾），
   // 所以关锁时数据已落到内核缓冲；这里不需要额外动作，返回成功即可。
   // （原版 flush 是为 zstd 帧缓冲；语义上「关锁后即可见」这里已经成立。）
-  deps.flush = []() { return Status(); };
-  deps.reserved_completion_tokens = reserved_completion;
-  deps.summary_max_tokens = summary_max_tokens;
+  deps->flush = []() { return Status(); };
+  deps->reserved_completion_tokens = reserved;
+  deps->summary_max_tokens = summary_max;
+  return Status();
+}
+
+Status Engine::SessionCompact(const Json& args, Json* value, void* user) {
+  Engine* e = static_cast<Engine*>(user);
+  if (value == nullptr) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "session/compact requires an output value");
+  }
+  // args 形状：扁平 {sessionId, sourceCommandId?, maxMessages?}（见 endpoints.cc 注册）。
+  const std::string session_id = args.get_string("sessionId");
+  if (session_id.empty()) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "sessionId 不能为空");
+  }
+  const std::string source_command_id = args.get_string("sourceCommandId");
+  SessionRuntime* session = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(e->mu_);
+    session = e->FindSession(session_id);
+    if (session == nullptr) {
+      return Status::Error(ErrorCode::kSessionNotFound, "no such session: " + session_id);
+    }
+    // 原版手动压缩要求 agent 空闲（runMaintenance 在活跃时直接抛 busy，
+    // dsh-compaction-basic/src/index.ts:452-458）。本内核唯一的「在跑」信号是
+    // event folder 的 running()（turn/start 置真、turn/end 置假）。
+    if (session->folder.running()) {
+      Json out(JsonObject{});
+      out["compactError"] = Json(std::string("busy"));
+      out["message"] = Json(std::string(
+          "Compaction is unavailable because this process has an active compaction, "
+          "or the agent is not idle."));
+      *value = std::move(out);
+      return Status();
+    }
+  }
+  // ---- 策略与预算 ----
+  // 设置层 compaction namespace -> 原版 CompactionPolicy -> 具体预算。
+  // 手动路径原版**不看阈值**（compactNow 直接 selectCompactableRange(...,0)，
+  // dsh-compaction-basic/src/index.ts:418-423），这里解析 spec 有两个真实用途：
+  //   1) 校验配置：坏配置必须当场报错（HeadroomTooBig/retain>=threshold），
+  //      而不是产出一次莫名其妙的空压缩；
+  //   2) 取摘要调用的输出上限（原版 config.maxTokens，缺省 = headroomTokens）。
+  const LlmRuntime llm = e->CurrentLlm();
+  if (llm.base_url.empty() || llm.model.empty()) {
+    return Status::Error(ErrorCode::kArgumentsInvalid,
+                         "还没有配置模型网关：请到 设置 → 模型 里填一个服务商和 API 密钥");
+  }
+  dsh::CompactPolicy policy;
+  {
+    Json policy_json(JsonObject{});
+    if (e->settings_ != nullptr) {
+      const settings::NamespaceView* view = e->settings_->Find("compaction");
+      if (view != nullptr) policy_json = view->has_user ? view->user : view->value;
+    }
+    const Status parsed = dsh::ResolveCompactPolicy(policy_json, &policy);
+    if (!parsed.ok()) return parsed;
+  }
+  // O（输出预留）取模型目录的 max_output；读不到回退 8192（task-81 决策 1）。
+  std::int64_t reserved_completion = MaxOutputForModel(e->settings_.get(), llm.model);
+  if (reserved_completion <= 0) {
+    reserved_completion = 8192;
+    std::fprintf(stderr,
+                 "[compaction] 模型 %s 没有可用 max_output，O 回退 8192\n",
+                 llm.model.c_str());
+  }
+  std::int64_t context_window = ContextWindowForModel(e->settings_.get(), llm.model);
+  if (context_window <= 0) context_window = 128000;
+  dsh::CompactSpec spec;
+  {
+    const std::string target_key = e->config().llm_provider + "/" + llm.model;
+    const Status resolved =
+        dsh::ResolveCompactSpec(policy, context_window, reserved_completion, target_key, &spec);
+    if (!resolved.ok()) return resolved;
+  }
+
+  // ---- 依赖注入：事务本体不认识 Engine（与自动路径共用这一份构造）----
+  const std::int64_t summary_max_tokens = spec.max_tokens > 0 ? spec.max_tokens : 65536;
+  dsh::CompactionDeps deps;
+  {
+    const Status built = e->BuildCompactionDeps(session, spec, reserved_completion,
+                                                summary_max_tokens, &deps);
+    if (!built.ok()) return built;
+  }
 
   // ---- 取段（原版 compactNow：retainTokens=0）----
   std::optional<dsh::SurfaceSelection> selection;
@@ -7098,11 +7242,19 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
           return denied;
         }
       }
-      // 超时口径：参数优先，其次设置，最后默认 120000。cwd 也被 script_dir 兜底。
+      // 超时口径：参数优先，其次设置，最后默认 120000。
       std::int64_t timeout_ms = args.get_int64("timeout_ms", 0);
       if (timeout_ms <= 0) timeout_ms = cfg.timeout_ms;
-      std::string cwd = args.get_string("cwd");
-      if (cwd.empty()) cwd = cfg.script_dir;
+      // cwd 的三级回落（1.9.26 自测：args.cwd 与 pwsh.script_dir 都空时，
+      // 请求体不带 cwd，托管宿主的 runspace 停在初始位置 —— 实测落在 /，
+      // 于是相对路径全部错、`pwd` 也不是会话目录）：
+      //   1) 参数给的就用参数；
+      //   2) 其次 settings.pwsh.script_dir（用户配置的固定目录，行为保持不变）；
+      //   3) 最后用**会话当前目录**（session->cwd，与会话列表里显示的是同一个），
+      // 三级回落收在纯函数里（pwsh_result_text.h 的 ResolvePwshCwd），与单测同源。
+      const std::string cwd = tools::ResolvePwshCwd(
+          args.get_string("cwd"), cfg.script_dir,
+          session != nullptr ? session->cwd : std::string());
       // 原版 pwsh 生产者登记的 kind 是 'pwsh'（dsh-tool-pwsh/src/index.ts:304-306）。
       const std::string job_id = BeginPwshJob(session_id, command);
       const tools::PwshResult pr =
@@ -7117,12 +7269,12 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
         return Status();
       }
       FinishShellJob(job_id, pr.exit_code, pr.timed_out, pr.stdout_text + pr.stderr_text);
-      std::string text = pr.stdout_text;
-      if (!pr.stderr_text.empty()) {
-        if (!text.empty() && text.back() != '\n') text.push_back('\n');
-        text += pr.stderr_text;
-      }
-      if (text.empty()) text = "[exit code " + std::to_string(pr.exit_code) + "]";
+      // 模型可见文本：stdout -> '[stderr]' 分段 -> 非零 '[exit code: N]' 标记，
+      // 逐条对齐原版 renderResult（拼装规则与标记字面都在 pwsh_result_text.h，
+      // 有纯函数单测）。旧实现只拼 stdout+stderr 且写「[exit code N]」（少冒号），
+      // 客户端解析不到，于是「有错误但模型看不到」。
+      const std::string text = tools::PwshResultText(
+          pr.stdout_text, pr.stderr_text, pr.exit_code, pr.timed_out, std::string());
       Json out(JsonObject{});
       out["text"] = Json(text);
       out["stdout"] = Json(pr.stdout_text);
@@ -7916,6 +8068,15 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
     }
     return !session->cancel_requested.load();
   };
+  // ---- rc3: step 边界的自动上下文压缩（原版 agent/pre-step 的 compactIfNeeded）----
+  //
+  // 接线位置：loop 在每个 step 的 system/user 提交之后、attempt 循环之前调用一次
+  // （agent_loop.cc 的 `if (cb_.auto_compaction)`）。attempt 重试不会重入。
+  // 失败一律吞掉：AutoCompactAtStepBoundary 内部只记日志、不返回状态。
+  cb.auto_compaction = [this, session](int, int) {
+    AutoCompactAtStepBoundary(session);
+  };
+
   cb.should_retry = [session, &append_session_event, &retry_chains,
                      retry_policy, retry_policy_key,
                      &sleep_unless_cancelled](int turn, int step,
@@ -9484,7 +9645,12 @@ std::string MakeDeviceId() { return "phone-" + RandomUuidV4(); }
 }  // namespace
 
 Status Engine::BridgePair(const Json& args, Json* value, void* user) {
-  (void)args;
+  // 配对码：手机端与 lan-bridge 用 6 位码做配对确认（g1 的 fix/r5-pairing）。
+  // 旧实现 (void)args 把 UI 传进来的 code 丢掉了，POST /bridge/pair 的请求体
+  // 里没有 code 字段，电脑侧只认「带正确码的配对」，于是永远配不上。
+  // wire 形状与 g1 一致：请求体里的 JSON 字段名就是 code（字符串），空串表示
+  // 不带（兼容还没上配对码的旧 lan-bridge，它会忽略这个字段）。
+  const std::string pair_code = args.is_object() ? args.get_string("code") : std::string();
   Engine* e = static_cast<Engine*>(user);
   net::BridgeEndpoint endpoint;
   bool configured = false;
@@ -9537,6 +9703,8 @@ Status Engine::BridgePair(const Json& args, Json* value, void* user) {
   JsonObject pair_body;
   pair_body.emplace_back("deviceId", Json(device.device_id));
   pair_body.emplace_back("pubKey", Json(device.public_key));
+  // 非空才带：空串等价于「用户没输入码」，与旧版 wire 完全一样。
+  if (!pair_code.empty()) pair_body.emplace_back("code", Json(pair_code));
   // name 是给人看的显示名：用 deviceId 而不是空串，电脑侧 peers.json 里
   // 直接显示 "phone-<uuid>" 也好过显示 undefined。
   pair_body.emplace_back("name", Json(device.device_id));

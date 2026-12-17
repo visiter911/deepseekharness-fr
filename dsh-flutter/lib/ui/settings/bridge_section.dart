@@ -111,6 +111,13 @@ class _BridgeSectionState extends State<BridgeSection> {
   bool _ticketing = false;
   bool _rekeying = false;
 
+  /// 电脑侧展示的一次性 6 位配对码（原版 1.9.21 审计要求「配对必须带一次性码」）。
+  ///
+  /// 电脑打开配对窗口时会打印「code XXXXXX（一次性、单次使用、N 秒后失效）」；
+  /// 用户把这 6 位数字抄到这里，点击「配对」时随 `bridge/pair` 一起发给电脑。
+  /// 码错/缺失会被电脑拒绝并按来源 IP 计一次失败。
+  final TextEditingController _pairCode = TextEditingController();
+
   /// 「凭据」行展示用的 bridge/ticket 快照（原样存 `bridge/ticket` 的返回值）。
   ///
   /// 为什么单独存一份而不从 _data 读：`bridge/status` 不回 expiresAt，
@@ -141,6 +148,7 @@ class _BridgeSectionState extends State<BridgeSection> {
     for (final c in _ctl.values) {
       c.dispose();
     }
+    _pairCode.dispose();
     _data.removeListener(_onData);
     _data.dispose();
     super.dispose();
@@ -293,10 +301,17 @@ class _BridgeSectionState extends State<BridgeSection> {
   /// 仍然用 [_pairing] 防连点，避免一次误触打出一串配对请求。
   Future<void> _runPair() async {
     if (_pairing) return;
+    // 电脑侧打开配对窗口时会展示一次性 6 位码；没填就不发请求 —— 发出去也必然
+    // 被拒绝（pairing-code-invalid），还会白白消耗一个失败额度。
+    final String code = _pairCode.text.trim();
+    if (code.isEmpty) {
+      _toast('请先输入电脑上显示的 6 位配对码');
+      return;
+    }
     setState(() => _pairing = true);
     Map<String, dynamic>? v;
     try {
-      v = await widget.client.rpc('bridge/pair', const {});
+      v = await widget.client.rpc('bridge/pair', <String, dynamic>{'code': code});
     } catch (e) {
       if (!mounted) return;
       setState(() => _pairing = false);
@@ -795,11 +810,21 @@ class _BridgeSectionState extends State<BridgeSection> {
     return SettingsRow(
       pal: pal,
       title: '配对',
-      description: '调用 bridge/pair：本机生成（或复用）设备密钥，登记公钥到电脑并立刻换票',
+      description: '调用 bridge/pair：本机生成（或复用）设备密钥，登记公钥到电脑并立刻换票。'
+          '电脑侧打开配对窗口时会显示一个一次性 6 位配对码，填在下面一起提交',
       stacked: true,
       control: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          SettingsTextField(
+            pal: pal,
+            controller: _pairCode,
+            hint: '电脑上显示的 6 位配对码',
+            // 一次性码，不在磁盘上额外存储；不 obscure 是让用户能核对数字对不对。
+            obscure: false,
+            onSubmitted: (_) => unawaited(_runPair()),
+          ),
+          const SizedBox(height: 8),
           _actionButton(
             pal,
             // 稳定的 key：测试与集成脚本据此点按钮（按文案找会同时命中行标题）。

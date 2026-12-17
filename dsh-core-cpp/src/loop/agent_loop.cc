@@ -1555,6 +1555,23 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
     // 原版 :873 的 if (firstAttempt)；重试不重复追加）。
     CommitUserMessage();
 
+    // ---- rc3：step 边界的自动上下文压缩（原版 agent/pre-step 的 compactIfNeeded）----
+    //
+    // 位置与原版一致：system/user 已提交、**发请求之前**（index.ts:193 的
+    // agent/pre-step 在 buildRequest 之前返回 decision）。
+    //
+    // **必须在 attempt 循环之外**：原版 pre-step 每个 step 只走一次，attempt 重试
+    // 属于同一个 step（agent.ts:450 的 while 只重跑 attempt，不再走 pre-step）。
+    // 因此重试不会重复压缩 —— 也不需要额外的「每 step只压一次」标记。
+    //
+    // 回调实现方（Engine）负责 policy/measure/判定/事务；这里只保证时机。
+    // 失败语义由实现方遵守（只记日志、不中断本轮），所以这里**不看返回值、
+    // 也不因此改变控制流**：压缩失败时本轮照常继续（原版 :221-228）。
+    if (cb_.auto_compaction) {
+      if (cancelled()) return EndTurnCancelled(turn);
+      cb_.auto_compaction(turn, step);
+    }
+
     // 本 step 的模型输出累积器。**在 attempt 循环外声明**、每个 attempt 开头
     // 重新赋值：循环结束后（失败收尾/取消收尾）还要读它里面最后那次 attempt 的
     // 已交付前缀（emit_assistant_message 的 interrupted 分支）。

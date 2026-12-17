@@ -3130,13 +3130,22 @@ class DshClient extends ChangeNotifier {
   ///   * 正文为空时不加（本内核此时已写自己的 `[exit code N]`，engine.cc:6930）。
   ///
   /// 原版把「状态写进结果正文」放在 Host 渲染侧（render.ts:28-66），客户端只做
-  /// 反向解析（terminal-card-model.ts:293-299）；本内核不写该标记
-  /// （engine.cc:6925-6930 只在正文为空时补），所以这一步由客户端补上，
-  /// 解析侧才拿得到与原版相同形状的输入。
+  /// 反向解析（terminal-card-model.ts:293-299）；本内核的 shell 工具不写该标记
+  /// （engine.cc 只在正文为空时补），所以这一步由客户端补上，解析侧才拿得到与
+  /// 原版相同形状的输入。
+  ///
+  /// **pwsh 例外（1.9.27）**：pwsh 工具的结果正文由 Host 侧渲染（
+  /// dsh-core-cpp/include/dsh/tools/pwsh_result_text.h 的 PwshResultText，
+  /// 对齐原版 dsh-tool-pwsh 的 renderResult），非零时**已经**自带一行
+  /// `[exit code: N]`。这里必须先判重：正文末尾已有同一个标记就不再追加，
+  /// 否则工具行会显示两枚退出码胶囊、展开体里也会出现两行标记。
   static String _withShellExitMarker(String text, int? exitCode) {
     if (exitCode == null || exitCode == 0 || text.isEmpty) return text;
+    final marker = '[exit code: $exitCode]';
+    // 已有标记（Host 渲染过）：原样返回，不重复追加。
+    if (text == marker || text.endsWith('\n$marker')) return text;
     final head = text.endsWith('\n') ? text : '$text\n';
-    return '$head[exit code: $exitCode]';
+    return '$head$marker';
   }
 
   /// tool/result 的失败态，三种载荷形状都读。

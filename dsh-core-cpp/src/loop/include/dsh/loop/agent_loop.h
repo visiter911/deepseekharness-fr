@@ -140,6 +140,24 @@ struct LoopCallbacks {
   std::function<bool(int turn, int step, const std::string& provider,
                      ErrorCode failure, const std::string& message)>
       should_retry;
+
+  /// step 边界的自动上下文压缩（原版 `agent/pre-step` 的 compactIfNeeded）。
+  ///
+  /// 时机：每个 step 在 `CommitUserMessage()` 之后、attempt 循环**之前**调用一次；
+  /// attempt 重试**不会**再调（原版 pre-step 每 step 一次，重试属于同一 step）。
+  ///
+  /// 实现方（Engine）负责：读 policy、`MeasureSurface`、`DecidePressure`，为真则
+  /// `SelectCompactableRange(..., spec.retain_tokens, ...)` + `RunCompactionTransaction`
+  /// （owner=current-turn、stability=whole-surface、source_command_id 空）。
+  ///
+  /// 语义约束（照 rc3 `dsh-compaction-basic/src/index.ts:218-229`）：
+  ///   * **任何失败都不得中断本轮** —— 原版只 `logger.warn` 后继续；
+  ///   * 不该压（未越阈值 / auto_compaction=false / 区间为 null）时静默返回；
+  ///   * 取消时立即返回（原版 `:197` `if (signal.aborted) return next()`）。
+  /// 为空 = 不做自动压缩，行为与改动前逐字节一致。
+  /// @param turn 当前轮次（1 起）。
+  /// @param step 当前 step（1 起）。
+  std::function<void(int turn, int step)> auto_compaction;
 };
 
 /// 一轮对话的状态机：用户消息 -> (step: 模型 -> 工具)* -> 最终回答。
