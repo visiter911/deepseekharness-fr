@@ -3993,12 +3993,17 @@ class DshClient extends ChangeNotifier {
     String baseUrl, {
     String? apiKey,
     String protocol = 'openai-chat',
+    /// false = baseUrl 已是**完整** API 基址（如生图端点 `…/quna-image/v1`）：
+    /// 内核只追加 `/models`，不再补 `/v1`（否则会拼成 `/v1/v1/models`）。
+    /// 默认 true，与普通模型页的旧行为逐字一致。
+    bool appendV1 = true,
   }) async {
     try {
       final v = await rpc('models/fetch', {
         'baseUrl': baseUrl,
         'apiKey': ?apiKey,
         'protocol': protocol,
+        'appendV1': appendV1,
       });
       final list = v['models'] as List? ?? const [];
       return list

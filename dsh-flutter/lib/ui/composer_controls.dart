@@ -1141,11 +1141,15 @@ class _PermissionChipState extends State<_PermissionChip>
   @override
   void didUpdateWidget(_PermissionChip oldWidget) {
     super.didUpdateWidget(oldWidget);
-    // 换了读写口（换会话/重连）就重读一次：原版当前值来自会话投影，
-    // 换会话必然重订阅（PermissionSelect.tsx:87-93 的 effect 同理）。
+    // 换了读写口（换会话/重连）或调用方显式要求刷新（revision 变化）就重读一次：
+    // 原版当前值来自会话投影，换会话必然重订阅（PermissionSelect.tsx:87-93 同理）。
+    //
+    // r8：这里**不再清空 `_snapshot`**。旧写法先置 null 再读，读一次要一个 RPC
+    // 往返；期间 chip 按原版 `PermissionSelect.tsx:95` 不渲染 —— 流式输出期间
+    // 控件行每帧重建，只要判等失效就会表现为「权限按钮闪烁」。现在保留旧快照
+    // 直到新值到达（`_load` 成功时原地替换），界面不再有空窗期。
     if (oldWidget.access != widget.access ||
         oldWidget.revision != widget.revision) {
-      _snapshot = null;
       _error = null;
       unawaited(_load());
     }

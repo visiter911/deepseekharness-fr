@@ -52,7 +52,8 @@ publish_to: 'none'
 # 1.9.28+49：shell 输出上限对齐原版 64,000 B/流 + 64 MiB spill + 路径提示；设置页加载先出页头；pwsh cwd→会话目录、[stderr] 分段与退出码文本；provider 优先级；一次性 6 位配对码；自动压缩按阈值在每 step pre-step 触发（阶段 2）
 # 1.9.29+50：pwsh PATH shim（在 HOME/bin 建绝对路径 shim 并前置 PATH，不再枚举 /system/bin）；新「+」菜单「授权文件给 Agent」：系统文件选择器逐次授权、持久 URI、复制到 workspace/_grants
 # 1.9.30+51：预置 CPython 3.14.11 基础包（官方 Android embeddable 裁剪 x64/arm64，首启解压到 dsh/python，pwsh 内 python3/python 可用）
-version: 1.9.30+51
+# 1.9.31+52：流式思考重复修复；权限 chip 流式期间不再闪；图像生成设置新增「获取可用模型」；单轮步数上限 general.max_steps；pwsh 宿主崩溃不再自动重跑
+version: 1.9.31+52
 
 environment:
   sdk: ^3.14.0

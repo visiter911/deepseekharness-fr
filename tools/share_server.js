@@ -79,9 +79,37 @@ const NOTES = {
     lines: ['上一轮构建，保留作回退'],
   },
 
+  'DSH-1.9.31-arm64-v8a.apk': {
+    title: 'DSH 1.9.31 · arm64-v8a',
+    tag: '推荐',
+    lines: [
+      '真机（绝大多数安卓手机/平板）用这个',
+      '流式思考不再重复：网关在同一个 chunk 里同时给 reasoning_content 与 reasoning 时只发一片，优先用 reasoning_content（此前会把同一段话追加两遍）',
+      '模型输出时权限选择按钮不再闪：此前每次重建会先把快照清空再读回，中间那一帧 chip 整颗消失；现在保留旧值直到新值到达，宿主也缓存读写口不再每帧新建',
+      '图像生成设置新增「获取可用模型」：按当前 base_url / api_key 拉 /models 列表，点选即写回 model；原来写死的内网 quna-image 占位已清掉',
+      '新增单轮步数上限可设置：general.max_steps，默认 32、可填 1–1024，下一轮生效',
+      'pwsh 宿主在请求写出后崩溃时不再自动重跑（避免命令重复执行/重复副作用），直接报出信号；CoreCLR SIGABRT 的根因仍未定位，属已知未解问题',
+      '实测（x86_64 模拟器 vC 4052）：设置 → 通用页「单轮步数上限」显示 32；在 UI 改成 8 → settings.json 里 general.max_steps 落为 "8"；再改回 32 → 持久化为 "32"',
+      '实测（同一模拟器）：图像生成页的 hint 已是 https://api.example.com/v1（quna-image 占位已清）；填入本地网关 base_url → 点「获取可用模型」→ 弹层「可用生图模型（4）」列出 deepseek-v4.1-flash / -1214 / -eco / minimax-m4；点 minimax-m4 → model 输入框变为 minimax-m4，settings.json 的 image.user 同时有 base_url 与新 model（这是用本地网关 /models 验证机制，不等于真生图供应商可用）',
+      '流式思考去重与权限 chip 不闪：只有代码 + 单测覆盖（MSVC dsh_tests / Dart 测试均通过），**实机流式未采到 reasoning 内容**（本次重试只返回正文，低思考模型未发 reasoning，之前一次还遇到 QUOTA），因此未做肉眼复现',
+      'versionCode 2052',
+    ],
+  },
+  'DSH-1.9.31-x86_64.apk': {
+    title: 'DSH 1.9.31 · x86_64',
+    tag: '模拟器',
+    lines: [
+      '安卓模拟器 / x86 设备用这个',
+      '与 arm64 版功能完全相同，只是 ABI 不同',
+      '同样包含：思考不再重复、权限 chip 不闪、图像生成「获取可用模型」、单轮步数上限 general.max_steps、pwsh 崩溃不自动重跑',
+      '实测通过：单轮步数上限 32↔8↔32 在 UI 改完落到 settings.json 的 general.max_steps（"8" / "32"）；图像生成「获取可用模型」能从本地网关 /models 拉到 4 个候选并写回 model',
+      '思考去重与权限 chip 只有单测覆盖，实机流式未采到 reasoning（未做肉眼验证）；CoreCLR SIGABRT 根因仍未定位',
+      'versionCode 4052',
+    ],
+  },
   'DSH-1.9.30-arm64-v8a.apk': {
     title: 'DSH 1.9.30 · arm64-v8a',
-    tag: '推荐',
+    tag: '历史',
     lines: [
       '真机（绝大多数安卓手机/平板）用这个',
       '新增预置 CPython 3.14.11 基础包（官方 Android embeddable 裁剪版：arm64 12,364,986 B、x64 12,756,157 B，约 12.4–12.8 MB）',
@@ -97,7 +125,7 @@ const NOTES = {
   },
   'DSH-1.9.30-x86_64.apk': {
     title: 'DSH 1.9.30 · x86_64',
-    tag: '模拟器',
+    tag: '历史',
     lines: [
       '安卓模拟器 / x86 设备用这个',
       '与 arm64 版功能完全相同，只是 ABI 不同',

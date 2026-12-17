@@ -444,6 +444,9 @@ Status Engine::FsDelete(const Json& args, Json* value, void* user) {
 //
 // 语义：
 //   * URL = {baseUrl}/v1/models；baseUrl 已以 /v1 结尾时不重复拼；
+//     可选 appendV1:false 表示 baseUrl 已是**完整** API 基址（生图端点常见
+//     .../quna-image/v1）：保留它自己的版本段，只追加 /models，否则会变成
+//     /v1/v1/models；
 //   * 手写 HTTP/1.1 GET（Connection: close），只解析需要的字段；
 //   * TLS 直接交给 Connect：opts.tls = (scheme == "https")。若底层实现还没编入
 //     TLS，Connect 会回 kUnsupported —— 原样往上抛，不在这里降级成 http。
@@ -474,7 +477,8 @@ std::string_view TrimAscii(std::string_view s) {
 
 // 只支持 http(s)://host[:port][/prefix]；查询串/片段一律视为配置错误。
 Status ParseModelsUrl(const std::string& base_url, std::string* scheme,
-                      std::string* host, std::uint16_t* port, std::string* path) {
+                      std::string* host, std::uint16_t* port, std::string* path,
+                      bool keep_version_segment = false) {
   const std::size_t sep = base_url.find("://");
   if (sep == std::string::npos) {
     return Status::Error(ErrorCode::kArgumentsInvalid,
@@ -550,7 +554,9 @@ Status ParseModelsUrl(const std::string& base_url, std::string* scheme,
   }
 
   // 前缀已经写到 /v1（官方文档常见写法）就不要再拼一次，否则会变成 /v1/v1/models。
-  if (prefix == "/v1" || prefix == "/v1/") prefix.clear();
+  // keep_version_segment（appendV1:false）时**不清**：调用方会把 baseUrl 当完整
+  // API 基址，只追加 /models，`/v1` 必须留着（否则 `/v1` 会整个丢掉）。
+  if (!keep_version_segment && (prefix == "/v1" || prefix == "/v1/")) prefix.clear();
   while (!prefix.empty() && prefix.back() == '/') prefix.pop_back();
 
   *scheme = sch;
@@ -724,11 +730,16 @@ Status Engine::ModelsFetch(const Json& args, Json* value, void* user) {
   std::string host;
   std::uint16_t port = 0;
   std::string prefix;
-  Status st = ParseModelsUrl(base_url, &scheme, &host, &port, &prefix);
+  // appendV1 默认 true：与旧行为逐字一致（普通模型页走这条）。
+  // 为 false 时 base_url 已是完整 API 基址（自带 /v1 之类版本段），只追加 /models。
+  const bool append_v1 = args.get_bool("appendV1", true);
+  Status st = ParseModelsUrl(base_url, &scheme, &host, &port, &prefix, !append_v1);
   if (!st) return st;
 
   const bool tls = (scheme == "https");
-  const std::string path = prefix + "/v1/models";
+  // appendV1=true: prefix + /v1/models（旧行为，prefix 里的 /v1 已被清）
+  // appendV1=false: prefix + /models（prefix 保留调用方自己的版本段）
+  const std::string path = append_v1 ? (prefix + "/v1/models") : (prefix + "/models");
   const std::uint16_t default_port = tls ? 443 : 80;
 
   // Host 头：IPv6 字面量要方括号，非默认端口才带端口号。

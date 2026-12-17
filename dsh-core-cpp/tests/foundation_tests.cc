@@ -1025,3 +1025,52 @@ RUN_TEST(LlmImageBudgetEmptyMessagesNoCrash) {
   EXPECT_EQ(dsh::llm_headers::ApplyImageBudget(&empty), static_cast<std::size_t>(0));
   EXPECT_EQ(dsh::llm_headers::ApplyImageBudget(nullptr), static_cast<std::size_t>(0));
 }
+
+// ---- 1.9.30：思考内容重复（本地网关两个 reasoning 字段写同一段文字） ----
+//
+// 实测 19/19 个 reasoning chunk 同时带 `delta.reasoning_content` 与 `delta.reasoning`；
+// 旧实现逐 key 都发 delta → 界面把思考追加两遍（"TheThe useruser"）。
+RUN_TEST(LlmReasoningDeltaEmittedOnceWhenBothFieldsSame) {
+  dsh::Json delta(dsh::JsonObject{});
+  delta["reasoning_content"] = dsh::Json(std::string("The user"));
+  delta["reasoning"] = dsh::Json(std::string("The user"));
+  std::string out;
+  EXPECT_TRUE(dsh::llm_headers::PickReasoningDelta(delta, &out));
+  EXPECT_EQ(out, std::string("The user"));
+}
+
+RUN_TEST(LlmReasoningDeltaPrefersReasoningContent) {
+  // 两字段都在但内容不同：按原版优先 reasoning_content，只发一片。
+  dsh::Json delta(dsh::JsonObject{});
+  delta["reasoning_content"] = dsh::Json(std::string("甲"));
+  delta["reasoning"] = dsh::Json(std::string("乙"));
+  std::string out;
+  EXPECT_TRUE(dsh::llm_headers::PickReasoningDelta(delta, &out));
+  EXPECT_EQ(out, std::string("甲"));
+}
+
+RUN_TEST(LlmReasoningDeltaFallsBackAndSkipsEmpty) {
+  // 只有 reasoning（部分兼容网关的写法）-> 用它。
+  dsh::Json only_fallback(dsh::JsonObject{});
+  only_fallback["reasoning"] = dsh::Json(std::string("fallback"));
+  std::string out;
+  EXPECT_TRUE(dsh::llm_headers::PickReasoningDelta(only_fallback, &out));
+  EXPECT_EQ(out, std::string("fallback"));
+
+  // reasoning_content 是空串 -> 回落 reasoning。
+  dsh::Json empty_primary(dsh::JsonObject{});
+  empty_primary["reasoning_content"] = dsh::Json(std::string(""));
+  empty_primary["reasoning"] = dsh::Json(std::string("real"));
+  EXPECT_TRUE(dsh::llm_headers::PickReasoningDelta(empty_primary, &out));
+  EXPECT_EQ(out, std::string("real"));
+
+  // 两个都空 / 都不是字符串 -> 不发。
+  dsh::Json neither(dsh::JsonObject{});
+  neither["reasoning_content"] = dsh::Json(std::string(""));
+  neither["reasoning"] = dsh::Json(std::string(""));
+  EXPECT_TRUE(!dsh::llm_headers::PickReasoningDelta(neither, &out));
+
+  dsh::Json non_string(dsh::JsonObject{});
+  non_string["reasoning"] = dsh::Json(static_cast<std::int64_t>(1));
+  EXPECT_TRUE(!dsh::llm_headers::PickReasoningDelta(non_string, &out));
+}

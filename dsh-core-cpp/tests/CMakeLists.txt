@@ -17,6 +17,8 @@ add_executable(dsh_tests
   # 1.9.27 pwsh 自测：cwd 三级回落 / 结果文本分段与退出码标记 / provider 优先。
   # 纯函数（pwsh_result_text.h + tests/llm_settings_priority.h），不依赖 Engine 与常驻宿主。
   pwsh_result_tests.cc
+  # 1.9.31：宿主死后是否重跑同一条脚本（纯策略，pwsh_retry_policy.h）。
+  pwsh_retry_policy_tests.cc
   # rc3 自动压缩 pre-step 判定（DecidePressure / ShouldCompact）：纯数据，只 include
   # compaction.h，链接沿用下面的 dsh_session。
   compaction_pressure_tests.cc

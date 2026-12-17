@@ -827,7 +827,10 @@ class StepChunks final {
 
 }  // namespace
 
-AgentLoop::AgentLoop(LoopCallbacks cb) : cb_(std::move(cb)) {}
+AgentLoop::AgentLoop(LoopCallbacks cb) : cb_(std::move(cb)) {
+  // 设置值在 Engine 侧已经 clamp 过；这里再兜一层：<=0 视为「没配」，回默认。
+  if (cb_.max_steps <= 0) cb_.max_steps = kMaxSteps;
+}
 
 void AgentLoop::EmitEvent(const std::string& type, Json data,
                               const char* surface_op) {
@@ -1495,7 +1498,7 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
       // （agent.ts:408-414 的 aborted 分支），不会补发聚合消息。
       return EndTurnCancelled(turn);
     }
-    if (step >= kMaxSteps) {
+    if (step >= cb_.max_steps) {
       // 超限说明模型在反复请求工具：已发的 assistant/message 就是真源，
       // 这里只用错误收尾（原版 max-tokens / step 上限同样不补发消息）。
       return EndTurnWithError(turn, ErrorCode::kGatewayInternal, "step limit");

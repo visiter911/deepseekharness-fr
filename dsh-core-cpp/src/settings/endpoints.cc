@@ -279,12 +279,17 @@ void RegisterDefaultNamespaces(SettingsStore* store) {
     store->Register("llm", ObjectSchema(std::move(dict)), Json(std::move(defaults)));
   }
 
-  // general：外观。union 只为让客户端按 const 列表渲染下拉框。
+  // general：外观 + 单轮步数上限。union 只为让客户端按 const 列表渲染下拉框。
   {
     JsonObject dict;
     dict.emplace_back("theme", UnionField("外观", "system", {"system", "light", "dark"}));
+    // 单轮最大 step 数：与其它设置有同一口径（StringField，表单里是文本框），
+    // 读取时在 engine 侧解析 int（空/非数字/越界回默认 32，见
+    // core/engine.cc 的 ReadMaxSteps）。取值区间 1..1024 与 loop 的 clamp 一致。
+    dict.emplace_back("max_steps", StringField("单轮最大 step 数（默认 32）", "32"));
     JsonObject defaults;
     defaults.emplace_back("theme", Str("system"));
+    defaults.emplace_back("max_steps", Str("32"));
     store->Register("general", ObjectSchema(std::move(dict)), Json(std::move(defaults)));
   }
 
@@ -586,7 +591,7 @@ void RegisterDefaultNamespaces(SettingsStore* store) {
     // 描述里把「不要带尾斜杠」写死——带了会变成 //images/…，很多网关直接 404。
     dict.emplace_back(
         "base_url",
-        StringField("生图端点基址，如 http://192.168.1.114:18950/out/quna-image/v1"
+        StringField("生图端点基址，如 https://api.example.com/v1"
                     "（**不要带尾斜杠**，内核会自己拼 /images/generations）",
                     ""));
     dict.emplace_back("model", StringField("生图模型 id", "gpt-image-2.6-sunburst"));

@@ -782,6 +782,9 @@ std::string StrMember(const Json& obj, std::string_view key) {
   return v->as_string();
 }
 
+
+// 思考片段的挑选规则见 openai.h 的 llm_headers::PickReasoningDelta（与单测同一份实现）。
+
 // 响应里带 error 对象时优先报它，比状态码更有信息量。
 //
 // 分类照原版 providerError（@deepseek-ai/dsh-llm-deepseek/src/transport.ts:23-45）：
@@ -1391,12 +1394,17 @@ Status OpenAiClient::Stream(const LlmRequest& req, DeltaCallback on_delta,
         pst = on_delta(d);
         if (!pst) return pst;
       }
-      for (const char* key : {"reasoning_content", "reasoning"}) {
-        const std::string reasoning = StrMember(*delta, key);
-        if (reasoning.empty()) continue;
+      // 本地网关实测（1.9.30）：19/19 个 reasoning chunk 把**同一段文字**同时写在
+      // `delta.reasoning_content` 与 `delta.reasoning` 两个字段里。旧代码逐个 key
+      // 都发一次 delta，界面就会把思考内容追加两遍（"TheThe useruser"）。
+      //
+      // 语义按原版（pi-ai 的 openai-completions 适配）：**reasoning_content 优先**；
+      // 只有它为空时才回落到 reasoning。两字段同时出现时只发一片（它们指同一条思考）。
+      std::string reasoning;
+      if (llm_headers::PickReasoningDelta(*delta, &reasoning)) {
         LlmDelta d;
         d.is_reasoning = true;
-        d.text = reasoning;
+        d.text = std::move(reasoning);
         pst = on_delta(d);
         if (!pst) return pst;
       }

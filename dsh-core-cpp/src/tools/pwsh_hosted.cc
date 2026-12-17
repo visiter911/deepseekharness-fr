@@ -30,6 +30,7 @@
 #if defined(__has_include)
 #if __has_include("dsh/tools/pwsh_hosted.h")
 #include "dsh/tools/pwsh_hosted.h"
+#include "dsh/tools/pwsh_retry_policy.h"
 #else
 #include "include/dsh/tools/pwsh_hosted.h"
 #endif
@@ -697,15 +698,31 @@ PwshResult PwshHosted::Run(const std::string& script, std::int64_t timeout_ms,
   // 「常驻宿主意外退出」更合理。代价是极端情况下命令可能被执行两遍（第一次
   // 跑到一半宿主就崩了）；对一个「跑 shell 命令」的工具，这个代价远小于
   // 「命令莫名失败」。
-  std::string note;
   bool timed_out = false;
   std::string response;
   // 子进程死亡的人话原因（区分正常退出 / 被哪个信号杀掉）。
   // 声明在重试循环外：两次尝试都没成功时，这条原因要拼进最终错误里。
   std::string child_death_why;
+  // 是否允许「宿主死了就重跑同一脚本」：
+  //
+  // 旧实现无条件重试一次（attempt < 2）。问题是宿主可能**已经执行过**这条脚本才死
+  // （例如 `[Environment]::Exit(0)`、CoreCLR abort、LMK 杀掉宿主）：重跑等于把一条有
+  // 副作用的命令执行两遍，而且第二次常常能成功（新的宿主、干净的 runspace），于是
+  // 调用方只看到一句「已自动重启并重试」，把真正的原因（信号 N）淹掉 —— 1.9.29
+  // session-9dd03fea 里 19 条 SIGABRT 全是这种形态。
+  //
+  // 现在的判定：只有**请求还没递交给宿主**（本轮没有写完 req.json，宿主在
+  // EnsureChildLocked 阶段就失败）时不重试；一旦 req.json 写出去了，宿主就有
+  // 可能已经执行脚本，重试一律不做，改为一句话把原因报给调用方。
   for (int attempt = 0; attempt < 2; ++attempt) {
     const Status ready = EnsureChildLocked();
     if (!ready.ok()) {
+      // 宿主根本没拉起来：本次**没有**写出 req.json，命令肯定没执行过，按策略允许重试一次。
+      if (DecideRetry(PwshAttemptOutcome::kHostDiedBeforeWrite, attempt)) {
+        child_death_why = ready.message();
+        ShutdownLocked();
+        continue;
+      }
       out.status = ready;
       UnlinkQuiet(run_dir_ + "/req.json");
       UnlinkQuiet(run_dir_ + "/ready");
@@ -785,21 +802,34 @@ PwshResult PwshHosted::Run(const std::string& script, std::int64_t timeout_ms,
       break;
     }
 
-    // 子进程在这一次里死了：清掉残留，下一轮重新拉起。
-    // 把「哪个信号杀的」写出来：真机上偶发的 SIGKILL 几乎总是系统内存回收，
-    // 与脚本本身无关；只报 "exit -1" 会让人以为脚本写错了。
-    note = "[pwsh: 常驻宿主意外退出（" +
-           (child_death_why.empty()
-                ? ("exit " + std::to_string(child_code))
-                : child_death_why) +
-           "），已自动重启并重试]\n";
+    // 子进程在这一次里死了。
+    //
+    // 走到这里说明 req.json **已经写过**：宿主可能已经执行这条脚本，重跑会让
+    // 有副作用的命令执行两遍。所以这里不再自动重试，直接把「宿主带着什么原因死掉」
+    // 如实报给调用方，并把状态标成失败（由 error 字段说明），不假装命令成功。
+    std::string why = child_death_why;
+    if (why.empty()) why = "exit " + std::to_string(child_code);
     ShutdownLocked();
+    // 重试策略是纯函数（pwsh_retry_policy.h），单测只测它，不用起宿主。
+    const bool retry = DecideRetry(PwshAttemptOutcome::kHostDiedAfterWrite, attempt);
+    if (retry) {
+      // 理论不可达（kHostDiedAfterWrite 永远不允许重试）；保留分支是为了让策略表
+      // 的每一格都有对应的行为，而不是只有注释。
+      continue;
+    }
+    out.exit_code = -1;
+    out.stderr_text = "[pwsh: 常驻宿主在执行期间退出（" + why +
+                       "），命令可能已执行过；为避免重复执行副作用，未自动重试]\n";
+    out.status = Status::Error(
+        ErrorCode::kUnsupported,
+        "pwsh 常驻宿主在执行期间退出（" + why + "），未自动重试");
+    return out;
   }
 
   if (response.empty()) {
-    // 两次尝试都没拿到响应：如实报错（这不再是「瞬时抖动」能解释的）。
+    // 两次都连宿主都没拉起来（请求没递交过）：如实报错。
     out.exit_code = -1;
-    out.stderr_text = note + "[pwsh: 常驻宿主连续两次没能给出响应]";
+    out.stderr_text = "[pwsh: 常驻宿主没能给出响应]";
     out.status = Status::Error(
         ErrorCode::kUnsupported,
         std::string("pwsh 常驻宿主连续两次没能给出响应") +
@@ -808,9 +838,7 @@ PwshResult PwshHosted::Run(const std::string& script, std::int64_t timeout_ms,
   }
 
   out.exit_code = JsonIntField(response, "exitCode", -1);
-  // note 非空表示「这一次经历了一次宿主崩溃 + 自动重启」：结果是对的，
-  // 但把这件事告诉调用方（模型能看到「重试过」这个事实）。
-  out.stderr_text = note;
+  // 走到这里说明第一条尝试就拿到了响应（不再有「崩溃后自动重启」的路径）。
   out.stdout_text = CapTail(JsonStringField(response, "stdout"));
   out.stderr_text += CapTail(JsonStringField(response, "stderr"));
   const std::string hostError = JsonStringField(response, "error");

@@ -657,6 +657,33 @@ void ReadPwshSettings(const settings::SettingsStore* store, PwshToolSettings* ou
   }
 }
 
+// ---- 单轮步数上限（设置层 general namespace）----
+
+/// general.max_steps 在设置里是字符串（表单是文本框）：空 / 非数字 / <=0 都回
+/// 默认 32（与原版编译期常量一致）；合法值 clamp 到 [1, 1024]，防手滑填出
+/// 一个跑不完的上限。只认纯十进制（不收 +/-、空白、千分位）。
+int MaxStepsFromText(const std::string& text) {
+  if (text.empty()) return 32;
+  int value = 0;
+  for (char c : text) {
+    if (c < '0' || c > '9') return 32;
+    value = value * 10 + (c - '0');
+    if (value > 1024) return 1024;
+  }
+  return value > 0 ? value : 32;
+}
+
+/// 读设置层 general.max_steps -> 每轮步数上限。
+///
+/// 每轮现读（与 image / pwsh 参数同一口径）：用户改完设置页，下一条消息的
+/// 那一轮就用新上限，不重启内核。store 未装配或缺字段时取默认 32。
+int ReadMaxSteps(const settings::SettingsStore* store) {
+  if (store == nullptr) return 32;
+  const settings::NamespaceView* view = store->Find("general");
+  if (view == nullptr) return 32;
+  return MaxStepsFromText(view->value.get_string("max_steps"));
+}
+
 }  // namespace
 // ------------------------------------------------------------------ 引擎
 
@@ -8468,6 +8495,10 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
   };
 
   // ---- 跑这一轮 ----
+  //
+  // 单轮步数上限：每轮现读设置 general.max_steps（空/非法/<=0 回默认 32，
+  // clamp 到 1..1024；见上面 ReadMaxSteps）。改完设置下一轮即生效。
+  cb.max_steps = ReadMaxSteps(settings_.get());
   AgentLoop loop(std::move(cb));
   // 注入跨轮历史：从会话事件派生。
   //

@@ -38,10 +38,26 @@ class GeneralSection extends StatefulWidget {
   /// 生产路径永远走真实来源。
   final Future<String?> Function()? versionLoader;
 
+  /// 供测试直接钉住解析口径（与内核 MaxStepsFromText 同一判据）。
+  static int? parseMaxStepsForTest(String raw) => parseMaxSteps(raw);
+
   @override
   State<GeneralSection> createState() => _GeneralSectionState();
 }
 
+/// 校验口径与内核 core/engine.cc 的 MaxStepsFromText 一致：
+/// 只认纯十进制、1..1024；其余返回 null（不写回）。
+int? parseMaxSteps(String raw) {
+  final String t = raw.trim();
+  if (t.isEmpty || t.length > 10) return null;
+  for (int i = 0; i < t.length; i++) {
+    final int c = t.codeUnitAt(i);
+    if (c < 0x30 || c > 0x39) return null;
+  }
+  final int v = int.parse(t);
+  if (v < 1 || v > 1024) return null;
+  return v;
+}
 class _GeneralSectionState extends State<GeneralSection> {
   late final SettingsData _data = SettingsData(widget.client);
 
@@ -200,6 +216,20 @@ class _GeneralSectionState extends State<GeneralSection> {
       ));
     }
 
+    // ---- 单轮步数上限（内核 general.max_steps，StringField，默认 "32"）----
+    //
+    // 内核在 core/engine.cc 的 ReadMaxSteps 里每轮现读这一格；空 / 非数字 /
+    // <=0 回默认 32，合法值 clamp 到 1..1024。这里只收 1..1024 的纯整数，
+    // 其余一律不写并就地给原因（避免把「32 步」悄悄变成「320 步」再被内核截断）。
+    if (_data.hasNs('general')) {
+      rows.add(SettingsRow(
+        pal: pal,
+        title: '单轮步数上限',
+        description: '单轮最多跑多少步（1–1024，默认 32）；改完下一轮生效',
+        control: _maxStepsField(pal),
+      ));
+    }
+
     // ---- 语言行（原版 rc2 里由 packages/client/locale/src/client/index.ts:621
     // 注册进旧 `settings.general.item`，归属默认组「常规」，order 0）。
     // 本内核没有 language namespace 时整行不画（原版 whileServed 同口径）。
@@ -227,6 +257,75 @@ class _GeneralSectionState extends State<GeneralSection> {
     }
 
     return rows;
+  }
+
+  /// 单轮步数上限的输入状态（每个 section 一份；失败原因就地显示）。
+  TextEditingController? _maxSteps;
+  String? _maxStepsError;
+
+  /// 按服务端的原始文本初始化（原版没有这一行；值从内核 schema 的 value 读）。
+  String _maxStepsText() => _data.stringOf('general', 'max_steps', '32');
+
+  /// 校验口径与内核 core/engine.cc 的 MaxStepsFromText 一致：
+  /// 只认纯十进制、1..1024；其余返回 null（不写回）。
+  Future<void> _commitMaxSteps(String raw) async {
+    final int? v = parseMaxSteps(raw);
+    if (v == null) {
+      setState(() => _maxStepsError = '请输入 1–1024 的整数（默认 32）');
+      return;
+    }
+    if (raw.trim() != _maxStepsText()) {
+      final String? err = await _data.save('general', 'max_steps', v.toString());
+      if (!mounted) return;
+      if (err != null) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          SnackBar(content: Text('保存失败：$err', maxLines: 3)),
+        );
+        return;
+      }
+    }
+    setState(() {
+      _maxStepsError = null;
+      _maxSteps = null; // 写成功后按服务端值重画
+    });
+  }
+
+  Widget _maxStepsField(DshPalette pal) {
+    final String text = _maxStepsText();
+    final TextEditingController ctl = _maxSteps ?? TextEditingController(text: text);
+    _maxSteps = ctl;
+    if (ctl.text != text && _maxStepsError == null) ctl.text = text;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.end,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        SizedBox(
+          width: 96,
+          child: Focus(
+            onFocusChange: (bool has) {
+              if (!has) unawaited(_commitMaxSteps(ctl.text));
+            },
+            child: SettingsTextField(
+              pal: pal,
+              controller: ctl,
+              hint: '32',
+              onSubmitted: (String v) => unawaited(_commitMaxSteps(v)),
+            ),
+          ),
+        ),
+        if (_maxStepsError != null) ...<Widget>[
+          const SizedBox(height: 4),
+          Text(
+            _maxStepsError!,
+            style: TextStyle(
+              fontSize: 12,
+              height: 18 / 12,
+              color: DshColors.error,
+            ),
+          ),
+        ],
+      ],
+    );
   }
 
   /// 「会话偏好」组（原版 `DisplayGroup`，`GeneralGroup.tsx:18`）：

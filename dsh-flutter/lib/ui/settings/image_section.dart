@@ -60,7 +60,8 @@ const List<_ImageField> _fields = <_ImageField>[
   _ImageField(
     'base_url',
     '端点基址',
-    'http://192.168.1.114:18950/out/quna-image/v1',
+    // 通用占位：不带任何内网地址/私有路径（旧版本这里写死了某台调试机）。
+    'https://api.example.com/v1',
     '生图端点基址；不要带尾斜杠，内核会自己拼 /images/generations。'
         '留空则 generate_image 会报「还没有配置端点」',
   ),
@@ -165,6 +166,120 @@ class _ImageSectionState extends State<ImageSection> {
     );
   }
 
+  /// 是否正在向上游拉模型列表（按钮转圈 + 防连点）。
+  bool _fetching = false;
+
+  /// 「获取可用模型」：用**输入框当前值**（不等失焦保存）问上游要候选 id。
+  ///
+  /// 与普通模型页同一个内核动作 `models/fetch`，但传 `appendV1:false`：
+  /// 生图的 base_url 通常已经带自己的版本段（`…/quna-image/v1`），
+  /// 内核默认的「补 /v1」会把地址拼成 `/v1/v1/models` 直接 404。
+  Future<void> _fetchAvailableModels() async {
+    if (_fetching) return;
+    final String baseUrl = _ctl['base_url']!.text.trim();
+    final String apiKey = _ctl['api_key']!.text.trim();
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (baseUrl.isEmpty) {
+      messenger?.showSnackBar(
+        const SnackBar(content: Text('请先填写端点基址，再获取模型列表。')),
+      );
+      return;
+    }
+    setState(() => _fetching = true);
+    final List<String>? ids = await widget.client.fetchModels(
+      baseUrl,
+      apiKey: apiKey.isEmpty ? null : apiKey,
+      appendV1: false,
+    );
+    if (!mounted) return;
+    setState(() => _fetching = false);
+    if (ids == null) {
+      messenger?.showSnackBar(SnackBar(
+        content: Text(
+          widget.client.fetchModelsError ?? '获取模型列表失败',
+          maxLines: 3,
+        ),
+      ));
+      return;
+    }
+    if (ids.isEmpty) {
+      messenger?.showSnackBar(
+        const SnackBar(content: Text('该端点没有列出任何模型，请手动填写模型 id。')),
+      );
+      return;
+    }
+    final String? picked = await _showModelSheet(ids);
+    if (picked == null || !mounted) return;
+    // 只挑到一个也照常弹层、照常写回并说明，不做「自动选」的静默路径。
+    _ctl['model']!.text = picked;
+    await _commit('model', picked);
+    if (!mounted) return;
+    messenger?.showSnackBar(SnackBar(
+      content: Text(
+        ids.length == 1
+            ? '端点只列出 1 个模型，已选为「$picked」'
+            : '已选模型「$picked」',
+      ),
+    ));
+  }
+
+  /// 候选模型列表（模态底部弹层）；返回用户点中的 id，取消返回 null。
+  ///
+  /// `isScrollControlled: true` 是必须的：默认模式下弹层高度被限制在屏幕 9/16
+  /// 以内，再叠一层 0.6 倍上限会让内容算出超过可得约束，列表被画到屏幕外。
+  Future<String?> _showModelSheet(List<String> ids) {
+    final pal = widget.pal;
+    return showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: pal.bgBase,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (BuildContext ctx) => ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(ctx).height * 0.6,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
+              child: Text(
+                '可用生图模型（${ids.length}）',
+                style: TextStyle(
+                  fontSize: 15,
+                  height: 22 / 15,
+                  fontWeight: FontWeight.w500,
+                  color: pal.labelPrimary,
+                ),
+              ),
+            ),
+            Flexible(
+              child: ListView.builder(
+                shrinkWrap: true,
+                padding: const EdgeInsets.only(bottom: 8),
+                itemCount: ids.length,
+                itemBuilder: (BuildContext _, int i) => ListTile(
+                  key: ValueKey<String>('image-model-${ids[i]}'),
+                  dense: true,
+                  title: Text(
+                    ids[i],
+                    style: TextStyle(
+                      fontSize: 14,
+                      height: 22 / 14,
+                      color: pal.labelPrimary,
+                    ),
+                  ),
+                  onTap: () => Navigator.of(ctx).pop(ids[i]),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   /// `base_url` 填了没有：只读展示，不做任何网络请求。
   ///
   /// 「已配置」只代表这一格非空，不代表端点真的连得上——真正的失败会在
@@ -224,22 +339,73 @@ class _ImageSectionState extends State<ImageSection> {
         // onSubmitted（回车/完成键）。不包一层的话，把光标点到别处
         // 这次编辑就丢了。包住后 hasFocus 变 false 就写回；
         // 与回车重复时 _commit 里「值没变就不写」会挡掉。
-        control: Focus(
-          onFocusChange: (focused) {
-            if (!focused) unawaited(_commit(f.key, _ctl[f.key]!.text));
-          },
-          child: SettingsTextField(
-            pal: pal,
-            controller: _ctl[f.key]!,
-            hint: f.hint,
-            obscure: f.obscure,
-            onSubmitted: (v) => unawaited(_commit(f.key, v)),
-          ),
+        control: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Focus(
+              onFocusChange: (focused) {
+                if (!focused) unawaited(_commit(f.key, _ctl[f.key]!.text));
+              },
+              child: SettingsTextField(
+                pal: pal,
+                controller: _ctl[f.key]!,
+                hint: f.hint,
+                obscure: f.obscure,
+                onSubmitted: (v) => unawaited(_commit(f.key, v)),
+              ),
+            ),
+            // 「模型」那一行多一个「获取可用模型」按钮：用上面两个输入框的
+            // **当前值**（不等失焦保存）问上游要候选 id，点选后写回模型字段。
+            if (f.key == 'model') ...[
+              const SizedBox(height: 8),
+              _fetchModelsButton(pal),
+            ],
+          ],
         ),
       ));
     }
     rows.add(_statusRow(pal));
     return rows;
+  }
+
+  /// 「获取可用模型」按钮：与普通模型页同类的动作，样式沿用设置页的次要按钮。
+  Widget _fetchModelsButton(DshPalette pal) {
+    return SizedBox(
+      height: 32,
+      child: OutlinedButton(
+        key: const ValueKey<String>('image-fetch-models-button'),
+        onPressed: _fetching ? null : () => unawaited(_fetchAvailableModels()),
+        style: OutlinedButton.styleFrom(
+          foregroundColor: pal.labelSecondary,
+          side: BorderSide(color: pal.borderL4, width: 0.5),
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(DshRadius.md),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            if (_fetching) ...[
+              const SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(strokeWidth: 1.4),
+              ),
+              const SizedBox(width: 6),
+            ],
+            Text(
+              _fetching ? '正在询问端点…' : '获取可用模型',
+              style: TextStyle(
+                fontSize: 13,
+                height: 20 / 13,
+                color: pal.labelSecondary,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Widget _header(DshPalette pal) {

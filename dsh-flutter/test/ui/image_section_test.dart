@@ -36,6 +36,8 @@ class _FakeClient extends DshClient {
     calls.add((endpoint, args));
     final Map<String, dynamic>? v = responses[endpoint];
     if (v == null) throw StateError('mock 里没有安排 $endpoint');
+    // 约定：{'throw': msg} 表示该端点在内核侧失败（DshClient 会抛、fetchModels 吞成 null）。
+    if (v['throw'] is String) throw StateError(v['throw'] as String);
     return v;
   }
 
@@ -134,15 +136,31 @@ String _texts(WidgetTester tester) {
   return parts.join('\n');
 }
 
+/// 点选弹层里的候选。
+///
+/// 不用 `tester.tap` 的真实点击：固定尺寸的测试视口里，弹层贴着底边铺开，
+/// 列表项的命中点会落在视口底边之外（真机上是正常的）。这里直接驱动
+/// ListTile 的 onTap，等价于用户点中该行。
+Future<void> _tapModelRow(WidgetTester tester, String id) async {
+  final Finder row = find.byKey(ValueKey<String>('image-model-$id'));
+  expect(row, findsOneWidget);
+  tester.widget<ListTile>(row).onTap!();
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 16));
+}
+
 Future<_FakeClient> _pump(
   WidgetTester tester, {
   Map<String, Map<String, dynamic>> responses = const
       <String, Map<String, dynamic>>{},
   String baseUrl = '',
+  // 底部弹层贴着视口底边：用高视口时弹层会画到 2400 以外、点击落空。
+  // 需要点弹层的用例传真实手机尺寸（900×2400 只用于「六行都要渲染」的断言）。
+  Size viewSize = const Size(900, 2400),
 }) async {
   // 六行输入 + 状态行是竖排长列表；默认 800×600 会让底部的行不被 ListView
   // 构建，断言就找不到它们。
-  tester.view.physicalSize = const Size(900, 2400);
+  tester.view.physicalSize = viewSize;
   tester.view.devicePixelRatio = 1.0;
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
@@ -306,5 +324,144 @@ void main() {
     expect(text.contains('未配置（点上面填端点）'), isFalse);
     // 状态行是纯展示：说明里写明这里不发请求。
     expect(text.contains('端点是否已填写（只读；这里不发任何请求）'), isTrue);
+  });
+
+  // ---- 获取可用模型（r8：用输入框当前值问上游，appendV1:false）----
+
+  group('fetch available models', () {
+    testWidgets('base_url empty: no models/fetch call, snackbar asks to fill', (
+      WidgetTester tester,
+    ) async {
+      final _FakeClient fake = await _pump(tester, responses: <String, Map<String, dynamic>>{
+        'models/fetch': <String, dynamic>{
+          'models': <Object?>[
+            <String, dynamic>{'id': 'img-a'},
+          ],
+        },
+      });
+
+      await tester.tap(find.byKey(const ValueKey<String>('image-fetch-models-button')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+
+      expect(fake.countOf('models/fetch'), 0);
+      expect(_texts(tester).contains('请先填写端点基址'), isTrue);
+    });
+
+    testWidgets('uses the CURRENT base_url/api_key (not the saved ones), appendV1:false', (
+      WidgetTester tester,
+    ) async {
+      final _FakeClient fake = await _pump(tester, responses: <String, Map<String, dynamic>>{
+        'models/fetch': <String, dynamic>{
+          'models': <Object?>[
+            <String, dynamic>{'id': 'img-a'},
+            <String, dynamic>{'id': 'img-b'},
+          ],
+        },
+        'settings/update': _updated('model', 'img-b'),
+      });
+
+      // 只在输入框里打字，不失焦（= 没保存）。
+      await tester.enterText(find.byType(TextField).at(0), 'https://gw.example.com/quna-image/v1');
+      await tester.enterText(find.byType(TextField).at(2), 'sk-live');
+      await tester.pump();
+
+      await tester.tap(find.byKey(const ValueKey<String>('image-fetch-models-button')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+
+      final (String, Map<String, dynamic>) call =
+          fake.calls.firstWhere((c) => c.$1 == 'models/fetch');
+      expect(call.$2['baseUrl'], 'https://gw.example.com/quna-image/v1');
+      expect(call.$2['apiKey'], 'sk-live');
+      expect(call.$2['appendV1'], isFalse);
+      // 没有「只因为点了按钮」而发生的保存：settings/update 只可能来自 touch 后的失焦，
+      // 这里只要求按钮本身没有为了拿值去保存（下面选中后才会有一次 model 写回）。
+      expect(fake.calls.where((c) => c.$1 == 'settings/update').where(
+            (c) => ((c.$2['patch'] as Map)['model'] ?? '').isNotEmpty,
+          ),
+          isEmpty);
+      // 列表弹层出现，两个候选都在。
+      expect(find.text('可用生图模型（2）'), findsOneWidget);
+      expect(find.byKey(const ValueKey<String>('image-model-img-a')), findsOneWidget);
+      expect(find.byKey(const ValueKey<String>('image-model-img-b')), findsOneWidget);
+    });
+
+    testWidgets('selecting a model fills the field, saves it, and says so', (
+      WidgetTester tester,
+    ) async {
+      final _FakeClient fake = await _pump(tester, baseUrl: 'https://gw.example.com/v1', responses: <String, Map<String, dynamic>>{
+        'models/fetch': <String, dynamic>{
+          'models': <Object?>[
+            <String, dynamic>{'id': 'img-a'},
+            <String, dynamic>{'id': 'img-b'},
+          ],
+        },
+        'settings/update': _updated('model', 'img-a'),
+      }, viewSize: const Size(900, 1200));
+
+      await tester.tap(find.byKey(const ValueKey<String>('image-fetch-models-button')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+
+      await _tapModelRow(tester, 'img-a');
+
+      expect(_fieldValue(tester, 1), 'img-a');
+      final (String, Map<String, dynamic>) save =
+          fake.calls.firstWhere((c) => c.$1 == 'settings/update');
+      expect((save.$2['patch'] as Map)['model'], 'img-a');
+      expect(_texts(tester).contains('img-a'), isTrue);
+    });
+
+    testWidgets('single model: still asks for a tap and says only one was listed', (
+      WidgetTester tester,
+    ) async {
+      await _pump(tester, baseUrl: 'https://gw.example.com/v1', responses: <String, Map<String, dynamic>>{
+        'models/fetch': <String, dynamic>{
+          'models': <Object?>[
+            <String, dynamic>{'id': 'only-one'},
+          ],
+        },
+        'settings/update': _updated('model', 'only-one'),
+      }, viewSize: const Size(900, 1400));
+
+      await tester.tap(find.byKey(const ValueKey<String>('image-fetch-models-button')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(find.text('可用生图模型（1）'), findsOneWidget);
+      await _tapModelRow(tester, 'only-one');
+      expect(_texts(tester).contains('端点只列出 1 个模型'), isTrue);
+    });
+
+    testWidgets('empty list: snackbar, no sheet, model untouched', (
+      WidgetTester tester,
+    ) async {
+      await _pump(tester, baseUrl: 'https://gw.example.com/v1', responses: <String, Map<String, dynamic>>{
+        'models/fetch': <String, dynamic>{'models': const <Object?>[]},
+      });
+
+      await tester.tap(find.byKey(const ValueKey<String>('image-fetch-models-button')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+
+      expect(_texts(tester).contains('该端点没有列出任何模型'), isTrue);
+      expect(find.text('可用生图模型（0）'), findsNothing);
+    });
+
+    testWidgets('network error: snackbar with the kernel error, no crash', (
+      WidgetTester tester,
+    ) async {
+      await _pump(tester, baseUrl: 'https://gw.example.com/v1', responses: <String, Map<String, dynamic>>{
+        'models/fetch': <String, dynamic>{'throw': 'dial tcp: connection refused'},
+      });
+
+      await tester.tap(find.byKey(const ValueKey<String>('image-fetch-models-button')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
+
+      expect(tester.takeException(), isNull);
+      expect(_texts(tester).contains('获取模型列表失败') || _texts(tester).contains('refused'), isTrue);
+      expect(find.text('可用生图模型（0）'), findsNothing);
+    });
   });
 }

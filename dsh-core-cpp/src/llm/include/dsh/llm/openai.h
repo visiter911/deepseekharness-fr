@@ -839,6 +839,29 @@ inline Json UserContentParts(std::string_view text,
   return Json(std::move(parts));
 }
 
+
+/// 一段 delta 里应发几片思考内容（1.9.30 本地网关实测：同一段文字同时写在
+/// `reasoning_content` 与 `reasoning`，旧实现两个 key 各发一次 -> 界面 "TheThe useruser"）。
+///
+/// 规则：`reasoning_content` 非空就发它；否则 `reasoning` 非空就发它；都空不发。
+/// 这样两字段同时出现时只发一片（协议上它们指同一条思考片段）。
+/// @param delta 流式 delta 对象。
+/// @param out 非空时写入要发的文本。
+/// @returns true 表示调用方应发一片 reasoning delta。
+inline bool PickReasoningDelta(const Json& delta, std::string* out) {
+  const Json* primary = delta.find("reasoning_content");
+  if (primary != nullptr && primary->is_string() && !primary->as_string().empty()) {
+    *out = primary->as_string();
+    return true;
+  }
+  const Json* fallback = delta.find("reasoning");
+  if (fallback != nullptr && fallback->is_string() && !fallback->as_string().empty()) {
+    *out = fallback->as_string();
+    return true;
+  }
+  return false;
+}
+
 }  // namespace llm_headers
 
 /// 配额/余额类措辞判定（原版 `dsh-llm/src/error.ts:158-166` 的

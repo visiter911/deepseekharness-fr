@@ -158,12 +158,23 @@ struct LoopCallbacks {
   /// @param turn 当前轮次（1 起）。
   /// @param step 当前 step（1 起）。
   std::function<void(int turn, int step)> auto_compaction;
+
+  /// 单轮最大 step 数。<=0 或缺省都回落到 [AgentLoop::kMaxSteps]（32）。
+  ///
+  /// 语义与原来的编译期常量逐字节一致：第 max_steps 步跑完后（step >= 上限、
+  /// 仍在循环顶判定），以 kGatewayInternal/"step limit" 收尾。
+  /// 由 Engine 每轮现读设置 general.max_steps 传入，所以改完设置下一轮就生效。
+  int max_steps = 32;
 };
 
 /// 一轮对话的状态机：用户消息 -> (step: 模型 -> 工具)* -> 最终回答。
 class AgentLoop final {
  public:
   /// 单轮最大 step 数：模型可能反复请求工具，超过即视为失控。
+  ///
+  /// 这是**默认值**：真正的上限由 [LoopCallbacks::max_steps] 给出（设置项
+  /// general.max_steps，读取与 clamp 见 Engine 的 ReadMaxSteps）。保留常量
+  /// 是为了「缺省/非法值回落」有一个与原版一致的唯一来源。
   static constexpr int kMaxSteps = 32;
 
   explicit AgentLoop(LoopCallbacks cb);

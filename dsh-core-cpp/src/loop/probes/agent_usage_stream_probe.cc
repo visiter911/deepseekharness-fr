@@ -297,7 +297,8 @@ struct Outcome {
 Outcome Drive(const std::function<void(const Json& request,
                                        const std::function<Status(const Json&)>& push,
                                        std::vector<Json>* events)>& model,
-              const std::function<bool()>& is_cancelled = nullptr) {
+              const std::function<bool()>& is_cancelled = nullptr,
+              int max_steps = 0) {
   Outcome out;
   LoopCallbacks cb;
   cb.list_tools = []() -> std::vector<Json> {
@@ -326,6 +327,8 @@ Outcome Drive(const std::function<void(const Json& request,
     return Status();
   };
   if (is_cancelled != nullptr) cb.is_cancelled = is_cancelled;
+  // 0 = 不覆盖（走 LoopCallbacks 的默认 32），与原版编译期常量行为一致。
+  if (max_steps > 0) cb.max_steps = max_steps;
   AgentLoop loop(std::move(cb));
   out.status = loop.RunTurn("探针输入", "probe-model", "probe-provider");
   return out;
@@ -778,6 +781,34 @@ int main() {
     Check(msgs.empty(), "失败路径不发 assistant/message（既有语义不变）");
   }
 
+  // ===================================================== [R8-S] 单轮步数上限
+  Section("R8-S 单轮步数上限：默认 32；配成 2 时第 2 步跑完即停（step limit）");
+  {
+    // 每一步都请求工具，所以 loop 永远进不了「无工具调用 -> 结束」的分支。
+    auto tool_call_step = [](const Json&, const std::function<Status(const Json&)>& push,
+                             std::vector<Json>*) {
+      push(BlockStart(0, "text"));
+      push(TextDelta(0, "查一下"));
+      push(BlockEnd(0, "text", "查一下"));
+      push(ToolCallsBatch("call_1", "read", "{\"path\":\"a.txt\"}"));
+      push(FinishChunk());
+    };
+    // (1) 默认（不设 max_steps）：跑满 32 步才报 step limit。
+    const Outcome dflt = Drive(tool_call_step);
+    Check(FindEvents(dflt.events, "step/start").size() == 32,
+          "默认上限 = 32 步（旧编译期常量行为不变）");
+    Check(!dflt.status.ok() && dflt.status.message() == "step limit",
+          "默认上限到顶后以 \"step limit\" 收尾（错误码 kGatewayInternal）");
+    Check(FindEvent(dflt.events, "turn/end") != nullptr, "默认路径也发 turn/end（错误收尾）");
+
+    // (2) 配成 2：只有 2 个 step/start，随后报 step limit。
+    const Outcome two = Drive(tool_call_step, nullptr, 2);
+    Check(FindEvents(two.events, "step/start").size() == 2, "max_steps=2 时只有 2 个 step/start");
+    Check(!two.status.ok() && two.status.message() == "step limit",
+          "max_steps=2 的错误文案也是 \"step limit\"");
+    Check(FindEvents(two.events, "tool/result").size() == 2,
+          "max_steps=2 时恰好执行 2 次工具（第 2 步跑完才在循环顶判停）");
+  }
   // ===================================================== [I] 空 content 不发消息
   Section("I 只有 usage、没有内容：仍然不发 assistant/message（既有语义不变）");
   {

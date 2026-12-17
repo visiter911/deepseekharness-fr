@@ -216,6 +216,16 @@ class _ChatPageState extends State<ChatPage> {
   /// 选择器（MethodChannel `dsh/files`）；测试可替换。
   final AttachmentPicker _picker = const AttachmentPicker();
 
+  /// r8：权限 chip 的读写口只建一次。
+  ///
+  /// 流式输出时每 ~16ms 就重建一次控件行；每次 build 都 new 一个读写口，
+  /// 一旦判等失效（例如走了 `_rpc` tear-off 那条分支——Dart 对同一实例的
+  /// 方法 tear-off 不保证 identical）就会 `didUpdateWidget` 清空快照 ->
+  /// chip 先消失再重建，用户看到的就是「权限按钮闪烁」。
+  /// 缓存成字段后 widget 恒等，chip 的快照只在换会话/重连或轮询时才刷新。
+  late final PermissionAccess _permissionAccess =
+      DshClientPermissionAccess(_client);
+
   /// 当前会话的附件草稿（会话变了就新建一份空的）。
   ComposerAttachmentDraft get _attachmentDraft {
     final String sid = _client.sessionId ?? '';
@@ -3184,7 +3194,7 @@ class _ChatPageState extends State<ChatPage> {
                 // 这里接上真正的 settings.permission.mode 读写，chip 才出现。
                 // 按连接句柄判等（DshClientPermissionAccess.==），每次 build
                 // 新建一个实例也不会触发重复读服务端。
-                permission: DshClientPermissionAccess(_client),
+                permission: _permissionAccess,
                 // 运行中且草稿为空 -> 主按钮变「停止」。
                 running: _client.streaming,
                 // rc2 模型目录的逐 provider 失败文案（g3 报告：UI 侧已就绪，只差这一行）。

@@ -33,7 +33,7 @@ struct ImageGenFile {
 /// cb.call_tool）可以放心在模型线程上直接调用。
 class ImageGenTool final {
  public:
-  /// @param base_url  端点基址，如 http://192.168.1.114:18950/out/quna-image/v1
+  /// @param base_url  端点基址，如 https://api.example.com/v1
   ///                  （结尾的 / 会被去掉，内核自己拼 /images/generations）。
   /// @param model     模型 id，空串用内置默认 gpt-image-2.6-sunburst。
   /// @param api_key   可空；空则不发送 Authorization 头。

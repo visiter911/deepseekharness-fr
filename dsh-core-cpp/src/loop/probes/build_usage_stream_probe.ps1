@@ -28,13 +28,17 @@ $lines = @(
   'if errorlevel 1 exit /b 1',
   ('cl /nologo /std:c++20 /EHsc /W4 /utf-8 /permissive- ' + $inc + ' /c "%SRC%\src\loop\assistant_stream.cc" /Fo"%OUT%\assistant_stream.obj"'),
   'if errorlevel 1 exit /b 1',
+  ('cl /nologo /std:c++20 /EHsc /W4 /utf-8 /permissive- ' + $inc + ' /c "%SRC%\src\loop\latest_reminder.cc" /Fo"%OUT%\latest_reminder.obj"'),
+  'if errorlevel 1 exit /b 1',
+  ('cl /nologo /std:c++20 /EHsc /W4 /utf-8 /permissive- ' + $inc + ' /c "%SRC%\src\loop\latest_reminder.cc" /Fo"%OUT%\latest_reminder.obj"'),
+  'if errorlevel 1 exit /b 1',
   ('cl /nologo /std:c++20 /EHsc /W4 /utf-8 /permissive- ' + $inc + ' /c "%SRC%\src\foundation\json.cc" /Fo"%OUT%\json.obj"'),
   'if errorlevel 1 exit /b 1',
   ('cl /nologo /std:c++20 /EHsc /W4 /utf-8 /permissive- ' + $inc + ' /c "%SRC%\src\foundation\status.cc" /Fo"%OUT%\status.obj"'),
   'if errorlevel 1 exit /b 1',
   ('cl /nologo /std:c++20 /EHsc /W4 /utf-8 /permissive- ' + $inc + ' /c "%SRC%\src\loop\probes\agent_usage_stream_probe.cc" /Fo"%OUT%\probe.obj"'),
   'if errorlevel 1 exit /b 1',
-  ('cl /nologo /std:c++20 /EHsc "%OUT%\probe.obj" "%OUT%\agent_loop.obj" "%OUT%\runtime_context.obj" "%OUT%\assistant_stream.obj" "%OUT%\json.obj" "%OUT%\status.obj" /Fe:"%OUT%\agent_usage_stream_probe.exe"'),
+  ('cl /nologo /std:c++20 /EHsc "%OUT%\probe.obj" "%OUT%\agent_loop.obj" "%OUT%\runtime_context.obj" "%OUT%\assistant_stream.obj" "%OUT%\latest_reminder.obj" "%OUT%\json.obj" "%OUT%\status.obj" /Fe:"%OUT%\agent_usage_stream_probe.exe"'),
   'if errorlevel 1 exit /b 1'
 )
 Set-Content -LiteralPath $bat -Value $lines -Encoding ascii
