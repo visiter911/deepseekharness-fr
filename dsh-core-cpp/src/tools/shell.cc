@@ -548,16 +548,23 @@ void AppendCapped(std::string* out, const char* data, std::size_t n) {
 /// 旧代码先截到 kOutputCap 再追加提示，结果比上限多出提示本身）。
 constexpr std::string_view kTruncationNote = "\n[output truncated at 1 MiB]";
 
-/// 按上限收口：满了就**先把尾部让出** kTruncationNote 的长度，再追加提示，
-/// 于是最终 std::string 的长度 ≤ kOutputCap。
-/// @param text 待收口的输出；超过上限时会被就地改成长度恰好的形态。
+/// 按上限收口（POSIX 侧）：**只有触顶才截断并追加提示**，短输出原样返回。
+///
+/// 判据是 `size() >= kOutputCap`：AppendCapped 恰好把正文截在 kOutputCap，
+/// 所以不满 1 MiB 的输出一个字节都不改。43c791f 引入的旧写法无条件
+/// `resize(kOutputCap - note_len)`，把一次 echo 的几行输出 resize 成 1 MiB
+/// （多出来的部分是 NUL），stdout+stderr 合计 2 MiB，下一轮请求直接
+/// CONTEXT_WINDOW_EXCEEDED（1.9.24 回归）。
+/// @param text 已受 AppendCapped 约束的输出；触顶时被就地收口，否则原样不动。
 void ApplyTruncationNote(std::string* text) {
-  // 先在 1 MiB 处截断，再为提示预留 note 的长度（尾部让位），总长恒 ≤ kOutputCap。
-  if (text->size() > kOutputCap) text->resize(kOutputCap);
+  // 判据只看「长度 ≥ 一 MiB」：AppendCapped 恰好把正文截在下限，不满下限的短输出
+  // 一个字节都不改（不补零、不加提示）；旧写法无条件 resize，把几行输出撑成 1 MiB。
+  if (text->size() < kOutputCap) return;
   const std::size_t note_len = kTruncationNote.size();
   const std::size_t keep = kOutputCap > note_len ? kOutputCap - note_len : 0;
-  text->resize(keep);
-  text->append(kTruncationNote.substr(0, kOutputCap > keep ? kOutputCap - keep : 0));
+  if (text->size() > keep) text->resize(keep);  // 把尾部让给提示，不补任何字节
+  text->append(kTruncationNote);
+  if (text->size() > kOutputCap) text->resize(kOutputCap);  // 防御：极端 note 长度
 }
 
 /// 把子进程拖进它自己的进程组（父、子两边都要调一次，谁先谁赢）。

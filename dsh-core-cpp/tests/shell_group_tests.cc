@@ -124,3 +124,26 @@ RUN_TEST(TruncationKeepsOutputWithinCap) {
   EXPECT_TRUE(result.stdout_text.compare(result.stdout_text.size() - tail.size(),
                                         tail.size(), tail) == 0);
 }
+
+/// 一个字符串里有没有 NUL（1.9.24 回归的特征：短输出被 resize 后补零）。
+bool HasNul(const std::string& s) { return s.find('\0') != std::string::npos; }
+
+// 1.9.24 回归：短输出被 ApplyTruncationNote 撑成 1 MiB 再补零（一 echo 三行 → 2 MiB，
+// 下一轮 CONTEXT_WINDOW_EXCEEDED）。判据：短输出的长度、内容与命令一致，且无 NUL、无提示。
+RUN_TEST(ShortOutputPassesThroughUnchanged) {
+  dsh::ShellTool shell;
+  const std::string cmd =
+      "echo \"STDOUT_LINE\"; echo \"STDERR_LINE\" >&2; echo \"cwd=$(pwd)\"; exit 3";
+  const dsh::ShellResult result = shell.Run(RunArgs(cmd, 30000));
+  // stdout 恰是两行（pwd 因 cwd 不同可能不同，这里只锁第一行与长度量级）。
+  EXPECT_TRUE(!HasNul(result.stdout_text));
+  EXPECT_TRUE(!HasNul(result.stderr_text));
+  EXPECT_TRUE(result.stdout_text.rfind("STDOUT_LINE", 0) == 0);
+  EXPECT_EQ(result.stderr_text, std::string("STDERR_LINE\n"));
+  EXPECT_TRUE(result.stdout_text.size() < 64u);
+  EXPECT_TRUE(result.stderr_text.size() == std::string("STDERR_LINE\n").size());
+  EXPECT_EQ(result.exit_code, 3);
+  // 提示只应出现在触顶的输出上。
+  EXPECT_TRUE(result.stdout_text.find("[output truncated") == std::string::npos);
+  EXPECT_TRUE(result.stderr_text.find("[output truncated") == std::string::npos);
+}
