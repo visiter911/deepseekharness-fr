@@ -113,10 +113,55 @@ enum StatsMode {
       value == 'compact' ? StatsMode.compact : StatsMode.detailed;
 }
 
-/// 会话统计条：把 ActivityPill 与 UsagePill 按原版 dock 的 flex 行排出来。
+/// 底部 dock 的整条容器（原始统计条 + 上下文环），按**真实可用宽**决定单行或堆叠。
 ///
-/// 原版 ui-conversation/src/client/skeleton/InputBar.module.css:13-20 的 .dock：
-/// display:flex; align-items:center; justify-content:center; gap:12px; max-width:100%。
+/// 为什么要这一层：原版 `.dock` 是单行 flex，窄屏由 pill 内 `ellipsis` 硬截；
+/// 手机 360/412 宽时两个 `Flexible` 会把每颗 pill 压到一半宽以下（412 屏实测
+/// 每颗只剩 50px），界面只剩「2 轮…」「10…」（真机 1.9.25 截图）。
+///
+/// 判据只认**约束**（LayoutBuilder 的 maxWidth / 子树的固有宽），不写死屏幕阈值：
+/// 放得下就保持原版单行（gap 12），放不下就纵向堆叠，两段各占整行。
+class StatsDockView extends StatelessWidget {
+  const StatsDockView({
+    super.key,
+    required this.pills,
+    required this.meter,
+    this.dockGap = 12,
+  });
+
+  /// 统计条（[StatsPills]）。
+  final Widget pills;
+
+  /// 上下文环；null = 不画（原版 dock 有几项画几项）。
+  final Widget? meter;
+
+  /// 单行时两项之间的间距（原版 `.dock` 的 `gap: 12px`）。
+  final double dockGap;
+
+  @override
+  Widget build(BuildContext context) {
+    final Widget? ring = meter;
+    // 用 `Wrap` 表达原版 `.dock` 的「单行 flex」，**但允许换行**：
+    //
+    //   * 宽度够（宽屏）→ 一行，间距 dockGap，与原来完全一致；
+    //   * 宽度不够（窄屏）→ Wrap 自然把第二项换到下一行，每项各占一行、不再被
+    //     `Flexible` 压成一半宽（真机 1.9.25「2 轮…」「10…」的根因就是那半宽）。
+    //
+    // 为什么不用测量 + 阈值：`Widget` 没有固有宽 API，而 `Row(min) + Flexible`
+    // 拿到的约束是无界宽，猜任何阈值都会在某一档宽度上猜错（412 屏实测每颗只剩
+    // 50px）。Wrap 由框架自己按真实对齐宽度决定换行，不需要任何数字。
+    return Wrap(
+      alignment: WrapAlignment.center,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      runSpacing: dockGap / 2,
+      spacing: dockGap,
+      children: <Widget>[
+        pills,
+        ?ring,
+      ],
+    );
+  }
+}/// display:flex; align-items:center; justify-content:center; gap:12px; max-width:100%。
 /// 两个 slot 条目就是这个 flex 行里的两个子项，gap 12，**不折行** ——
 /// 宽度不够时由 pill 内 .label 的 ellipsis 收缩（ui-chat/src/client/chat/StatsPills.module.css:54-58），
 /// 所以这里也用 Row（不用 Wrap：原版从不换行）。
@@ -141,6 +186,15 @@ class StatsPills extends StatelessWidget {
   /// 宽度/字号轴；为 null 时从 [ChatMetricsScope] 取（单独预览组件时不崩）。
   final ChatMetrics? metrics;
 
+  /// 两颗 pill 并排的最小可用宽（原版 `.dock` 单行）。低于它就上下分行。
+  ///
+  /// 依据（实测，见 r4w 报告）：1x 字号下 activity「2 轮 10 步 · 118 tok/s」
+  /// 与 usage「9.6K tok · 缓存命中 87%」各自自然宽约 150-170px，加 gap 12，
+  /// 单行至少要 12 + 150 + 170 ≈ 340px；这时两颗都不会被省略。
+  /// 360 屏减去 dock 的 2×sideClearance(16) 只剩 328 —— 恰好在门槛之下，
+  /// 所以 360 真机上两个 pill 各分到一半、只剩「2 轮…」「10…」（1.9.25 截图）。
+  static const double kSingleLineMinWidth = 340;
+
   @override
   Widget build(BuildContext context) {
     final ChatMetrics resolved = metrics ?? ChatMetricsScope.of(context);
@@ -151,14 +205,59 @@ class StatsPills extends StatelessWidget {
     // 两颗都可能「不画」（原版 return null）：都不画时整条 dock 不占高度
     // （原版 ui-conversation/src/client/skeleton/InputBar.module.css:31-33 的 .hero .dock:empty { display:none }）。
     if (activity.isEmpty && usagePill.isEmpty) return const SizedBox.shrink();
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      // 原版 dock 的 gap: 12px（ui-conversation/src/client/skeleton/InputBar.module.css:17）。
-      spacing: 12,
-      children: <Widget>[
-        if (!activity.isEmpty) Flexible(child: activity),
-        if (!usagePill.isEmpty) Flexible(child: usagePill),
-      ],
+    // 单颗时不折行（原版 Dock 只有一颗时不会挤）。
+    if (activity.isEmpty || usagePill.isEmpty) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          if (!activity.isEmpty) Flexible(child: activity),
+          if (!usagePill.isEmpty) Flexible(child: usagePill),
+        ],
+      );
+    }
+    // 窄屏：两颗**各占一行**。原版 CSS 的 `.dock` 不折行，窄屏由 pill 内
+    // `text-overflow: ellipsis` 硬截；360 手机上那等于「关键读数只剩前缀」
+    // （1.9.25 截图），用户已经反馈过两次。这里按「可用宽 < kSingleLineMinWidth
+    // 就分行」保住可读性：宽度足够的设备布局与文案逐字不变。
+    //
+    // 为什么用 MediaQuery 宽而不是 LayoutBuilder：dock 外面是
+    // `Row(mainAxisSize: min)` + `Flexible`，StatsPills 拿到的约束是**无界宽**
+    // （这正是它被压成一半的机制），LayoutBuilder 读到的 maxWidth 恒为无穷。
+    // MediaQuery 的宽是屏宽，扣掉 dock 的左右 sideClearance 就是真实可用宽。
+    final MediaQueryData mq = MediaQuery.of(context);
+    final double railWidth = mq.size.width - resolved.sideClearance * 2;
+    // 系统字号放大（textScaler > 1）时单行自然宽按比例增长：1.3x 下两条读数
+    // 合计已超过 412 屏的可用宽，所以判断里把缩放也乘进去（等价于「逻辑可用宽」
+    // 换算到 1x 基准）。
+    final double textScale = mq.textScaler.scale(14) / 14;
+    final double scaledRailWidth = railWidth / (textScale <= 0 ? 1.0 : textScale);
+    return Builder(
+      builder: (BuildContext context) {
+        final bool narrow = scaledRailWidth < kSingleLineMinWidth;
+        if (!narrow) {
+          return Row(
+            mainAxisSize: MainAxisSize.min,
+            // 原版 dock 的 gap: 12px（ui-conversation/src/client/skeleton/InputBar.module.css:17）。
+            spacing: 12,
+            children: <Widget>[
+              Flexible(child: activity),
+              Flexible(child: usagePill),
+            ],
+          );
+        }
+        // 分行：每颗独占整行、居中，pill 有整条 dock 宽可用，读数不再被省略。
+        // `crossAxisAlignment: stretch` 让 pill 拿到满宽（内层 Text 的 ellipsis
+        // 只在真的超过整行时才出现）。
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Align(alignment: Alignment.center, child: activity),
+            const SizedBox(height: 2),
+            Align(alignment: Alignment.center, child: usagePill),
+          ],
+        );
+      },
     );
   }
 }
@@ -299,8 +398,12 @@ class _PillBody extends StatelessWidget {
           Flexible(
             child: Text.rich(
               _pillLabelSpan(reading, style),
-              maxLines: 1,
-              softWrap: false,
+              // 窄屏允许折行：360 手机上单条读数（「2 轮 10 步 · 118 tok/s」约
+              // 245px）比整行可用宽还宽，只保留单行 + ellipsis 会让最后一段
+              // 「118 tok/s」被吃掉（用户反馈两次）。折行后读数完整、点开面板与
+              // 文案一字不变；宽屏上宽度足够，折行从不发生，观感与原版一致。
+              maxLines: 2,
+              softWrap: true,
               overflow: TextOverflow.ellipsis,
             ),
           ),

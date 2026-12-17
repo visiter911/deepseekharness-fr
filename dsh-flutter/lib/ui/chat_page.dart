@@ -2982,19 +2982,17 @@ class _ChatPageState extends State<ChatPage> {
     // （`StatsPills` 在两颗都空时直接返回 `SizedBox.shrink()`，见 stats_pills.dart），
     // 这里用同一条判据：hero + 环不画 + 统计条整条空 → 不占高。
     if (hero && meter == null && pills is SizedBox) return const SizedBox.shrink();
+    // 原版 dock 的 `gap: 12px` 只用于单行；窄屏改由 `StatsPills` 自己按可用宽
+    // 决定分行（统计条与上下文环各占一行）。真机 1.9.25 截图「2 轮…」「10…」：
+    // 单行两个 Flexible 把每颗 pill 压到一半宽以下（412 屏实测每颗只剩 50px）。
     return Padding(
       padding: const EdgeInsets.only(top: 4),
       child: ConstrainedBox(
         constraints: BoxConstraints(minHeight: metrics.secondaryLine(22)),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: <Widget>[
-            Flexible(child: pills),
-            // 原版 dock 的 `gap: 12px`：两项之间的间距。
-            if (!_client.streaming) const SizedBox(width: 12),
-            if (meter != null) Flexible(child: meter),
-          ],
+        child: StatsDockView(
+          dockGap: _client.streaming ? 0 : 12,
+          pills: pills,
+          meter: meter,
         ),
       ),
     );

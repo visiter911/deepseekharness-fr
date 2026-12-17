@@ -901,3 +901,127 @@ RUN_TEST(WsParserAcceptsNormalFrame) {
   EXPECT_TRUE(ready);
   EXPECT_EQ(got.payload, std::string("hello"));
 }
+
+// ---- 1.9.24 真机 CONTEXT_WINDOW_EXCEEDED：一次请求的图片字节预算 ----
+//
+// 现场：历史里一张 2.9 MB 原图 base64 约 3.9M 字符，网关按 1 字符≈1 token 记成
+// 4.2M tokens > 1M 窗口。这里测 llm_headers::PlanImageBudget / ApplyImageBudget
+// 的纯函数行为：纯文本不变、单图超限整张跳过、多图保留最新跳过最旧。
+
+namespace {
+
+/// 造一张 base64 串，内容本身不重要，只要**长度**对应 [raw_bytes] 原始字节。
+dsh::LlmImage ImageOfBytes(std::size_t raw_bytes, const char* media = "image/jpeg") {
+  dsh::LlmImage image;
+  image.media_type = media;
+  // base64：每 3 字节 4 字符，结尾按剩余补 1~2 个 '='。
+  const std::size_t rem = raw_bytes % 3;
+  std::size_t chars = (raw_bytes / 3) * 4 + (rem == 0 ? 0 : 4);
+  image.base64.assign(chars, 'A');
+  if (rem == 2) image.base64.back() = '=';
+  if (rem == 1) {
+    image.base64[image.base64.size() - 1] = '=';
+    image.base64[image.base64.size() - 2] = '=';
+  }
+  return image;
+}
+
+}  // namespace
+
+RUN_TEST(LlmImageBudgetBase64RawBytes) {
+  // 0 / 1 / 2 / 3 字节的 base64 折算（'A' 是合法 base64 字符，长度即行数）。
+  EXPECT_EQ(dsh::llm_headers::Base64RawBytes(std::string_view()), static_cast<std::size_t>(0));
+  EXPECT_EQ(dsh::llm_headers::Base64RawBytes(std::string_view("AAAA")),
+            static_cast<std::size_t>(3));
+  // 4 字符 + 2 个 padding = 1 字节；4 字符 + 1 个 padding = 2 字节。
+  EXPECT_EQ(dsh::llm_headers::Base64RawBytes(std::string_view("AA==")),
+            static_cast<std::size_t>(1));
+  EXPECT_EQ(dsh::llm_headers::Base64RawBytes(std::string_view("AAA=")),
+            static_cast<std::size_t>(2));
+  // 1024 KB 的原始字节编码后大约 1.4M 字符。
+  const std::size_t one_kb = dsh::llm_headers::Base64RawBytes(std::string(1368, 'A'));
+  EXPECT_TRUE(one_kb >= 1020 && one_kb <= 1030);
+}
+
+RUN_TEST(LlmImageBudgetKeepsEverythingUnderBudget) {
+  // 两张 100 KB 的图：合计 200 KB < 512 KB，全部保留，顺序按原顺序。
+  const dsh::llm_headers::LlmImageBudgetResult plan =
+      dsh::llm_headers::PlanImageBudget({ImageOfBytes(100 * 1024), ImageOfBytes(100 * 1024)});
+  EXPECT_EQ(static_cast<int>(plan.kept.size()), 2);
+  EXPECT_EQ(static_cast<int>(plan.dropped_budget.size()), 0);
+  EXPECT_EQ(static_cast<int>(plan.kept[0]), 0);
+  EXPECT_EQ(static_cast<int>(plan.kept[1]), 1);
+  EXPECT_TRUE(plan.kept_bytes <= dsh::llm_headers::kLlmImageBudgetBytes);
+}
+
+RUN_TEST(LlmImageBudgetDropsOversizeSingleImage) {
+  // 单张 2.9 MB（就是真机那张）：超过 512 KB 预算，整张跳过。
+  const dsh::llm_headers::LlmImageBudgetResult plan =
+      dsh::llm_headers::PlanImageBudget({ImageOfBytes(2900u * 1024u)});
+  EXPECT_EQ(static_cast<int>(plan.kept.size()), 0);
+  EXPECT_EQ(static_cast<int>(plan.dropped_oversize.size()), 1);
+  EXPECT_EQ(static_cast<int>(plan.dropped_budget.size()), 1);
+  EXPECT_EQ(dsh::llm_headers::Base64RawBytes(ImageOfBytes(2900u * 1024u).base64),
+            static_cast<std::size_t>(2900u * 1024u));
+}
+
+RUN_TEST(LlmImageBudgetKeepsNewestWhenOverBudget) {
+  // 三张 300 KB：总 900 KB > 512 KB。从新到旧扫，只保留最新那张（索引 2），
+  // 两张更旧的被跳过。
+  const std::vector<dsh::LlmImage> images = {
+      ImageOfBytes(300 * 1024), ImageOfBytes(300 * 1024), ImageOfBytes(300 * 1024)};
+  const dsh::llm_headers::LlmImageBudgetResult plan =
+      dsh::llm_headers::PlanImageBudget(images);
+  EXPECT_EQ(static_cast<int>(plan.kept.size()), 1);
+  EXPECT_EQ(static_cast<int>(plan.kept[0]), 2);
+  EXPECT_EQ(static_cast<int>(plan.dropped_budget.size()), 2);
+  EXPECT_EQ(static_cast<int>(plan.kept_bytes), 300 * 1024);
+}
+
+RUN_TEST(LlmImageBudgetApplyDropsOldAndKeepsNew) {
+  // 就地删图：apply 之后只剩最新一张，且纯文本消息的 content 原样不动。
+  std::vector<dsh::LlmMessage> messages;
+  dsh::LlmMessage older;
+  older.role = "user";
+  older.content = "旧图";
+  older.images.push_back(ImageOfBytes(100 * 1024));
+  older.images.push_back(ImageOfBytes(100 * 1024));
+  dsh::LlmMessage newest;
+  newest.role = "user";
+  newest.content = "最新";
+  newest.images.push_back(ImageOfBytes(100 * 1024));
+  dsh::LlmMessage text_only;
+  text_only.role = "user";
+  text_only.content = "只有文字";
+  messages = {older, text_only, newest};
+  const std::size_t dropped = dsh::llm_headers::ApplyImageBudget(&messages);
+  // 两张 100 KB + 一张 100 KB，各自都在 512 KB 预算内；纯文本消息不计、不删。
+  EXPECT_EQ(dropped, static_cast<std::size_t>(0));
+  EXPECT_EQ(static_cast<int>(messages[0].images.size()), 2);
+  EXPECT_EQ(static_cast<int>(messages[2].images.size()), 1);
+  // 纯文本消息（没有 images）完全不受影响：文本、角色都不动。
+  EXPECT_EQ(messages[1].content, std::string("只有文字"));
+  EXPECT_EQ(static_cast<int>(messages[1].images.size()), 0);
+  // 最新那张原样保留。
+  EXPECT_EQ(dsh::llm_headers::Base64RawBytes(messages[2].images[0].base64),
+            static_cast<std::size_t>(100 * 1024));
+}
+
+RUN_TEST(LlmImageBudgetPureTextUnchanged) {
+  // 全纯文本请求：预算函数是恒等操作（不删任何东西，返回 0）。
+  std::vector<dsh::LlmMessage> messages;
+  dsh::LlmMessage a;
+  a.role = "user";
+  a.content = "你好";
+  messages.push_back(a);
+  EXPECT_EQ(dsh::llm_headers::ApplyImageBudget(&messages), static_cast<std::size_t>(0));
+  EXPECT_EQ(messages[0].content, std::string("你好"));
+  EXPECT_TRUE(messages[0].images.empty());
+}
+
+RUN_TEST(LlmImageBudgetEmptyMessagesNoCrash) {
+  // 空请求 / 空指针：不崩、返回 0。
+  std::vector<dsh::LlmMessage> empty;
+  EXPECT_EQ(dsh::llm_headers::ApplyImageBudget(&empty), static_cast<std::size_t>(0));
+  EXPECT_EQ(dsh::llm_headers::ApplyImageBudget(nullptr), static_cast<std::size_t>(0));
+}

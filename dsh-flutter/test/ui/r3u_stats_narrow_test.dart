@@ -73,7 +73,9 @@ void main() {
     ).first,
       isNotNull,
     );
-    expect(para.size.height, lessThanOrEqualTo(20 * 2), reason: '单行高度（不换行）');
+    // 新契约（r4w）：窄屏允许折行（最多 2 行），这样手机 360/412 宽时读数完整；
+    // 120px 这种极窄仍会超出 2 行而在末尾截断（didExceedMaxLines 已在上方断言）。
+    expect(para.size.height, lessThanOrEqualTo(20 * 2 + 1), reason: '最多两行');
     // 图标不参与收缩：仍按 14px 画。
     final Size icon = tester.getSize(find.byIcon(Icons.speed_outlined));
     expect(icon.width, 14);
@@ -110,7 +112,9 @@ void main() {
     expect(row, findsOneWidget);
     final RichText rich = tester.widget<RichText>(row);
     expect(rich.text.toPlainText(), contains('4.3K tok'));
-    expect(rich.maxLines, 1);
+    // 新契约（r4w）：整段仍是一个 label（单个末尾省略号），但最大行数放宽到 2，
+    // 让手机窄屏能折行显示完整读数，而不是只剩「10…」这种前缀。
+    expect(rich.maxLines, 2);
     expect(rich.overflow, TextOverflow.ellipsis);
   });
 

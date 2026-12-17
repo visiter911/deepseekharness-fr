@@ -7,6 +7,7 @@
 //   * 思考（reasoning）与正文用同一个 delta 结构区分，避免上层拼接时混淆。
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -503,6 +504,104 @@ class OpenAiClient final {
 /// 同口径；复制两份实现迟早在某一条规则上漂移（例如一处过滤 CR、一处不过滤），
 /// 那正好是安全边界。这里只依赖标准库，任何调用方都能直接用，也便于单测。
 namespace llm_headers {
+/// 一次请求可携带的图片原始字节总预算（1.9.24 真机 CONTEXT_WINDOW_EXCEEDED）。
+///
+/// 为什么按**原始字节**而不是 base64 长度：用户直传的是附件库里的原字节，
+/// 到这一步才 base64；512 KB 原始字节编码后约 699 KB 字符（base64 膨胀 4/3）。
+/// 若网关按「1 字符约 1 token」计（1.9.24 现场即如此：约 4.2M 字符被记成
+/// 4.2M tokens），这条预算对应**约 700K token 级**的上限，在 1M 上下文里留约
+/// 300K 余量给对话正文与输出。这不是「512K tokens」的承诺，是字节口径。
+inline constexpr std::size_t kLlmImageBudgetBytes = 512u * 1024u;
+
+/// 一段 base64 串对应的原始字节数（不含 padding）。
+/// @param base64 标准 base64（可含 '=' padding）。
+/// @returns 原始字节数；按 4 字符一组折算。
+inline std::size_t Base64RawBytes(std::string_view base64) {
+  std::size_t padding = 0;
+  while (padding < 2 && padding < base64.size() &&
+         base64[base64.size() - 1 - padding] == '=') {
+    ++padding;
+  }
+  const std::size_t usable = base64.size() - padding;
+  return usable / 4 * 3 + (usable % 4 == 2 ? 1 : usable % 4 == 3 ? 2 : 0);
+}
+
+/// 一次请求的图片裁剪结果（纯数据，便于日志与单测）。
+struct LlmImageBudgetResult {
+  /// 保留的图片索引：按**原顺序**排列（每条消息内相对它自己的 images）。
+  std::vector<std::size_t> kept;
+  /// 因总预算被跳过的图片索引。
+  std::vector<std::size_t> dropped_budget;
+  /// 因单张就超预算被跳过的图片索引（dropped_budget 的子集）。
+  std::vector<std::size_t> dropped_oversize;
+  /// 保留下来的原始字节合计。
+  std::size_t kept_bytes = 0;
+};
+
+/// 给**一条消息**的图片做字节预算：保留最新的、跳过最旧的。
+///
+/// 规则（从后往前扫）：
+///   1. 单张原始字节就超过 [budget] 的，整张跳过（记 dropped_oversize）；
+///   2. 累加会超过 [budget] 的，跳过该张并继续看更旧的；
+///   3. 没有图片的消息完全不受影响。
+///
+/// 为什么跳过最旧的：最近的图才是用户此刻在问的东西；历史里一张 2.9 MB 的图
+/// 不该让当前会话从此永远 400（1.9.24 真机就是历史里的原图撑爆整轮）。
+/// 被跳过的图在请求里表现为「没有这张图」——正文里原有的占位文本仍在。
+/// @param images 该消息的图片。
+/// @param budget 原始字节总预算，默认 [kLlmImageBudgetBytes]。
+/// @returns 保留/跳过的索引与实际发出字节数。
+inline LlmImageBudgetResult PlanImageBudget(
+    const std::vector<LlmImage>& images,
+    std::size_t budget = kLlmImageBudgetBytes) {
+  LlmImageBudgetResult result;
+  std::size_t remaining = budget;
+  for (std::size_t i = images.size(); i-- > 0;) {
+    const std::size_t raw = Base64RawBytes(images[i].base64);
+    if (raw > budget) {
+      result.dropped_oversize.push_back(i);
+      result.dropped_budget.push_back(i);
+      continue;
+    }
+    if (raw > remaining) {
+      result.dropped_budget.push_back(i);
+      continue;
+    }
+    remaining -= raw;
+    result.kept_bytes += raw;
+    result.kept.push_back(i);
+  }
+  // 扫描是「新到旧」，翻回来让 kept 按原顺序；dropped 保持「从新到旧」的删除序。
+  std::reverse(result.kept.begin(), result.kept.end());
+  return result;
+}
+
+/// 按 [PlanImageBudget] 就地删掉要跳过的图片。
+///
+/// 只动 images，不碰 content / tool_calls / role —— 纯文本消息完全不受影响。
+/// 调用时机：一次请求的 lreq.messages **全部建好之后**（engine.cc 的收集点与
+/// llm/stream 中间件都经此处），OpenAI 与 Anthropic 两条序列化路径都拿同一份结果。
+/// @param messages 要就地修改的请求消息。
+/// @param budget 原始字节总预算。
+/// @returns 实际删掉了几张。
+inline std::size_t ApplyImageBudget(std::vector<LlmMessage>* messages,
+                                   std::size_t budget = kLlmImageBudgetBytes) {
+  if (messages == nullptr) return 0;
+  std::size_t dropped = 0;
+  for (auto& message : *messages) {
+    if (message.images.empty()) continue;
+    const LlmImageBudgetResult plan = PlanImageBudget(message.images, budget);
+    // 从后往前删：索引不会因为前面的删除而失效。
+    for (std::size_t k = plan.dropped_budget.size(); k-- > 0;) {
+      const std::size_t idx = plan.dropped_budget[k];
+      if (idx < message.images.size()) {
+        message.images.erase(message.images.begin() + static_cast<std::ptrdiff_t>(idx));
+        ++dropped;
+      }
+    }
+  }
+  return dropped;
+}
 
 /// 去掉两侧的空格与制表符（不处理换行：换行属于切行阶段的活）。
 inline std::string_view TrimSpaces(std::string_view s) {

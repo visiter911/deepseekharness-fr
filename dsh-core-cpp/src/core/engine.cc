@@ -5948,6 +5948,27 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
       }
     }
 
+    // ---- 图片字节预算（1.9.24 真机 CONTEXT_WINDOW_EXCEEDED）----
+    //
+    // 现场：历史里一张约 2.9 MB 的原图，base64 后约 3.9M 字符；网关按约 1 字符
+    // 1 token 计，于是 4.2M tokens > 1M 上下文窗口，整轮直接 400。会话本身只有
+    // 两轮十步、统计约 10K token —— 撑爆的全是图片。
+    //
+    // 此处是**所有**图片进请求的唯一汇合点。实际消费图片的只有 OpenAI 路径
+    // （openai.cc 的 UserContentParts 把 m.images 投影成 image_url）；Anthropic
+    // 路径（anthropic.cc）**完全不读 images**、只发文本，所以风险本来只在
+    // OpenAI 路径上，而这里正是那条路径拿到的全部图片。纯文本消息没有 images，
+    // 裁剪函数对它是恒等操作。
+    // 口径见 llm_headers::kLlmImageBudgetBytes：512 KB **原始字节**，base64 后约
+    // 700 KB 字符 ≈ 700K token 级，给 1M 窗口留约 300K 余量。
+    {
+      const std::size_t dropped = llm_headers::ApplyImageBudget(&lreq.messages);
+      if (dropped > 0) {
+        std::fprintf(stderr, "[llm] 图片超出字节预算，跳过最旧的 %zu 张（预算 %zu 字节）\n",
+                     dropped, llm_headers::kLlmImageBudgetBytes);
+      }
+    }
+
     // ---- llm/stream 中间件：发请求前先过一遍插件链 ----
     //
     // 时机在 lreq.messages 建好**之后**、发请求之前：插件能就地改 messages
@@ -6033,6 +6054,9 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
             if (lm.role.empty()) continue;
             lreq.messages.push_back(std::move(lm));
           }
+          // 中间件重建的消息**不带图片**（重投影只认 text/tool-call/reasoning），
+          // 因此图片预算不会被它绕过；这里再过一次只是防御性调用，纯文本时恒等。
+          llm_headers::ApplyImageBudget(&lreq.messages);
           llm_stream_handle = handle;
           adopted = true;
           std::fprintf(stderr, "[llm] llm/stream middleware on (messages=%zu)\n",

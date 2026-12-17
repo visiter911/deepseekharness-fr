@@ -2,6 +2,11 @@ package com.deepseek.dsh_flutter
 
 import android.Manifest
 import android.app.Activity
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.media.ExifInterface
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -46,6 +51,9 @@ class MainActivity : FlutterActivity() {
     /** 选择模式的 MIME 过滤（null = 任意文件）。 */
     private var pickMimeTypes: Array<String>? = null
 
+    /** 本次选择是否要压缩图片（pickImages=true，pickFiles=false）。 */
+    private var pickCompressImages: Boolean = false
+
     companion object {
         private const val PERMISSION_REQUEST_CODE = 4701
         private const val PICK_REQUEST_CODE = 4702
@@ -54,6 +62,31 @@ class MainActivity : FlutterActivity() {
 
         /** 单次选择的总字节上限：防止把缓存写爆。 */
         private const val MAX_PICK_TOTAL_BYTES = 512L * 1024 * 1024
+
+        // ---- 图片入库前的规范化（1.9.24 真机 CONTEXT_WINDOW_EXCEEDED）----
+        //
+        // 现场：一张 2.9 MB 的原图原样 base64 进请求 ≈ 3.9M 字符，网关按约 1 字符
+        // 1 token 计 → 4.2M tokens，超过 1M 上下文窗口，整轮 400。
+        // 做法与系统相册缩略图同口径：限定最长边 + JPEG 有损压缩；
+        // 内核侧还有一道总预算兜底（llm_headers::kLlmImageBudgetBytes），两边都守。
+        /** 图片最长边上限（像素）。1568 是主流多模态蒸馏的常用上限。 */
+        private const val IMAGE_MAX_EDGE_PX = 1568
+
+        /** JPEG 起始质量。 */
+        private const val IMAGE_JPEG_QUALITY_START = 80
+
+        /** 压缩后目标体积：超过就继续降质量 / 缩边。 */
+        private const val IMAGE_TARGET_BYTES = 300L * 1024
+
+        /** 质量下降的下限；到下限仍超目标就缩边重试。 */
+        private const val IMAGE_JPEG_QUALITY_FLOOR = 45
+
+        /** 缩边的步长（百分比）。 */
+        private const val IMAGE_SHRINK_STEP_PCT = 80
+
+        /** 最多缩边几轮（每轮乘 0.8）。 */
+        private const val IMAGE_SHRINK_ROUNDS = 4
+
     }
     private fun prepareSslAssets() {
         // 注意：内核的 homeDir 是 `appSupportDir()`，它返回
@@ -170,8 +203,9 @@ class MainActivity : FlutterActivity() {
         filesChannel.setMethodCallHandler { call, result ->
             when (call.method) {
                 // 两者都允许多选；pickImages 只给图片 / 视频的 MIME 过滤。
-                "pickImages" -> launchPicker(arrayOf("image/*", "video/*"), result)
-                "pickFiles" -> launchPicker(null, result)
+                // pickImages：图片压缩后再入库；pickFiles：文件附件按原样。
+                "pickImages" -> launchPicker(arrayOf("image/*", "video/*"), true, result)
+                "pickFiles" -> launchPicker(null, false, result)
                 else -> result.notImplemented()
             }
         }
@@ -356,12 +390,17 @@ class MainActivity : FlutterActivity() {
      * EXTRA_ALLOW_MULTIPLE；ACTION_GET_CONTENT 在部分 ROM 上只回一条、授权也只到
      * 本次会话。minSdk 24 起都可用，这里不按 API 分流，选最稳的一种。
      */
-    private fun launchPicker(mimeTypes: Array<String>?, result: MethodChannel.Result) {
+    private fun launchPicker(
+        mimeTypes: Array<String>?,
+        compressImages: Boolean,
+        result: MethodChannel.Result,
+    ) {
         if (pickResult != null) {
             result.success(emptyList<Map<String, Any>>())
             return
         }
         pickMimeTypes = mimeTypes
+        pickCompressImages = compressImages
         pickResult = result
         try {
             val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -409,9 +448,11 @@ class MainActivity : FlutterActivity() {
         }
         val out = mutableListOf<Map<String, Any>>()
         var total = 0L
+        // 记住本次是否要压缩图片：pickImages=true / pickFiles=false。
+        val compressImages = pickCompressImages
         for (uri in uris) {
             try {
-                val name = displayName(uri)
+                val declaredName = displayName(uri)
                 val declaredSize = sizeOf(uri)
                 if (declaredSize > 0 && total + declaredSize > MAX_PICK_TOTAL_BYTES) {
                     pending.error(
@@ -421,12 +462,32 @@ class MainActivity : FlutterActivity() {
                     )
                     return
                 }
-                // 同名冲突加序号：同一张图选两次也不会互相覆盖。
-                val target = File(dir, uniqueName(dir, name))
-                val input = contentResolver.openInputStream(uri)
-                if (input == null) continue
-                input.use { src ->
-                    target.outputStream().use { dst -> src.copyTo(dst, 64 * 1024) }
+                val declaredType = contentResolver.getType(uri) ?: "application/octet-stream"
+                // 图片走压缩路径（1.9.24）：解码 → EXIF 旋转 → 限最长边 → JPEG；
+                // 解不出（GIF/视频/损坏/超大解码失败）就原样复制，交给内核预算兜底。
+                val compressed: PickedImage? =
+                    if (compressImages && declaredType.startsWith("image/")) {
+                        compressImage(uri, declaredName, dir)
+                    } else {
+                        null
+                    }
+                val target: File
+                val name: String
+                val mimeType: String
+                if (compressed != null) {
+                    target = compressed.file
+                    name = compressed.name
+                    mimeType = "image/jpeg"
+                } else {
+                    // 同名冲突加序号：同一张图选两次也不会互相覆盖。
+                    name = declaredName
+                    target = File(dir, uniqueName(dir, name))
+                    val input = contentResolver.openInputStream(uri)
+                    if (input == null) continue
+                    input.use { src ->
+                        target.outputStream().use { dst -> src.copyTo(dst, 64 * 1024) }
+                    }
+                    mimeType = declaredType
                 }
                 total += target.length()
                 out.add(
@@ -434,7 +495,7 @@ class MainActivity : FlutterActivity() {
                         "uri" to uri.toString(),
                         "name" to name,
                         "size" to target.length(),
-                        "mimeType" to (contentResolver.getType(uri) ?: "application/octet-stream"),
+                        "mimeType" to mimeType,
                         "path" to target.absolutePath,
                     ),
                 )
@@ -442,7 +503,167 @@ class MainActivity : FlutterActivity() {
                 // 单个失败不影响其余：跳过即可。
             }
         }
+        pickCompressImages = false
         pending.success(out)
+    }
+
+    /** 压缩后落盘的结果：文件名与文件本身。 */
+    private class PickedImage(val file: File, val name: String)
+
+
+    /**
+     * 把一张图片压缩后写进 [dir]（1.9.24 真机 CONTEXT_WINDOW_EXCEEDED）。
+     *
+     * 流程：只读尺寸做采样解码 → EXIF 旋转 → 限最长边 1568 → JPEG（质量 80 起，
+     * 仍超 300 KB 就逐级降质量到 45，再不达标就每轮缩到 80% 再压，最多 4 轮）。
+     * alpha 图（PNG/WebP）铺白底再转 JPEG；GIF/动图解不出多帧、HEIC 可能解不出，
+     * 一律返回 null 让调用方原样复制（内核的图片总预算仍会兜住）。
+     *
+     * @returns 落盘的文件与建议名（扩展名 .jpg）；无法安全压缩时返回 null。
+     */
+    private fun compressImage(uri: Uri, originalName: String, dir: File): PickedImage? {
+        val bitmap = decodeBounded(uri) ?: return null
+        var oriented: Bitmap? = null
+        try {
+            oriented = applyExifOrientation(uri, bitmap)
+            val base = if (oriented !== bitmap) oriented else bitmap
+            var current = base
+            var currentScaleIsOurs = false
+            var round = 0
+            var encoded: ByteArray
+            while (true) {
+                encoded = encodeJpeg(current, IMAGE_JPEG_QUALITY_START)
+                if (encoded.size <= IMAGE_TARGET_BYTES) break
+                var quality = IMAGE_JPEG_QUALITY_START - 15
+                var hit = false
+                while (quality >= IMAGE_JPEG_QUALITY_FLOOR) {
+                    encoded = encodeJpeg(current, quality)
+                    if (encoded.size <= IMAGE_TARGET_BYTES) {
+                        hit = true
+                        break
+                    }
+                    quality -= 15
+                }
+                if (hit) break
+                if (round >= IMAGE_SHRINK_ROUNDS) break
+                val w = maxOf(1, current.width * IMAGE_SHRINK_STEP_PCT / 100)
+                val h = maxOf(1, current.height * IMAGE_SHRINK_STEP_PCT / 100)
+                val next = Bitmap.createScaledBitmap(current, w, h, true)
+                // 上一轮若是我们自己缩出来的图，缩完就可以回收；原图要留到 finally。
+                if (currentScaleIsOurs && current !== base) current.recycle()
+                current = next
+                currentScaleIsOurs = true
+                round++
+            }
+            val stem = originalName.substringBeforeLast('.', originalName)
+            val name = uniqueName(dir, sanitize(stem) + ".jpg")
+            val file = File(dir, name)
+            file.outputStream().use { it.write(encoded) }
+            return PickedImage(file, name)
+        } finally {
+            if (oriented != null && oriented !== bitmap) oriented.recycle()
+            bitmap.recycle()
+        }
+    }
+
+    /**
+     * 只按尺寸采样解码，避免把 8000px 的原图整张读进内存。
+     *
+     * 先用 inJustDecodeBounds 读宽高，再按 [IMAGE_MAX_EDGE_PX] 算 inSampleSize（2 的幂）。
+     */
+    private fun decodeBounded(uri: Uri): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        try {
+            contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, bounds)
+            }
+        } catch (_: Throwable) {
+            return null
+        }
+        val w = bounds.outWidth
+        val h = bounds.outHeight
+        if (w <= 0 || h <= 0) return null
+        var sample = 1
+        val longest = maxOf(w, h)
+        while (longest / (sample * 2) >= IMAGE_MAX_EDGE_PX) sample *= 2
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val decoded = try {
+            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        // 采样后若最长边仍超上限，再精确缩一次（采样只能按 2 的幂，可能不够）。
+        val lw = maxOf(decoded.width, decoded.height)
+        if (lw <= IMAGE_MAX_EDGE_PX) return decoded
+        val scale = IMAGE_MAX_EDGE_PX.toFloat() / lw.toFloat()
+        val nw = maxOf(1, (decoded.width * scale).toInt())
+        val nh = maxOf(1, (decoded.height * scale).toInt())
+        val scaled = Bitmap.createScaledBitmap(decoded, nw, nh, true)
+        if (scaled !== decoded) decoded.recycle()
+        return scaled
+    }
+
+    /** 按 EXIF 方向旋转/翻转（手机竖拍的照片像素是横的，不转会躺倒）。 */
+    private fun applyExifOrientation(uri: Uri, bitmap: Bitmap): Bitmap {
+        val orientation = try {
+            contentResolver.openInputStream(uri)?.use { stream ->
+                ExifInterface(stream).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL,
+                )
+            } ?: ExifInterface.ORIENTATION_NORMAL
+        } catch (_: Throwable) {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+        val matrix = android.graphics.Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+            else -> return bitmap
+        }
+        return try {
+            Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        } catch (_: Throwable) {
+            bitmap
+        }
+    }
+
+    /**
+     * 编码成 JPEG；带 alpha 的图先铺白底（JPEG 没有透明通道，否则透明处变黑）。
+     *
+     * @param quality 0..100 的 JPEG 质量。
+     * @returns 编码后的字节。
+     */
+    private fun encodeJpeg(source: Bitmap, quality: Int): ByteArray {
+        val opaque = source.hasAlpha()
+        val out = java.io.ByteArrayOutputStream()
+        if (opaque) {
+            val flattened = Bitmap.createBitmap(
+                source.width, source.height, Bitmap.Config.ARGB_8888,
+            )
+            val canvas = Canvas(flattened)
+            canvas.drawColor(Color.WHITE)
+            canvas.drawBitmap(source, 0f, 0f, null)
+            flattened.compress(Bitmap.CompressFormat.JPEG, quality, out)
+            flattened.recycle()
+        } else {
+            source.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        }
+        return out.toByteArray()
     }
 
     /** 显示名：先查 OpenableColumns，查不到退回 URI 末段。 */
