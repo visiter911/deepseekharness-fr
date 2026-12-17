@@ -79,9 +79,37 @@ const NOTES = {
     lines: ['上一轮构建，保留作回退'],
   },
 
+  'DSH-1.9.29-arm64-v8a.apk': {
+    title: 'DSH 1.9.29 · arm64-v8a',
+    tag: '推荐',
+    lines: [
+      '真机（绝大多数安卓手机/平板）用这个',
+      'pwsh 的 PATH 改为 App 内绝对路径 shim：启动时在 HOME/bin 下按已知命令名逐个建 wrapper 并前置 PATH，不再依赖枚举 /system/bin——避免在受限目录里枚举失败导致命令全找不到（本轮随本包内置的 pwsh 宿主一起生效）',
+      '「+」菜单新增「授权文件给 Agent」：用系统文件选择器逐次授权，取持久 URI 权限，把选中的文档复制到会话工作区的 _grants/，agent 的 read/glob/grep 用相对路径即可读到',
+      'SAF 授权范围只限你**亲手选中**的文档（Downloads、相册、其他 App 通过系统文档提供者暴露的文件）；不能读取系统或其它应用的私有数据，也不会遍历或整盘复制',
+      '实测（x86_64 模拟器，versionCode 4050）：新宿主 VERSION 455B8522A562-202612180003、_pwsh_host.dll 17408 B；home/bin 下有 38 个 shim；`Get-Command sh -CommandType Application` 返回 home/bin/sh，`sh -c "echo OK"` 输出 OK、exit=0',
+      '实测注意事项：首次调用 sh 时出现过一次 pwsh 宿主 SIGABRT，自动重启重试后成功；随后 7 次 sh 调用全部干净。该 SIGABRT 仍是已知未解问题',
+      'SAF 实测：+ → 授权文件给 Agent → DocumentsUI 的 Downloads 里选 saf_test_1929.txt → 提示「已授权 1 个文件给 Agent：_grants/saf_test_1929.txt」；workspace/_grants/saf_test_1929.txt 存在（18 B，内容 SAF_GRANT_1929_OK），agent 的 glob 能找到、read 返回同一内容',
+      'SAF 只在你自己点「授权文件给 Agent」时弹系统选择器，agent 不会主动请求选文件；每次授权写一个新的 _grants 目录（同一工作区多次授权互不覆盖）；只能读你亲手选中的文档，不能读系统或其它应用私有数据',
+      '旧会话中已生成的坏历史仍需新建或压缩会话',
+      'versionCode 2050',
+    ],
+  },
+  'DSH-1.9.29-x86_64.apk': {
+    title: 'DSH 1.9.29 · x86_64',
+    tag: '模拟器',
+    lines: [
+      '安卓模拟器 / x86 设备用这个',
+      '与 arm64 版功能完全相同，只是 ABI 不同',
+      '同样包含 pwsh PATH shim 与「授权文件给 Agent」（SAF 逐次授权 → 复制到 workspace/_grants）',
+      '实测通过（模拟器，vC 4050）：pwsh PATH shim 可用（38 个 shim、`sh -c "echo OK"` → OK/exit=0；首次 sh 曾出现一次宿主 SIGABRT，自动重试后正常）；SAF 授权 → workspace/_grants 后 agent 能 glob/read 到同一内容',
+      'SAF 仅在你点击「授权文件给 Agent」时触发，agent 不会主动请求；每次授权新建 _grants 目录；只读你选中的文档，不能读系统或其他应用私有数据',
+      'versionCode 4050',
+    ],
+  },
   'DSH-1.9.28-arm64-v8a.apk': {
     title: 'DSH 1.9.28 · arm64-v8a',
-    tag: '推荐',
+    tag: '历史',
     lines: [
       '真机（绝大多数安卓手机/平板）用这个',
       'shell 输出上限对齐原版：默认 64,000 字节/流（此前是 1 MiB），保留尾部；完整输出落 spill 文件（单流上限 64 MiB），被截断时在文本尾部给出 `[output truncated; full output: <路径>]`，模型可按路径读全文',
@@ -97,7 +125,7 @@ const NOTES = {
   },
   'DSH-1.9.28-x86_64.apk': {
     title: 'DSH 1.9.28 · x86_64',
-    tag: '模拟器',
+    tag: '历史',
     lines: [
       '安卓模拟器 / x86 设备用这个',
       '与 arm64 版功能完全相同，只是 ABI 不同',

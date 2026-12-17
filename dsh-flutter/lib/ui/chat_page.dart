@@ -16,6 +16,7 @@ import '../dsh/slash_command.dart';
 import '../dsh/paths.dart';
 import '../dsh/attachment_picker.dart'
     show AttachmentPicker, PickOutcome;
+import '../dsh/attachment_picker.dart' show GrantOutcome, GrantedFile, grantedErrorText;
 import '../dsh/composer_attachments.dart'
     show ComposerAttachmentKind, ComposerAttachmentsRail;
 import 'composer_attachment_draft.dart'
@@ -231,15 +232,20 @@ class _ChatPageState extends State<ChatPage> {
     setState(() {});
   }
 
-  /// `+` 菜单里的「选择图片 / 选择文件」：开原生选择器并上传。
+  /// `+` 菜单里的「选择图片 / 选择文件 / 授权文件给 Agent」：开原生选择器。
   ///
-  /// 取消什么也不做；异常/上传失败用 SnackBar 或卡片状态提示，不崩。
+  /// 前两条走「随消息上传」；第三条（r6 SAF）把选中的文档复制进工作区 `_grants/`，
+  /// 只给 agent 留可读副本，不进待发附件。取消什么也不做；失败用 SnackBar 提示。
   Future<void> _pickAttachments(SkillSlashAttachment action) async {
     // 先收起菜单，避免选择器返回后又弹回来。
     setState(() {
       _slashQuery = null;
       _slashIndex = 0;
     });
+    if (action == SkillSlashAttachment.grant) {
+      await _grantFilesToAgent();
+      return;
+    }
     final PickOutcome outcome = action == SkillSlashAttachment.image
         ? await _picker.pickImages()
         : await _picker.pickFiles();
@@ -275,6 +281,46 @@ class _ChatPageState extends State<ChatPage> {
         const SnackBar(content: Text('有附件上传失败，可点击重试或移除')),
       );
     }
+  }
+
+
+  /// r6 SAF：让用户选文档，App 复制进 `<workspace>/_grants/`，给 agent 留可读副本。
+  ///
+  /// 与「选择文件」不同：这条**不上传**、不进待发附件，只把副本交给 agent
+  /// （read/glob/grep 用提示里的相对路径读）。取消静默；部分失败按条给回执。
+  Future<void> _grantFilesToAgent() async {
+    final String root = _client.currentWorkspacePath ?? '';
+    if (root.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('还没有工作目录，无法授权文件给 Agent')),
+      );
+      return;
+    }
+    final GrantOutcome outcome = await _picker.grantFiles(root);
+    if (!mounted) return;
+    if (outcome.error != null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(outcome.error!)),
+      );
+      return;
+    }
+    if (outcome.cancelled) return;
+    final List<GrantedFile> failed =
+        outcome.items.where((GrantedFile f) => !f.ok).toList();
+    final List<GrantedFile> ok =
+        outcome.items.where((GrantedFile f) => f.ok).toList();
+    final StringBuffer text = StringBuffer();
+    if (ok.isNotEmpty) {
+      text.write(ok.length == 1
+          ? '已授权 1 个文件给 Agent：${ok.first.relativeTo(root)}'
+          : '已授权 ${ok.length} 个文件给 Agent（在 ${ok.first.relativeTo(root).split('/').first}/ 下）');
+    }
+    if (failed.isNotEmpty) {
+      if (text.isNotEmpty) text.write('；');
+      text.write('${failed.length} 个失败：${grantedErrorText(failed.first.error)}');
+    }
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(text.toString())));
   }
 
   /// 重传一条失败的附件。
@@ -1404,6 +1450,8 @@ class _ChatPageState extends State<ChatPage> {
                                 : const <SkillSlashAttachment>[
                                     SkillSlashAttachment.image,
                                     SkillSlashAttachment.file,
+                                    // r6 SAF：把文件复制进工作区 `_grants/`，给 agent 读。
+                                    SkillSlashAttachment.grant,
                                   ],
                             onPickAttachment: _pickAttachments,
                           ),

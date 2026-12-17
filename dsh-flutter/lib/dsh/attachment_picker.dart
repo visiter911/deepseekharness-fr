@@ -64,6 +64,72 @@ class PickedAttachment {
   Future<List<int>> readBytes() => File(path).readAsBytes();
 }
 
+/// 一次「授权文件给 Agent」的结果条目（r6 SAF 逐次授权）。
+///
+/// 与 [PickedAttachment] 的区别：那条是随消息上传到附件库；这条是**复制进工作区**
+/// `<workspace>/_grants/` 的副本，agent 的 read/glob/grep 用相对路径就能读。
+class GrantedFile {
+  const GrantedFile({
+    required this.name,
+    required this.path,
+    required this.size,
+    required this.mimeType,
+    required this.uri,
+    this.error,
+  });
+
+  /// 副本文件名（落在 `_grants/` 里）。
+  final String name;
+
+  /// 副本的绝对路径；失败为空。
+  final String path;
+
+  final int size;
+  final String mimeType;
+  /// 原始 content:// URI（只作诊断）。
+  final String uri;
+
+  /// 失败码（`open_failed` / 异常类名等）；成功为 null。
+  final String? error;
+
+  bool get ok => error == null && path.isNotEmpty;
+
+  /// 从 channel 回的一行解析。`status` 以 `error:` 前缀判定失败。
+  static GrantedFile fromMap(Map<dynamic, dynamic> m) {
+    final String status = m['status'] as String? ?? '';
+    final String? error =
+        status.startsWith('error:') ? status.substring(6) : null;
+    return GrantedFile(
+      name: m['name'] as String? ?? '',
+      path: m['path'] as String? ?? '',
+      size: (m['size'] as num?)?.toInt() ?? 0,
+      mimeType: m['mimeType'] as String? ?? '',
+      uri: m['uri'] as String? ?? '',
+      error: error,
+    );
+  }
+
+  /// 相对工作区的路径（`_grants/xxx.txt`），提示里给 agent 用。
+  String relativeTo(String workspaceRoot) {
+    final String root = workspaceRoot.endsWith('/')
+        ? workspaceRoot
+        : '$workspaceRoot/';
+    return path.startsWith(root) ? path.substring(root.length) : path;
+  }
+}
+
+/// 授权失败码的展示文案。
+String grantedErrorText(String? code) {
+  switch (code) {
+    case 'open_failed':
+      return '无法打开所选文件（可能是权限被回收或文件已移走）';
+    case 'SecurityException':
+      return '系统拒绝读取该文件（请重新选择一次）';
+    default:
+      return '授权失败：${code ?? '未知原因'}';
+  }
+}
+
 /// 选择失败的展示文案（把 PlatformException 的 code 翻成人话）。
 String pickedErrorText(Object error) {
   if (error is PlatformException) {
@@ -94,6 +160,29 @@ class AttachmentPicker {
 
   Future<PickOutcome> pickFiles() => _pick('pickFiles');
 
+  /// r6 SAF 逐次授权：让用户选文档，App 复制进 `<workspaceRoot>/_grants/`。
+  ///
+  /// 与 [pickFiles] 的区别：不把内容作为消息附件上传，而是给 agent 留一份可读副本；
+  /// 原生侧会同时取持久 URI 权限。取消返回空列表；失败返回 [GrantOutcome.error]。
+  Future<GrantOutcome> grantFiles(String workspaceRoot) async {
+    try {
+      final List<Object?>? raw = await channel.invokeMethod<List<Object?>>(
+        'grantFiles',
+        <String, Object?>{'workspaceRoot': workspaceRoot},
+      );
+      if (raw == null || raw.isEmpty) return const GrantOutcome.cancelled();
+      final List<GrantedFile> items = <GrantedFile>[];
+      for (final Object? e in raw) {
+        if (e is Map) items.add(GrantedFile.fromMap(e));
+      }
+      return GrantOutcome(items: items);
+    } on PlatformException catch (e) {
+      return GrantOutcome(error: grantedErrorText(e.code));
+    } catch (e) {
+      return GrantOutcome(error: grantedErrorText(null));
+    }
+  }
+
   Future<PickOutcome> _pick(String method) async {
     try {
       final List<Object?>? raw = await channel.invokeMethod<List<Object?>>(method);
@@ -123,4 +212,18 @@ class PickOutcome {
   final String? error;
 
   bool get cancelled => items.isEmpty && error == null;
+}
+
+/// 一次「授权文件给 Agent」的结果：items 为空且 error 为 null = 用户取消。
+class GrantOutcome {
+  const GrantOutcome({this.items = const <GrantedFile>[], this.error});
+  const GrantOutcome.cancelled() : items = const <GrantedFile>[], error = null;
+
+  final List<GrantedFile> items;
+  final String? error;
+
+  bool get cancelled => items.isEmpty && error == null;
+
+  /// 成功的条目数。
+  int get okCount => items.where((GrantedFile f) => f.ok).length;
 }

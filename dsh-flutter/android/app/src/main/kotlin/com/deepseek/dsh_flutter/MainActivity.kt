@@ -54,11 +54,18 @@ class MainActivity : FlutterActivity() {
     /** 本次选择是否要压缩图片（pickImages=true，pickFiles=false）。 */
     private var pickCompressImages: Boolean = false
 
+    /** 本次选择是否是「授权文件给 Agent」：真时走 SAF 持久授权 + 复制到目标目录。 */
+    private var pickGrantRoot: String? = null
+
+
     companion object {
         private const val PERMISSION_REQUEST_CODE = 4701
         private const val PICK_REQUEST_CODE = 4702
         private const val PREFS_NAME = "dsh_permissions"
         private const val PICKED_DIR = "picked"
+
+        /** 授权副本的目录名（workspace 下可见；agent 的 read/glob/grep 用相对路径访问）。 */
+        private const val GRANT_DIR_NAME = "_grants"
 
         /** 单次选择的总字节上限：防止把缓存写爆。 */
         private const val MAX_PICK_TOTAL_BYTES = 512L * 1024 * 1024
@@ -206,6 +213,15 @@ class MainActivity : FlutterActivity() {
                 // pickImages：图片压缩后再入库；pickFiles：文件附件按原样。
                 "pickImages" -> launchPicker(arrayOf("image/*", "video/*"), true, result)
                 "pickFiles" -> launchPicker(null, false, result)
+                // SAF 逐次授权：用户选文件 → 取持久 URI 权限 → 复制到 <workspace>/_grants。
+                "grantFiles" -> {
+                    val root: String? = call.argument<String>("workspaceRoot")
+                    if (root.isNullOrBlank()) {
+                        result.error("no_workspace", "workspace root unavailable", null)
+                    } else {
+                        launchPicker(null, false, result, grantRoot = root)
+                    }
+                }
                 else -> result.notImplemented()
             }
         }
@@ -394,6 +410,7 @@ class MainActivity : FlutterActivity() {
         mimeTypes: Array<String>?,
         compressImages: Boolean,
         result: MethodChannel.Result,
+        grantRoot: String? = null,
     ) {
         if (pickResult != null) {
             result.success(emptyList<Map<String, Any>>())
@@ -401,6 +418,7 @@ class MainActivity : FlutterActivity() {
         }
         pickMimeTypes = mimeTypes
         pickCompressImages = compressImages
+        pickGrantRoot = grantRoot
         pickResult = result
         try {
             val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -410,6 +428,9 @@ class MainActivity : FlutterActivity() {
                     putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes)
                 }
                 putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                // 持久 URI 授权：只有带了这两个标志，takePersistableUriPermission 才生效。
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
             }
             startActivityForResult(intent, PICK_REQUEST_CODE)
         } catch (_: Throwable) {
@@ -440,6 +461,14 @@ class MainActivity : FlutterActivity() {
             pending.success(emptyList<Map<String, Any>>())
             return
         }
+        // ---- SAF 逐次授权（grantFiles）----
+        val grantRoot = pickGrantRoot
+        pickGrantRoot = null
+        if (grantRoot != null) {
+            pending.success(grantIntoSaf(uris, grantRoot))
+            return
+        }
+
         // 复制到私有缓存：URI 授权会过期，复制后的绝对路径才是内核能读的。
         val dir = File(cacheDir, PICKED_DIR)
         try {
@@ -666,7 +695,84 @@ class MainActivity : FlutterActivity() {
         return out.toByteArray()
     }
 
-    /** 显示名：先查 OpenableColumns，查不到退回 URI 末段。 */
+
+    /**
+     * SAF 逐次授权：把用户选中的文档复制进 `<workspace>/_grants/`，并记下持久 URI 权限。
+     *
+     * 为什么要复制而不是只记 URI：内核的 read/glob/grep 走普通文件系统路径，
+     * `content://` URI 它们读不了；复制一份到工作区里，agent 就能用相对路径 ' _grants/… '
+     * 读到内容，且 App 重启后副本仍在。
+     *
+     * 权限面：只拿用户通过系统选择器**显式选中**的文档的读授权
+     * （DocumentsProvider 暴露的范围，通常是 Downloads、相册、其他 App 导出的文件）；
+     * 不遍历、不只读不选、不碰系统或其他 App 的私有目录。
+     *
+     * @param uris 系统选择器返回的文档 URI。
+     * @param workspaceRoot 会话工作区的绝对路径（Dart 侧取 DshClient.currentWorkspacePath）。
+     */
+    private fun grantIntoSaf(uris: List<Uri>, workspaceRoot: String): List<Map<String, Any>> {
+        val grantedDir = uniqueGrantDir(File(workspaceRoot, GRANT_DIR_NAME))
+        val out = mutableListOf<Map<String, Any>>()
+        for (uri in uris) {
+            val name = displayName(uri)
+            try {
+                // 持久授权：只有 DocumentsProvider 且发起时带了 FLAG_GRANT_PERSISTABLE 才成功；
+                // 失败不影响本次复制（只是下次重进 App 时不能再直接读原 URI）。
+                try {
+                    contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                } catch (_: SecurityException) {
+                    // 忽略：不是持久授权型 URI（例如部分厂商的临时 provider）。
+                }
+                val target = File(grantedDir, uniqueName(grantedDir, name))
+                val input = contentResolver.openInputStream(uri)
+                if (input == null) {
+                    out.add(grantErrorRow(uri, name, "open_failed"))
+                    continue
+                }
+                input.use { src -> target.outputStream().use { dst -> src.copyTo(dst, 64 * 1024) } }
+                out.add(
+                    linkedMapOf(
+                        "uri" to uri.toString(),
+                        "name" to target.name,
+                        "size" to target.length(),
+                        "mimeType" to (contentResolver.getType(uri) ?: "application/octet-stream"),
+                        "path" to target.absolutePath,
+                        "status" to "ok",
+                    ),
+                )
+            } catch (e: Throwable) {
+                out.add(grantErrorRow(uri, name, e.javaClass.simpleName))
+            }
+        }
+        return out
+    }
+
+    /** 授权失败的一行回执（不抛出，UI 据此给出清晰提示）。 */
+    private fun grantErrorRow(uri: Uri, name: String, code: String): Map<String, Any> =
+        linkedMapOf(
+            "uri" to uri.toString(),
+            "name" to name,
+            "size" to 0,
+            "mimeType" to "",
+            "path" to "",
+            "status" to ("error:" + code),
+        )
+
+    /** 每次授权写一个新目录（同一 workspace 多次授权互不覆盖；旧授权保持原样）。 */
+    private fun uniqueGrantDir(base: File): File {
+        var dir = base
+        var n = 0
+        while (dir.exists()) {
+            n += 1
+            dir = File(base.parentFile, base.name + "-" + n)
+        }
+        dir.mkdirs()
+        return dir
+    }
+
     private fun displayName(uri: Uri): String {
         try {
             contentResolver.query(uri, null, null, null, null)?.use { c ->

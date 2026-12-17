@@ -63,6 +63,9 @@ class SkillSlashMenuLocale {
   static const String inputFile = '选择文件';
   static const String inputImage = '选择图片';
 
+  /// r6 SAF：把选中的文件复制进工作区 `_grants/`，供 agent 读取。
+  static const String inputGrant = '授权文件给 Agent';
+
   /// 附件动作组的标题（原版没有单独的组名；这里沿用「附件」这个既有术语）。
   static const String attachmentSourceName = 'attachment';
   static const Map<String, String> _attachmentTitle = <String, String>{
@@ -313,13 +316,23 @@ List<SkillSlashRow> skillSlashRows({
 /// 原版是命令面板的 action 项（`apply.ts:306-315` 的 `commandUi.register`：
 /// `name:'file'`、`label: t('input.file')`、`ui:{kind:'action', run}`），
 /// 点了就开系统对话框、**不往输入框写任何字符**。这里同样只是一个动作。
-enum SkillSlashAttachment { image, file }
+enum SkillSlashAttachment { image, file, grant }
 
 extension SkillSlashAttachmentText on SkillSlashAttachment {
-  /// 菜单行标题：`选择图片` / `选择文件`。
-  String get label => this == SkillSlashAttachment.image
-      ? SkillSlashMenuLocale.inputImage
-      : SkillSlashMenuLocale.inputFile;
+  /// 菜单行标题：`选择图片` / `选择文件` / `授权文件给 Agent`。
+  ///
+  /// r6 SAF：第三条是「逐次授权」——把用户选中的文档复制进工作区 `_grants/`，
+  /// 让 agent 的 read/glob/grep 能读到（与「选择文件」不同：那条是随消息上传）。
+  String get label {
+    switch (this) {
+      case SkillSlashAttachment.image:
+        return SkillSlashMenuLocale.inputImage;
+      case SkillSlashAttachment.file:
+        return SkillSlashMenuLocale.inputFile;
+      case SkillSlashAttachment.grant:
+        return SkillSlashMenuLocale.inputGrant;
+    }
+  }
 
   /// 查询过滤：不下划线的模糊命中（与命令的 `SlashCommand.matches` 同口径的简化版，
   /// 只用于「输入了字就按子串筛」这一件事）。

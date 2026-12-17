@@ -273,39 +273,89 @@ namespace DshPwshHost
         }
 
         /// <summary>
-        /// 找出本进程**实际能读**的标准工具目录，并挂到 $env:PATH 头上。
-        ///
-        /// Android 上 App 进程常落在 untrusted_app 域，/system/bin 下部分条目
-        /// 读不到（logcat: avc: denied）。这里逐条探可读性，只把能读的目录放前面，
-        /// 保留原有 PATH（用户改过的条目不能被我们吃掉）。全不可读时不改 PATH。
+        /// 常用系统命令清单（只用于「探测是否存在」，不是白名单：存在的才建 shim）。
+        /// 名字取 Android 上实际存在且 agent 常用的那批；PowerShell 自带 alias（ls/cat/ps/kill 等）不受影响，
+        /// 因为 alias 优先于 PATH 查找，只有 alias 未覆盖的名字才会落到这里的 shim。
         /// </summary>
-        private static void EnsureSearchablePath()
+        private static readonly string[] kSystemCommands =
         {
-            string[] candidates =
+            "sh", "id", "date", "sleep", "uname", "cat",
+            "grep", "sed", "awk", "find", "xargs", "head",
+            "tail", "wc", "cp", "mv", "rm", "mkdir",
+            "chmod", "ln", "stat", "du", "df", "ps",
+            "kill", "pidof", "getprop", "logcat", "dumpsys", "pm",
+            "am", "input", "screencap", "tar", "gzip", "base64",
+            "md5sum", "sha256sum", "curl", "wget",
+        };
+
+        /// <summary>
+        /// App 内 PATH shim：为 /system/bin 下**确实存在**的命令在 <pwsh>/home/bin 建同名 shim，
+        /// 并把该目录前置到 $env:PATH。
+        ///
+        /// 为什么不用目录枚举：1.9.27/28 实测 App 域（untrusted_app）下 Directory.GetFiles("/system/bin")
+        /// 拿不到内容（旧 EnsureSearchablePath 因此恒为空 —— 已是死代码，本版删除）。
+        /// 但 File.Exists("/system/bin/sh") 是可通的（Test-Path 已证实），所以改成**按已知名单逐个探测**：
+        /// 存在的就建一个 shim。
+        ///
+        /// shim 的形态：优先建**符号链接**（PowerShell 侧 exec 会跟随链接）；链接失败（部分 Android 上
+        /// symlink 被 SELinux 或文件系统拒绝）时退回**自包含 wrapper 脚本**（#!/system/bin/sh exec "<abs>" "$@"），
+        /// 由 /system/bin/sh 解释执行，路径写死不依赖 PATH。
+        ///
+        /// 幂等：已存在同名 shim 就跳过（不覆盖用户改过的文件）。
+        /// @param homeDir 本宿主 HOME（<pwsh>/home），shim 目录是 <homeDir>/bin。
+        /// @returns 已就绪的 shim 目录；不可用（HOME 为空 / 建不出任何 shim）时返回 null。
+        /// </summary>
+        private static string InstallSystemPathShims(string homeDir)
+        {
+            if (String.IsNullOrEmpty(homeDir)) return null;
+            var binDir = Path.Combine(homeDir, "bin");
+            try { Directory.CreateDirectory(binDir); } catch (Exception) { return null; }
+
+            foreach (var name in kSystemCommands)
             {
-                "/system/bin", "/system/xbin", "/vendor/bin", "/product/bin",
-                "/apex/com.android.runtime/bin", "/data/local/tmp/bin",
-            };
-            var extra = new StringBuilder();
-            foreach (var dir in candidates)
-            {
+                var target = "/system/bin/" + name;
+                // 只探测**存在性**（File.Exists 走 stat，不枚举目录，App 域可通）。
+                if (!File.Exists(target)) continue;
+                var shimPath = Path.Combine(binDir, name);
+                if (File.Exists(shimPath)) continue;  // 幂等：已有就不动
                 try
                 {
-                    // 能列目录 = 该域对该路径有读权限；列不了就跳过（不删原 PATH 条目）。
-                    if (Directory.Exists(dir) && Directory.GetFiles(dir).Length > 0)
-                    {
-                        if (extra.Length > 0) extra.Append(':');
-                        extra.Append(dir);
-                    }
+                    // 1) 符号链接：PowerShell 执行时按目标路径 exec，最省事。
+                    File.CreateSymbolicLink(shimPath, target);
+                    continue;
                 }
                 catch (Exception)
                 {
-                    // UnauthorizedAccessException / IOException：SELinux 或权限问题，跳过。
+                    // 2) 退路：自包含 wrapper，由 /system/bin/sh 解释执行。
+                    try
+                    {
+                        File.WriteAllText(shimPath, "#!/system/bin/sh" + Environment.NewLine +
+                            "exec " + target + " \"$@\"" + Environment.NewLine);
+                    }
+                    catch (Exception)
+                    {
+                        // 单个 shim 失败不致命：其它命令照旧能建。
+                    }
                 }
             }
-            if (extra.Length == 0) return;
+
+            // 至少有一个 shim 才前置 PATH：空目录前置没有意义，还会误导诊断。
+            try
+            {
+                if (Directory.GetFileSystemEntries(binDir).Length == 0) return null;
+            }
+            catch (Exception) { return null; }
+            return binDir;
+        }
+
+        /// <summary>shim 目录前置到 PATH（用户原有条目保持在后）。</summary>
+        private static void PrependToPath(string binDir)
+        {
+            if (String.IsNullOrEmpty(binDir)) return;
             var current = Environment.GetEnvironmentVariable("PATH") ?? "";
-            Environment.SetEnvironmentVariable("PATH", extra + ":" + current);
+            var parts = current.Split(':');
+            foreach (var p in parts) if (p == binDir) return;  // 已在 PATH 里：不重复前置
+            Environment.SetEnvironmentVariable("PATH", binDir + ":" + current);
         }
 
         /// <summary>
@@ -314,15 +364,14 @@ namespace DshPwshHost
         /// </summary>
         private static Runspace OpenRunspace()
         {
-            // PATH 修复（模拟器实测，自测 session turn2 step5/step6）：App 进程拿到的
-            // $env:PATH 含 /system/bin，但 Get-Command sh/ls/id 全是 NOT FOUND，
-            // 而 `& /system/bin/sh -c ...` 又能跑 —— 说明 **文件系统访问**被 SELinux
-            // 挡了（logcat: avc: denied read on /system/bin/sh），不是 PATH 缺项。
-            // dotnet 在 Android 上是被 dlopen 进 App 进程的，进程域是 untrusted_app，
-            // 拿不到 system_file 读权限；先找本进程**确实能列目录**的备选根，
-            // 再把它们拼到 PATH 前面。绝对路径调用不受影响（走的是 app 域允许的路径），
-            // 路径），所以这里只补 PATH 的可读根，不回退成「只认绝对路径」。
-            EnsureSearchablePath();
+            // PATH shim（新方案，替换了原先无效的目录枚举探测）：App 域（untrusted_app）下
+            // PowerShell 解析 PATH 时对 /system/bin 的**目录枚举**拿不到内容，但
+            // File.Exists("/system/bin/<name>") 可通。所以按已知命令名逐个探测，把存在的建 shim
+            // （symlink 优先、失败退回 sh wrapper），再把 <pwsh>/home/bin 前置进 PATH。
+            // 关键外部命令（sh/id/date…）因此能被 Get-Command 找到并可调用；PowerShell 自带的
+            // alias（ls/cat/ps/kill…）仍优先，行为不变。绝对路径调用不受影响。
+            var shimDir = InstallSystemPathShims(Environment.GetEnvironmentVariable("HOME"));
+            PrependToPath(shimDir);
             var iss = InitialSessionState.CreateDefault2();
             // 3 = FullLanguage。不显式设的话 Android 上的默认可能是受限模式，
             // 会让 Test-Path / 类型转换这类脚本静默变成不同的语义。
