@@ -11,6 +11,7 @@ add_library(dsh_session STATIC
   # 原版 dsh-compaction-basic 的 config.ts + region.ts + summarizer.ts，
   # 计价对齐 dsh-token-meter/src/estimate.ts。纯函数层，探针见 probes/。
   compaction.cc
+  tool_result_prune.cc
 )
 target_include_directories(dsh_session PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/../../include

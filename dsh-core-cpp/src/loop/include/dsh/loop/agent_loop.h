@@ -78,6 +78,15 @@ struct LoopCallbacks {
   /// 只有两种地方能安全地中断它 —— 回调返回错误（`call_model` 的 on_chunk
   /// 与 `on_delta`）、或者两步之间。把判据交给 loop 就能覆盖这两种，
   /// 不需要给 ll/ 层引入线程或信号。
+  /// 压缩/剪枝改了日志里的表面后，让本 loop 重建 history_（可选）。
+  ///
+  /// 为什么必须有：history_ 由 Engine 在**轮开始时**填一次；step 边界的自动压缩
+  /// 只改 store，若不同步重建，同一 turn 的后续 step 仍用旧 history_ —— 压缩对
+  /// 本轮不生效（1.9.37 实测：压缩发生在 step 1，step 2 仍带着旧大 tool/result）。
+  /// 实现方（Engine）用与轮开始**同一份** RebuildHistoryFromEvents 重建；未设置时
+  /// 零行为（本地/测试路径一行不变）。
+  std::function<JsonArray()> rebuild_history;
+
   std::function<bool()> is_cancelled;
 
   /// 运行时上下文贡献（原版 ctx.systemPrompt.context() 的运行时那一半）。
@@ -157,7 +166,8 @@ struct LoopCallbacks {
   /// 为空 = 不做自动压缩，行为与改动前逐字节一致。
   /// @param turn 当前轮次（1 起）。
   /// @param step 当前 step（1 起）。
-  std::function<void(int turn, int step)> auto_compaction;
+  /// @returns true = 本次真的改了日志（压缩/剪枝），调用方据此重建 history_。
+  std::function<bool(int turn, int step)> auto_compaction;
 
   /// 单轮最大 step 数。<=0 或缺省都回落到 [AgentLoop::kMaxSteps]（32）。
   ///

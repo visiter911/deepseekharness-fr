@@ -24,7 +24,9 @@ void Expect(bool ok, const char* file, int line, const char* what,
 
 namespace {  // 本 TU 私有的 Str（1.9.24 回归：放进 dsh_test 会被链接器合并成随机其一）
 
-std::string Str(bool v) { return v ? "true" : "false"; }
+// 1.9.38：本文件不再自带 Str(bool) —— 它原先是非 inline 的外部链接定义，
+// 与 pwsh_result_tests.cc 的同名函数在 MSVC 上撞成 LNK2005（dsh_tests 链接失败）。
+// 本文件的 bool 参数由下面的模板走 to_string("1"/"0")，断言文案仍可读。
 template <typename T>
 std::string Str(const T& v) {
   return std::to_string(v);

@@ -1572,7 +1572,15 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
     // 也不因此改变控制流**：压缩失败时本轮照常继续（原版 :221-228）。
     if (cb_.auto_compaction) {
       if (cancelled()) return EndTurnCancelled(turn);
-      cb_.auto_compaction(turn, step);
+      // **只有真的写了日志**（剪枝或摘要）才重建 history_：否则每 step 都要重读
+      // 整份日志 + 投影一次，未压缩路径还会与旧行为产生额外 I/O。
+      const bool surface_changed = cb_.auto_compaction(turn, step);
+      // history_ 是轮开始时的一次快照；压缩/剪枝一旦改了表面，必须用与轮开始
+      // **同一份**派生逻辑重建，否则压缩对同一 turn 的后续 step 完全不生效。
+      if (surface_changed && cb_.rebuild_history) {
+        JsonArray rebuilt = cb_.rebuild_history();
+        if (!rebuilt.empty()) SetHistory(std::move(rebuilt));
+      }
     }
 
     // 本 step 的模型输出累积器。**在 attempt 循环外声明**、每个 attempt 开头

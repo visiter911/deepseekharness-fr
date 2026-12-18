@@ -304,7 +304,8 @@ class Engine final {
   /// **从不抛异常/不写 turn/end**；本函数返回 void 正是为了让调用方无法据此
   /// 改变控制流。
   /// @param session 当前会话（非空）。
-  void AutoCompactAtStepBoundary(SessionRuntime* session);
+  /// @returns true = 这次真的写了日志（剪枝或摘要），调用方据此重建 history_。
+  bool AutoCompactAtStepBoundary(SessionRuntime* session);
 
   /// 构造压缩事务的依赖注入（读日志 / append / summarize / 取消位 / 预算）。
   ///
@@ -538,6 +539,7 @@ class Engine final {
   std::string launch_token_;
   std::atomic<std::uint16_t> bound_port_{0};
   std::atomic<bool> stopped_{false};
+
 
   std::mutex mu_;  ///< 保护下面全部容器
   std::map<std::string, std::unique_ptr<SessionRuntime>> sessions_;
@@ -794,6 +796,17 @@ class Engine final {
   //   bridge/ticket 无参数 -> {ok:true, ticket, expiresAt, reused}（未过期就不换票）
   //   bridge/rekey  无参数 -> {ok:true, cleared}（清掉本机设备密钥，便于换电脑）
   // 失败一律 200 + {ok:false, error:{code,message}}：这些失败要原样显示给用户。
+  /// 在压力达标后、选摘要范围前做无模型 tool/result 剪枝（原版 tool-result-pruner）。
+  /// @returns true = 确实写了 compaction/prune + 替换事件（调用方据此 remeasure）。
+  bool PruneToolResultsAtStepBoundary(SessionRuntime* session,
+                                      const std::vector<Json>& events,
+                                      const dsh::SurfaceFoldResult& surface);
+
+
+  /// 把「日志里的表面变了」告诉正在跑的本轮 AgentLoop（重建 history_）。
+  /// 没有当前 loop 时是空操作。
+  void NotifyHistoryChanged();
+
   static Status BridgePair(const Json& args, Json* value, void* user);
   static Status BridgeTicket(const Json& args, Json* value, void* user);
   static Status BridgeRekey(const Json& args, Json* value, void* user);

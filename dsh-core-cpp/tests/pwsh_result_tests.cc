@@ -21,7 +21,7 @@ std::string Str(const T& v) {
   os << v;
   return os.str();
 }
-std::string Str(bool v) { return v ? "true" : "false"; }
+inline std::string Str(bool v) { return v ? "true" : "false"; }
 bool Register(const char* name, void (*fn)());
 void Expect(bool ok, const char* file, int line, const char* what,
             const std::string& expected, const std::string& actual);

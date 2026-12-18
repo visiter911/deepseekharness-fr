@@ -1,5 +1,9 @@
 add_executable(dsh_tests
   main.cc
+  prune_rebuild_history_tests.cc
+  tool_result_prune_measurement_tests.cc
+  tool_result_prune_tests.cc
+  tool_result_prune_apply_tests.cc
   pwsh_ready_cancel_tests.cc
   foundation_tests.cc
   # rc2 会话头 origin 三值校验（subagent|side|rewind）：读的是 dsh_session 的

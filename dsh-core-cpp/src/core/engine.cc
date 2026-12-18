@@ -55,6 +55,7 @@
 // surface 折叠（nodes + replace 遮蔽）：派生历史先折出「当前模型可见表面」，
 // 再按表面顺序投影。原版 dsh-session/src/surface.ts 的 foldSurface。
 #include "dsh/session/surface_fold.h"
+#include "dsh/session/tool_result_prune.h"
 // compaction 纯函数层（计价 / 阈值 / 选段 / 摘要框架 / 事务）。
 // 原版 dsh-compaction-basic 的 config.ts + region.ts + summarizer.ts；
 // 装配层只负责把 SessionStore / LLM / 取消位注入成 CompactionDeps。
@@ -5413,8 +5414,97 @@ bool ProbeSessionCancel() {
 // 线程模型：HTTP 线程同步调用；摘要是一次秒级网络往返。**不能**持 mu_ 跨网络，
 // 所以每一步 append 各自取锁（与 RunPrompt 的 append_session_event 同款），
 // 读快照/选段在锁外。
-void Engine::AutoCompactAtStepBoundary(SessionRuntime* session) {
-  if (session == nullptr) return;
+// ---------------------------------------------------------------- tool/result 剪枝
+//
+// 原版 @deepseek-ai/dsh-compaction-tool-result-pruner 的等价物（见
+// src/session/tool_result_prune.h）。只在**压力达标之后**调用，顺序与原版
+// compaction-basic index.ts:360-368 一致：measure -> 越阈值 -> prune -> remeasure
+// -> 仍越阈值才选区间摘要。
+bool Engine::PruneToolResultsAtStepBoundary(SessionRuntime* session,
+                                            const std::vector<Json>& events,
+                                            const dsh::SurfaceFoldResult& surface) {
+  if (session == nullptr) return false;
+  bool changed = false;
+  for (const std::int64_t seq : surface.nodes) {
+    // 事件 seq 与数组下标差 1（AppendEvent 从 cursor()+1 起）。
+    const std::size_t idx = static_cast<std::size_t>(seq - 1);
+    if (seq <= 0 || idx >= events.size()) continue;
+    const Json& env = events[idx];
+    if (env.get_string("type") != "tool/result") continue;
+    const Json* data = env.find("data");
+    if (data == nullptr || !data->is_object()) continue;
+    const Json* message = data->find("message");
+    if (message == nullptr || !message->is_object()) continue;
+    const Json* content = message->find("content");
+    if (content == nullptr || !content->is_array()) continue;
+    const dsh::ToolResultPruneConfig config;  // 原版默认 8192 / 4096 / 1024
+    JsonArray pruned;
+    dsh::ToolResultPruneStats stats;
+    if (!dsh::PruneToolResultContent(content->array(), config, &pruned, &stats)) continue;
+
+    // ① compaction/prune：给被遮蔽节点记启发式价（原版 index.ts:160-164）。
+    {
+      JsonObject range;
+      range.emplace_back("start", Json(seq));
+      range.emplace_back("end", Json(seq));
+      JsonArray shadowed;
+      shadowed.push_back(Json(seq));
+      Json price(JsonObject{});
+      price["shadowedRange"] = Json(JsonObject(std::move(range)));
+      price["shadowedSeqs"] = Json(std::move(shadowed));
+      price["shadowedTokenCount"] = Json(dsh::EstimateMessageTokens(*message));
+      SessionEvent ev;
+      ev.type = "compaction/prune";
+      ev.data = std::move(price);
+      ev.time = NowMs();
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        ev.seq = session->folder.cursor() + 1;
+        AppendEvent(session, std::move(ev));
+      }
+    }
+
+    // ② 替换节点：data 其余字段照抄，只换 message.content（原版 index.ts:165-171）。
+    {
+      Json next = *data;
+      next["message"] = *message;
+      next["message"]["content"] = Json(pruned);
+      JsonObject op;
+      op.emplace_back("op", Json(std::string("replace")));
+      op.emplace_back("startSeq", Json(seq));
+      op.emplace_back("endSeq", Json(seq));
+      JsonArray sources;
+      sources.push_back(Json(seq));
+      SessionEvent ev;
+      ev.type = "tool/result";
+      ev.data = std::move(next);
+      ev.surface_op = Json(JsonObject(std::move(op)));
+      ev.source_event_seqs = Json(std::move(sources));
+      ev.time = NowMs();
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        ev.seq = session->folder.cursor() + 1;
+        AppendEvent(session, std::move(ev));
+      }
+    }
+    changed = true;
+    std::fprintf(stderr, "[compaction] prune: seq=%lld 码点 %zu -> %zu（省 %zu）\n",
+                 static_cast<long long>(seq), stats.chars_before, stats.chars_after,
+                 stats.chars_removed);
+  }
+  return changed;
+}
+
+void Engine::NotifyHistoryChanged() {
+  // AgentLoop 在每个 step 的 auto_compaction 之后**总是**调 cb_.rebuild_history
+  // （见 agent_loop.cc 的 step 边界），所以这里不需要额外投递信号；留成显式空
+  // 函数是为了让调用点读起来是「告诉 loop：表面变了」，将来若要改成事件驱动，
+  // 只需改这一个函数体。
+}
+
+
+bool Engine::AutoCompactAtStepBoundary(SessionRuntime* session) {
+  if (session == nullptr) return false;
   // ---- 1. 开关：auto_compaction=false 一律不触发（原版 index.ts:169）----
   dsh::CompactPolicy policy;
   {
@@ -5424,13 +5514,13 @@ void Engine::AutoCompactAtStepBoundary(SessionRuntime* session) {
       if (view != nullptr) policy_json = view->has_user ? view->user : view->value;
     }
     const Status parsed = dsh::ResolveCompactPolicy(policy_json, &policy);
-    if (!parsed.ok()) return;  // 坏配置：静默跳过（自动路径不得中断本轮）
+    if (!parsed.ok()) return false;  // 坏配置：静默跳过（自动路径不得中断本轮）
   }
-  if (!policy.auto_compaction) return;
+  if (!policy.auto_compaction) return false;
 
   // ---- 2. 预算：与手动路径同一口径 ----
   const LlmRuntime llm = CurrentLlm();
-  if (llm.base_url.empty() || llm.model.empty()) return;
+  if (llm.base_url.empty() || llm.model.empty()) return false;
   std::int64_t reserved_completion = MaxOutputForModel(settings_.get(), llm.model);
   if (reserved_completion <= 0) reserved_completion = 8192;
   std::int64_t context_window = ContextWindowForModel(settings_.get(), llm.model);
@@ -5439,9 +5529,9 @@ void Engine::AutoCompactAtStepBoundary(SessionRuntime* session) {
   // ---- 3. 测量 + 判定（原版 index.ts:369-374）----
   const std::string session_id = session->session_id;
   std::vector<Json> events;
-  if (store_ == nullptr || !store_->ReadAll(session_id, &events).ok()) return;
+  if (store_ == nullptr || !store_->ReadAll(session_id, &events).ok()) return false;
   dsh::SurfaceFoldResult surface;
-  if (!dsh::FoldSurface(events, &surface).ok()) return;
+  if (!dsh::FoldSurface(events, &surface).ok()) return false;
   // tools 取最新 request/header 的声明表（与手动路径同一口径）。
   Json tools;
   bool has_tools = false;
@@ -5457,29 +5547,66 @@ void Engine::AutoCompactAtStepBoundary(SessionRuntime* session) {
     break;
   }
   dsh::TokenMeasurement measurement;
-  if (!dsh::MeasureSurface(events, surface, has_tools ? &tools : nullptr, &measurement).ok()) return;
+  if (!dsh::MeasureSurface(events, surface, has_tools ? &tools : nullptr, &measurement).ok()) return false;
 
   const std::string target_key = config_.llm_provider + "/" + llm.model;
   dsh::PressureDecision decision;
   if (!dsh::DecidePressure(policy, context_window, reserved_completion, target_key,
                            measurement, &decision).ok()) {
     std::fprintf(stderr, "[compaction] auto: 预算解析失败，跳过本 step\n");
-    return;
+    return false;
   }
-  if (!decision.should_compact) return;
+  // ---- 3b. 只有**压力达标**才做无模型剪枝（原版 compaction-basic index.ts:360-368）----
+  //
+  // 顺序必须是：measure -> decide(cross threshold) -> prune -> remeasure -> 若已降到
+  // 阈值以下就**不进摘要**。提前剪（每 step 都剪）会改变事件日志与 prompt 前缀，
+  // 与缓存命中口径都不对，所以剪枝只在 should_compact 之后发生。
+  if (!decision.should_compact) return false;
+
+  bool changed = false;
+  {
+    changed = PruneToolResultsAtStepBoundary(session, events, surface);
+  }
+  if (changed) {
+    // 同轮生效的关键：只改 store 的话，本 loop 的 history_ 还是旧的 ——
+    // 后续 step 的请求仍携带剪枝前的巨型 tool/result。
+    NotifyHistoryChanged();
+    // 原版 prune 后立刻 remeasure（index.ts:366 `measurement = meter.measure(...)`）。
+    events.clear();
+    if (!store_->ReadAll(session_id, &events).ok()) return false;
+    surface = dsh::SurfaceFoldResult();
+    if (!dsh::FoldSurface(events, &surface).ok()) return false;
+    dsh::TokenMeasurement remeasured;
+    if (!dsh::MeasureSurface(events, surface, has_tools ? &tools : nullptr, &remeasured).ok()) return false;
+    dsh::PressureDecision post_prune;
+    if (!dsh::DecidePressure(policy, context_window, reserved_completion, target_key,
+                             remeasured, &post_prune).ok()) {
+      return false;
+    }
+    // 已经降到阈值以下：本轮不摘要（原版 index.ts:368 return null）。
+    if (!post_prune.should_compact) {
+      std::fprintf(stderr, "[compaction] auto: 剪枝后已低于阈值，跳过摘要\n");
+      return true;  // 剪枝已写入 compaction/prune + replace：历史必须重建
+    }
+    // **必须同时换掉 measurement**：下一步的 SelectCompactableRange 吃的是
+    // measurement（每节点计价），只换 decision 会让选段仍按剪枝前的价来算，
+    // 等于剪了却按未剪的预算取舍（原版 index.ts:366 `measurement = meter.measure(...)`）。
+    measurement = remeasured;
+    decision = post_prune;
+  }
 
   // ---- 4. 选区间：**用 spec.retain_tokens**（原版 :386），不是手动路径的 0 ----
   std::optional<dsh::SurfaceSelection> selection;
   if (!dsh::SelectCompactableRange(events, surface.nodes, measurement,
                                    decision.spec.retain_tokens, &selection).ok()) {
-    return;  // 计价/表面不一致等硬错误：跳过本 step
+    return false;  // 计价/表面不一致等硬错误：跳过本 step
   }
   // **必须判 optional 本身**：函数成功只代表「调用没有硬错误」，无可压区间时
   // `*out == nullopt`（compaction.cc:774 的 `*out = std::nullopt;`）。直接解引用
   // `selection->start` 会读到未初始化内存（实测 start seq 为垃圾大数，事务随即
   // 报 `start seq ... not found in surface`）。原版 region.ts:387-393 同样在
   // 这里静默跳过、一个字节都不写。
-  if (!selection.has_value()) return;
+  if (!selection.has_value()) return false;
 
   // ---- 5. 跑事务（owner=current-turn、stability=whole-surface、无 sourceCommandId）----
   const std::int64_t summary_max_tokens =
@@ -5507,7 +5634,7 @@ void Engine::AutoCompactAtStepBoundary(SessionRuntime* session) {
   if (!BuildCompactionDeps(session, decision.spec, reserved_completion,
                           summary_max_tokens, &deps).ok()) {
     std::fprintf(stderr, "[compaction] auto: 构造依赖失败，本轮继续\n");
-    return;
+    return false;
   }
 
   dsh::CompactionRequest request;
@@ -5523,12 +5650,13 @@ void Engine::AutoCompactAtStepBoundary(SessionRuntime* session) {
     // **只记日志，绝不中断本轮**（原版 index.ts:221-228）。
     std::fprintf(stderr, "[compaction] auto: 压缩失败（failure=%d）：%s；本轮继续\n",
                  static_cast<int>(failure), status.message().c_str());
-    return;
+    return false;
   }
   std::fprintf(stderr, "[compaction] auto: 已压缩 %zu 节点 / 约 %lld tokens（保留 %lld）\n",
                result.shadowed_seqs.size(),
                static_cast<long long>(result.shadowed_token_count),
                static_cast<long long>(decision.spec.retain_tokens));
+  return true;  // 写了 compaction/* 事件：调用方据此重建 history_
 }
 
 Status Engine::BuildCompactionDeps(SessionRuntime* session, const dsh::CompactSpec& spec,
@@ -8165,8 +8293,21 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
   // 接线位置：loop 在每个 step 的 system/user 提交之后、attempt 循环之前调用一次
   // （agent_loop.cc 的 `if (cb_.auto_compaction)`）。attempt 重试不会重入。
   // 失败一律吞掉：AutoCompactAtStepBoundary 内部只记日志、不返回状态。
-  cb.auto_compaction = [this, session](int, int) {
-    AutoCompactAtStepBoundary(session);
+  // 返回值 = 「这次真的写了日志」。loop 只在为真时重建 history_（否则每 step 都
+  // 读一遍日志重建，白费 I/O，且未压缩路径要与旧行为逐字节一致）。
+  cb.auto_compaction = [this, session](int, int) -> bool {
+    return AutoCompactAtStepBoundary(session);
+  };
+
+  // 压缩/剪枝改了表面之后，让**本 loop** 用与轮开始同一份派生逻辑重建 history_。
+  // 不设的话：history_ 是轮开始时的快照，同 turn 的后续 step 仍带旧的大 tool/result，
+  // 压缩等于没发生（1.9.37 实测）。这里的重建口径与下面 SetHistory 那一处逐字一致。
+  cb.rebuild_history = [this, session]() -> JsonArray {
+    std::vector<Json> events_now;
+    if (store_ == nullptr || !store_->ReadAll(session->session_id, &events_now).ok()) {
+      return JsonArray{};
+    }
+    return RebuildHistoryFromEvents(events_now, config_.home_dir);
   };
 
   cb.should_retry = [session, &append_session_event, &retry_chains,
