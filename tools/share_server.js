@@ -79,9 +79,35 @@ const NOTES = {
     lines: ['上一轮构建，保留作回退'],
   },
 
+  'DSH-1.9.35-arm64-v8a.apk': {
+    title: 'DSH 1.9.35 · arm64-v8a',
+    tag: '推荐',
+    lines: [
+      '真机（绝大多数安卓手机/平板）用这个',
+      '修复 pwsh 停止无效的缺口：1.9.34 里 pwsh 常驻宿主冷启动「等就绪」的那段窗口（最长 60 s）不检查取消探针，点停止没反应、最后还报「宿主在 60000 ms 内没有就绪」。现在等就绪期间也会响应停止 —— 立即 SIGKILL 宿主、清掉请求/响应邮箱，按 cancelled=true 返回（不伪装成 timeout）',
+      '本轮只改这一段：1.9.34 已实测的 shell 前台停止、强杀后恢复与远端停止不受影响',
+      '复现（1.9.34，x86_64 模拟器）：向模型要 pwsh start-sleep 600 → 模型调 pwsh（UI「正在运行命令」+停止方块）→ 约 3 秒后点停止无效；等到 60 秒，session log 是 tool/result「PowerShell 不可用：pwsh 常驻宿主在 60000 ms 内没有就绪」、cancelled=undefined，随后 turn/end completed。logcat 显示 pwsh 子进程 16:17:35 fork、16:19:02 才打印 NamedPipe IPC started（约 87 秒）——即它在启动慢期间完全不响应 cancel',
+      '实测（1.9.35，同一会话再触发 pwsh 等就绪时点停止）：2 秒内出 tool/result「[stderr] [pwsh: 已按用户停止中止（宿主尚未就绪）] [exit code: -1]」，cancelled=true、turn/end cancelled，UI 回到已停止/空闲态。对比证据就是 cancelled=undefined → cancelled=true',
+      '1.9.34 已验证的 shell 前台 sleep 600 停止、sleep 中强杀→冷启「正在继续 0/1」→点行打开→再点停止，本轮未重复跑，路径不受本次改动影响（本次只动 pwsh 的等就绪循环）',
+      '边界：① 本轮只找到并修复「pwsh 等宿主就绪窗口」的取消缺口；② kChildReadyTimeoutMs 仍是 60 秒，而本模拟器 pwsh 冷启动约 87 秒 —— 即使取消已能即时响应，pwsh 冷启动本身仍可能超时报「pwsh 不可用」（慢启动/可用性是另一个问题，本次未改）；③ 未在真机复现「强杀回来会话不可用」，仍需用户侧版本/工具/截图；④ arm64 未真机',
+      'versionCode 2056',
+    ],
+  },
+  'DSH-1.9.35-x86_64.apk': {
+    title: 'DSH 1.9.35 · x86_64',
+    tag: '模拟器',
+    lines: [
+      '安卓模拟器 / x86 设备用这个',
+      '与 arm64 版功能完全相同，只是 ABI 不同',
+      '同样包含 pwsh「等就绪」窗口的取消修复（立即 SIGKILL 宿主 + 清邮箱 + cancelled=true，不伪装 timeout）',
+      '实测通过：pwsh 等就绪期间点停止 → 2 秒内 tool/result「[pwsh: 已按用户停止中止（宿主尚未就绪）]」、cancelled=true、turn/end cancelled（1.9.34 同场景是 cancelled=undefined + 等满 60 秒）',
+      '边界：只修了等就绪窗口的取消缺口；kChildReadyTimeoutMs 仍 60 秒而模拟器冷启动约 87 秒，慢启动仍可能报「pwsh 不可用」（未改）；arm64 未真机',
+      'versionCode 4056',
+    ],
+  },
   'DSH-1.9.34-arm64-v8a.apk': {
     title: 'DSH 1.9.34 · arm64-v8a',
-    tag: '推荐',
+    tag: '历史',
     lines: [
       '真机（绝大多数安卓手机/平板）用这个',
       '远控修复（1.9.33 之后）：bridge 模式下连接时也初始化 HTTP 客户端，远端会话列表不再被误判「未连接」——现在能列出、打开、切换电脑端已有的会话',
@@ -97,7 +123,7 @@ const NOTES = {
   },
   'DSH-1.9.34-x86_64.apk': {
     title: 'DSH 1.9.34 · x86_64',
-    tag: '模拟器',
+    tag: '历史',
     lines: [
       '安卓模拟器 / x86 设备用这个',
       '与 arm64 版功能完全相同，只是 ABI 不同',

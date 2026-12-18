@@ -56,7 +56,8 @@ publish_to: 'none'
 # 1.9.32+53：修命令无法停止（取消探针刺入 shell/pwsh、杀进程组、修工具返回后的历史与收尾）+ 强杀后会话可打开（缺 tool/result 时自动补 No result provided）
 # 1.9.33+54：远控首版（设置→电脑连接→连接电脑（远控），经 lan-bridge 直连电脑端会话；配对票 + TLS pin；桥接放行 session/follow、workspace/follow、$events、sessionAutoResume/watch）
 # 1.9.34+55：远控修复（bridge 模式也初始化 _http：远端会话列表不再被误判「未连接」，可列出/打开/切换电脑端已有会话）；403 与票失效分开处理；远控模式跳过宿主插件槽
-version: 1.9.34+55
+# 1.9.35+56：修复 pwsh 常驻宿主「等就绪」窗口内点停止无效（现在立即 SIGKILL 宿主、清邮箱并返回 cancelled=true，不再伪装 timeout）
+version: 1.9.35+56
 
 environment:
   sdk: ^3.14.0

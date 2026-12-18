@@ -92,7 +92,22 @@ constexpr std::int64_t kPollIntervalUs = 5 * 1000;
 // 理由：这条预算付的是 CoreCLR + runspace 冷启动（实测 14-21 s），与「命令
 // 跑多久」是两件事；把它算进 timeout_ms 会让一条 1.5 s 超时的命令在冷启动
 // 阶段就被杀，永远杀不到真正该杀的那次执行。
-constexpr std::int64_t kChildReadyTimeoutMs = 60000;
+constexpr std::int64_t kChildReadyTimeoutMsDefault = 60000;
+
+/// 等 ready 的预算（毫秒）。
+///
+/// 默认 60000；`DSH_PWSH_READY_TIMEOUT_MS` 可以覆盖 —— **仅给测试用**：
+/// 「等 ready 期间按停止」这条路径要等满预算才出事，真跑 60 s 的单测不可接受，
+/// 所以测试把预算调小、并让宿主故意不写 ready 来稳定复现。产品行为不变。
+std::int64_t ChildReadyTimeoutMs() {
+  static const std::int64_t kOverride = []() {
+    const char* raw = ::getenv("DSH_PWSH_READY_TIMEOUT_MS");
+    if (raw == nullptr) return kChildReadyTimeoutMsDefault;
+    const std::int64_t parsed = std::atoll(raw);
+    return parsed > 0 ? parsed : kChildReadyTimeoutMsDefault;
+  }();
+  return kOverride;
+}
 // 空闲回收：超过 10 分钟没命令就主动关掉子进程，别让一个 100 MB 级的
 // CoreCLR 常驻进程一直占着内存。常数写死（与 App 生命周期无关）：
 // 冷启动最坏 20 s，回收后再来一条命令的代价是「一次冷启动」，可以接受。
@@ -521,7 +536,7 @@ void PwshHosted::ShutdownLocked() {
   }
 }
 
-Status PwshHosted::EnsureChildLocked() {
+Status PwshHosted::EnsureChildLocked(CancelProbe cancel) {
   // 1) 空闲回收：常驻进程自己也吃内存，超过 kIdleReclaimMs 没命令就关掉。
   //    放在这里而不是单开一条后台线程：Run 是唯一的使用者，检查点就在它
   //    入口，没必要为了一个 10 分钟的判据起线程。
@@ -627,12 +642,26 @@ Status PwshHosted::EnsureChildLocked() {
   // ---- 父进程：等 ready 文件（runspace 开成功）----
   //
   // 这一步付的是 CoreCLR + runspace 冷启动（模拟器实测 14-21 s，真机更快）。
-  // 用一个独立的预算 kChildReadyTimeoutMs，**不**消耗这一次命令的 timeout_ms
+  // 用一个独立的预算（ChildReadyTimeoutMs，默认 60000），**不**消耗这一次命令的 timeout_ms
   // （理由见该常数的注释）。
   const std::int64_t started = NowMs();
   const std::string ready_path = run_dir_ + "/ready";
   for (;;) {
     if (IsRegularFile(ready_path)) break;
+    // 冷启动本身可能很久（实测模拟器 87 s），而用户随时可能点停止；
+    // 旧实现只在这一步之后的「响应等待」里查取消，于是 --serve 还没 ready 时
+    // 点停止没有任何效果，只能等满 ready 预算再报「没有就绪」。
+    if (cancel != nullptr && cancel()) {
+      ::kill(pid, SIGKILL);
+      ::waitpid(pid, nullptr, 0);
+      child_pid_.store(-1);
+      UnlinkQuiet(run_dir_ + "/ready");
+      UnlinkQuiet(run_dir_ + "/req.json");
+      UnlinkQuiet(run_dir_ + "/req.json.tmp");
+      UnlinkQuiet(run_dir_ + "/resp.json");
+      UnlinkQuiet(run_dir_ + "/resp.json.tmp");
+      return Status::Error(ErrorCode::kDisconnected, "pwsh: 已按用户停止中止（宿主尚未就绪）");
+    }
     int code = -1;
     std::string why;
     if (ReapChild(pid, &code, &why)) {
@@ -642,12 +671,13 @@ Status PwshHosted::EnsureChildLocked() {
       return Status::Error(ErrorCode::kUnsupported,
                            "pwsh 常驻宿主启动失败（" + why + "）");
     }
-    if (NowMs() - started >= kChildReadyTimeoutMs) {
+    const std::int64_t budget = ChildReadyTimeoutMs();
+    if (NowMs() - started >= budget) {
       ::kill(pid, SIGKILL);
       ::waitpid(pid, nullptr, 0);
       child_pid_.store(-1);
       return Status::Error(ErrorCode::kGatewayInternal,
-                           "pwsh 常驻宿主在 " + std::to_string(kChildReadyTimeoutMs) +
+                           "pwsh 常驻宿主在 " + std::to_string(budget) +
                                " ms 内没有就绪");
     }
     ::usleep(kPollIntervalUs);
@@ -716,8 +746,27 @@ PwshResult PwshHosted::Run(const std::string& script, std::int64_t timeout_ms,
   // EnsureChildLocked 阶段就失败）时不重试；一旦 req.json 写出去了，宿主就有
   // 可能已经执行脚本，重试一律不做，改为一句话把原因报给调用方。
   for (int attempt = 0; attempt < 2; ++attempt) {
-    const Status ready = EnsureChildLocked();
+    // ① 等 ready 之前先看一次：用户可能在上一条命令结束后就按了停止。
+    if (cancel != nullptr && cancel()) {
+      out.cancelled = true;
+      out.exit_code = -1;
+      out.stderr_text = "\n[pwsh: 已按用户停止中止]";
+      UnlinkQuiet(run_dir_ + "/req.json");
+      UnlinkQuiet(run_dir_ + "/ready");
+      UnlinkQuiet(run_dir_ + "/resp.json");
+      return out;
+    }
+    // ② 等 ready 期间也看（冷启动实测可到 87 s，用户会在这段时间点停止）。
+    const Status ready = EnsureChildLocked(cancel);
     if (!ready.ok()) {
+      // 取消造成的「没就绪」与真正的启动失败/超时要分开：前者是用户意图，
+      // 返回 cancelled 结果（不伪装 timeout、不进重试、不报「没有就绪」）。
+      if (ready.code() == ErrorCode::kDisconnected && cancel != nullptr && cancel()) {
+        out.cancelled = true;
+        out.exit_code = -1;
+        out.stderr_text = "\n[pwsh: 已按用户停止中止（宿主尚未就绪）]";
+        return out;
+      }
       // 宿主根本没拉起来：本次**没有**写出 req.json，命令肯定没执行过，按策略允许重试一次。
       if (DecideRetry(PwshAttemptOutcome::kHostDiedBeforeWrite, attempt)) {
         child_death_why = ready.message();
@@ -922,7 +971,7 @@ std::int64_t PwshHosted::child_pid() const noexcept { return -1; }
 
 void PwshHosted::ShutdownLocked() {}
 
-Status PwshHosted::EnsureChildLocked() {
+Status PwshHosted::EnsureChildLocked(CancelProbe) {
   return Status::Error(ErrorCode::kUnsupported,
                        "本平台不支持进程内托管 PowerShell（仅 Android 构建提供）");
 }

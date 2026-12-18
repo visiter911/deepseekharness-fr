@@ -142,7 +142,9 @@ class PwshHosted final {
   /// 确保有一个活着的常驻子进程（必要时 fork + 等 ready 文件）。
   /// 调用方必须已持有 run_mu_。
   /// @returns 非 ok 表示起不来（原因可直接给用户看）。
-  Status EnsureChildLocked();
+  /// @param cancel 用户取消探针；非空时「等 ready」的每一轮也会检查，
+  ///        取消就立刻 SIGKILL 宿主并返回 kCancelled（不伪装成「没有就绪」）。
+  Status EnsureChildLocked(CancelProbe cancel = nullptr);
 
   std::filesystem::path install_dir_;
   std::mutex avail_mu_;

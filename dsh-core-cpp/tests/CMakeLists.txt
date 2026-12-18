@@ -1,5 +1,6 @@
 add_executable(dsh_tests
   main.cc
+  pwsh_ready_cancel_tests.cc
   foundation_tests.cc
   # rc2 会话头 origin 三值校验（subagent|side|rewind）：读的是 dsh_session 的
   # SessionHeaderFromJson，所以要链上该模块。
