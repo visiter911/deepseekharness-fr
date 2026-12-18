@@ -715,7 +715,31 @@ class _PluginSlotHostState extends State<PluginSlotHost> {
     }
   }
 
+  /// 远控电脑模式：插件槽位**静默降级**。
+  ///
+  /// 远端 client 的 RPC 走 lan-bridge，而 lan-bridge 的 policy 硬拒 `plugin/*`
+  /// （插件 = 电脑本地 JS 宿主，手机侧根本没有它们的组件树）。照常去调只会
+  /// 换来一张「插件槽位 xx 加载失败 403 forbidden」的红卡 —— 对用户是无意义噪音，
+  /// 也没有任何可操作项。
+  ///
+  /// 所以这里**不发起请求**，直接按「清单为空」走 fallback：既不报错，也
+  /// **不**进入 [_scheduleCatalogRetry] 的空清单退避重试（那是给本机内核
+  /// 后台载入插件用的，远控下永远等不到）。
+  bool get _remoteHost => widget.client.bridgeTransport != null;
+
   Future<void> _load() async {
+    if (_remoteHost) {
+      // 只更新一次状态：entries 置空、错误置空，build 落到 fallback 分支
+      // （见 build 里 `entries.isEmpty -> widget.fallback`）。
+      if (mounted) {
+        setState(() {
+          _entries = const <PluginSlotEntry>[];
+          _styles = null;
+          _error = null;
+        });
+      }
+      return;
+    }
     final int generation = ++_generation;
     try {
       final PluginSlotCatalog catalog =

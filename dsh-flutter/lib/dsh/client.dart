@@ -6,6 +6,7 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
+import 'bridge_transport.dart';
 import 'diff_hunk.dart';
 import 'models.dart';
 import 'session_stats.dart';
@@ -243,9 +244,15 @@ enum DshConnectionState {
 ///   - `index` 从 0 稠密；不稠密就放弃当前 attempt；
 ///   - `session/follow` 必须带 `activate: true`，否则 Agent 不跑、没有增量。
 class DshClient extends ChangeNotifier {
-  DshClient({required this.baseUrl});
+  DshClient({required this.baseUrl, this.bridgeTransport});
 
   final String baseUrl;
+
+  /// 非空 = 运行期「远控电脑」模式：RPC 与流都走 [DshBridgeTransport]，
+  /// 不再做 cookie 交换（桥接用 `x-bridge-ticket` 头）。
+  ///
+  /// 为 null 时**一行都不走**这条分支，本地回环路径与旧版逐字一致。
+  final DshBridgeTransport? bridgeTransport;
 
   // ---- 公开状态 ----
 
@@ -834,16 +841,23 @@ class DshClient extends ChangeNotifier {
   /// @return 成功时返回 null，失败返回错误描述
   Future<String?> connect(String token) async {
     try {
-      _http = HttpClient()..connectionTimeout = const Duration(seconds: 10);
-      debugPrint('[dsh] connect baseUrl=$baseUrl');
+      debugPrint('[dsh] connect baseUrl=$baseUrl bridge=${bridgeTransport != null}');
       // 三态进 connecting（原版 connection.ts:185 的 emitState('connecting')
       // 在每次逻辑重试前发一次，:254 的成功分支发 'connected'）。
       setConnectionState(DshConnectionState.connecting);
-      _setStatus('交换凭据…');
-      final cookie = await _exchangeCookie(token);
-      debugPrint('[dsh] cookie=${cookie == null ? "null" : "got"}');
-      if (cookie == null) return '凭据交换失败';
-      _cookie = cookie;
+      if (bridgeTransport != null) {
+        // 远程电脑：没有 `/?token=` 这一步（桥接用设备票），HttpClient 也被
+        // 传输层自带的钉扎客户端取代；其余 connect 流程一字不动。
+        _setStatus('连接电脑…');
+        await bridgeTransport!.ensureReady();
+      } else {
+        _http = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+        _setStatus('交换凭据…');
+        final cookie = await _exchangeCookie(token);
+        debugPrint('[dsh] cookie=${cookie == null ? "null" : "got"}');
+        if (cookie == null) return '凭据交换失败';
+        _cookie = cookie;
+      }
 
       _setStatus('读取模型目录…');
       await _loadModels();
@@ -941,6 +955,23 @@ class DshClient extends ChangeNotifier {
     String endpoint,
     Map<String, dynamic> args,
   ) async {
+    // 远控电脑：同一个端点、同一份语义，只是载体换成桥接；错误照旧抛
+    // [DshRpcError]（code/details 原样透传，调用方不必区分本地/远端）。
+    final bridge = bridgeTransport;
+    if (bridge != null) {
+      try {
+        final value = await bridge.invoke(endpoint, args);
+        return <String, dynamic>{'ok': true, 'value': value};
+      } on BridgeException catch (e) {
+        final details = e.details;
+        throw DshRpcError(
+          'rpc $endpoint: ${e.code} ${e.message}',
+          endpoint: endpoint,
+          code: e.code,
+          details: details is Map<String, dynamic> ? details : null,
+        );
+      }
+    }
     final body = jsonEncode({
       'type': 'client-request',
       'rpcId': 'f${_rpcId++}',
@@ -1430,10 +1461,15 @@ class DshClient extends ChangeNotifier {
   // ------------------------------------------------------------------ 流
 
   Future<void> _openEventStream() async {
-    final ws = await WebSocket.connect(
-      '${baseUrl.replaceFirst('http', 'ws')}/api/remote.mux',
-      headers: {if (_cookie.isNotEmpty) 'cookie': _cookie},
-    );
+    // 远控电脑：wss://host:port/bridge/mux（帧形状与 /api/remote.mux 同构），
+    // 认证走设备票头而不是 cookie。
+    final bridge = bridgeTransport;
+    final WebSocket ws = bridge != null
+        ? await bridge.connectMux()
+        : await WebSocket.connect(
+            '${baseUrl.replaceFirst('http', 'ws')}/api/remote.mux',
+            headers: {if (_cookie.isNotEmpty) 'cookie': _cookie},
+          );
     _ws = ws;
     ws.listen(
       _onFrame,

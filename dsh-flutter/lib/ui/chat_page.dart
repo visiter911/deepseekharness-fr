@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../dsh/bridge_transport.dart';
 import '../dsh/client.dart';
 import '../dsh/composer_draft.dart' show ComposerDraft, ComposerDraftStore;
 import '../dsh/composer_hint.dart'
@@ -160,6 +161,7 @@ class ChatPage extends StatefulWidget {
     required this.baseUrl,
     required this.token,
     this.sessionId,
+    this.bridgeTransport,
   });
 
   /// 内核地址，例如 http://127.0.0.1:18099
@@ -167,6 +169,10 @@ class ChatPage extends StatefulWidget {
 
   /// 启动 token。
   final String token;
+
+  /// 非空 = 远控电脑：DshClient 的 RPC 与流都走这套桥接传输，
+  /// 不做 cookie 交换。为 null 时本地路径与以前逐字一致。
+  final DshBridgeTransport? bridgeTransport;
 
   /// 可选的既有会话 id；为空则新建。
   final String? sessionId;
@@ -476,7 +482,10 @@ class _ChatPageState extends State<ChatPage> {
   @override
   void initState() {
     super.initState();
-    _client = DshClient(baseUrl: widget.baseUrl);
+    _client = DshClient(
+      baseUrl: widget.baseUrl,
+      bridgeTransport: widget.bridgeTransport,
+    );
     _client.addListener(_onClientChanged);
     _scroll.addListener(_onScroll);
     _input.addListener(_onInputChanged);

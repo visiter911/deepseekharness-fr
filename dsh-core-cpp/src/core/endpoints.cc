@@ -417,6 +417,8 @@ void Engine::RegisterEndpoints() {
   //   bridge/ticket -> 票没到期就别换（留 60 秒余量），到期才 auth 一次
   //   bridge/rekey  -> 清掉本机 device.json（换电脑/对端被撤销时用）
   router_.Register("bridge/pair", &Engine::BridgePair, this, ArgsShape::kFlat);
+  // bridge/ticket：Flat args，可选 {force:bool}（缺省 false = 未过期就复用旧票；true = 强制做一次 auth 换新票，
+  // 用于电脑端重启后 ticket 全部 401 的恢复）。
   router_.Register("bridge/ticket", &Engine::BridgeTicket, this, ArgsShape::kFlat);
   router_.Register("bridge/rekey", &Engine::BridgeRekey, this, ArgsShape::kFlat);
   // 目标：原版 goal 包的 Remote('get'/'create'/'edit'/'pause'/'resume'/'clear')。

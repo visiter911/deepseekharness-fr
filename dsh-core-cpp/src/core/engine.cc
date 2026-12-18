@@ -24,6 +24,7 @@
 
 #include <cstdio>
 
+#include "dsh/core/bridge_ticket_policy.h"
 #include "dsh/core/browser_auth.h"
 #include "dsh/core/bytes.h"
 #include "dsh/core/net.h"
@@ -9885,7 +9886,15 @@ Status Engine::BridgePair(const Json& args, Json* value, void* user) {
 }
 
 Status Engine::BridgeTicket(const Json& args, Json* value, void* user) {
-  (void)args;
+  // 可选参数 force（缺省 false，保持既有「未过期就复用」的语义）：
+  //
+  // 为什么需要：lan-bridge 的 ticket 是**进程内 HMAC**签的（identity.js 明说
+  // "Host restart cannot resurrect old tickets"）。电脑端一重启，手机上那张
+  // 「还没过期」的票就全部 401；而 refreshTicket 回调走的是本端点，若这里仍然
+  // 复用旧票，手机就卡死直到 15 分钟自然过期（实测 DshBridgeTransport 正是这样）。
+  // force=true 表示「不管本地票看起来是否有效，都做一次 auth 换新票」，
+  // 让上层能在遇到 401 时主动恢复。
+  const bool force = args.is_object() && args.get_bool("force", false);
   Engine* e = static_cast<Engine*>(user);
   net::BridgeEndpoint endpoint;
   bool configured = false;
@@ -9916,8 +9925,8 @@ Status Engine::BridgeTicket(const Json& args, Json* value, void* user) {
 
   // ---- 未过期就原样返回（留 60 秒余量，见 kBridgeTicketRefreshMarginMs）----
   const std::int64_t now = NowMs();
-  if (!device.ticket.empty() &&
-      device.ticket_expires_at - now > kBridgeTicketRefreshMarginMs) {
+  // 判定收在纯函数里（bridge_ticket_policy.h），单测只测它，不必起 Engine。
+  if (!::dsh::tools::ShouldRefreshBridgeTicket(force, !device.ticket.empty(), device.ticket_expires_at, now)) {
     Json out(JsonObject{});
     out["ok"] = Json(true);
     out["ticket"] = Json(device.ticket);
@@ -9930,7 +9939,7 @@ Status Engine::BridgeTicket(const Json& args, Json* value, void* user) {
     return Status();
   }
 
-  // ---- 过期（或只剩 <60s）：做一次 auth 换新票 ----
+  // ---- 过期（或只剩 <60s）、或调用方要求 force：做一次 auth 换新票 ----
   endpoint.device_id = device.device_id;  // 设置里的旧 id 不参与换票
   std::string fresh_ticket;
   std::int64_t expires_at = 0;

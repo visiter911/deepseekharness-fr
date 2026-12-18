@@ -12,6 +12,14 @@
 
 /** Endpoints allowed until `policy.json` says otherwise. */
 export const DEFAULT_ALLOW = Object.freeze([
+  // 流端点（1.9.32：手机 DshClient 走 /bridge/mux 订阅电脑会话时需要；
+  // 只放行「读流」，不放行任何执行/写入类端点，见下方 HARD_DENY）。
+  'session/follow',
+  'workspace/follow',
+  'sessionAutoResume/watch',
+  // $events（全局事件瀑布）只有一个斜杠，靠 decideEndpoint 的精确特判放行；
+  // 它只承载事件推送，不携带任何写能力。
+  '$events',
   'session/list',
   'session/messages',
   'session/prompt',
@@ -76,7 +84,14 @@ export function entryMatches(entry, endpoint) {
  * @returns `{ allowed: true }` or `{ allowed: false, reason }`.
  */
 export function decideEndpoint(endpoint, policy) {
-  if (typeof endpoint !== 'string' || endpoint.split('/').length !== 2) {
+  if (typeof endpoint !== 'string') {
+    return { allowed: false, reason: 'malformed-endpoint' }
+  }
+  // $events 是**唯一**合法的无斜杠流名（全局事件瀑布，open 帧的 endpoint 就叫
+  // '$events'）。只对它做精确特判：其它任何不含恰一个斜杠的名字仍然按格式拒绝，
+  // 不让「没有斜杠」变成绕过 entry 匹配的通用口子。
+  const globalEventStream = endpoint === '$events'
+  if (!globalEventStream && endpoint.split('/').length !== 2) {
     return { allowed: false, reason: 'malformed-endpoint' }
   }
   for (const prefix of HARD_DENY_PREFIXES) {
@@ -87,6 +102,8 @@ export function decideEndpoint(endpoint, policy) {
   if (denied !== undefined) return { allowed: false, reason: 'denied-by-policy:' + denied }
   const allowed = (policy.allow ?? []).find(entry => entryMatches(entry, endpoint))
   if (allowed === undefined) return { allowed: false, reason: 'not-in-allow-list' }
+  // 无斜杠的 $events 已在这里通过了格式校验，但**仍然要**在 allow 里显式出现才会放行
+  // （上面的 allowed.undefined 分支已经处理了「没配」），这里不再做任何特判。
   return { allowed: true }
 }
 

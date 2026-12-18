@@ -23,6 +23,8 @@ add_executable(dsh_tests
   cancel_probe_tests.cc
   # 1.9.32：强杀后缺失 tool 结果的补齐（会话必须还能打开/继续）。
   tool_result_repair_tests.cc
+  # 1.9.33：bridge/ticket 的 force 语义（电脑端重启后强制换票）。
+  bridge_ticket_policy_tests.cc
   # rc3 自动压缩 pre-step 判定（DecidePressure / ShouldCompact）：纯数据，只 include
   # compaction.h，链接沿用下面的 dsh_session。
   compaction_pressure_tests.cc

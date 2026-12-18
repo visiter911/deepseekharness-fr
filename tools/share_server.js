@@ -79,9 +79,37 @@ const NOTES = {
     lines: ['上一轮构建，保留作回退'],
   },
 
+  'DSH-1.9.33-arm64-v8a.apk': {
+    title: 'DSH 1.9.33 · arm64-v8a',
+    tag: '推荐',
+    lines: [
+      '真机（绝大多数安卓手机/平板）用这个',
+      '远控首版：设置 → 电脑连接 → 「连接电脑（远控）」，手机经 lan-bridge 直连电脑端的会话（不再只在本机跑会话）',
+      '连接安全：用配对票（ticket）建立连接，并对服务端证书做 TLS pin 校验',
+      'lan-bridge 放行远控要用的流端点：session/follow、workspace/follow、$events、sessionAutoResume/watch',
+      '实测（x86_64 模拟器 Android 16）：设置 → 电脑连接 → 「连接电脑（远控）」→ 进入远端 ChatPage（工作区显示 workspace）→ 输入 pping2 发送 → 手机 UI 收到并显示「（mock）已收到你的消息：pping2」。链路是真实 TLS + 真实 lan-bridge，对端是 mock 测试服务（host、53988、stub gateway、_share/remote_mock），**不是真实桌面 DSH**',
+      '同次实测：mock 重启使旧票失效后，重连会自动走 bridge/auth 强制换票恢复（不再 401 / ticket-invalid）；远控模式下 plugin/slots 被 hard-deny 且不再误报红卡，也不会反复刷票；$events 的无斜杠拆分修复已生效',
+      '在本包里远控能做什么：连接后在手机上直接进入电脑端的会话，正常收发对话（本版实测的就是这一条主链路）',
+      '怎么退出远控：设置 → 电脑连接 →「连接电脑（远控）」进入；返回本地界面用系统返回键',
+      '边界：① 只在 x86_64 模拟器验证，未与真实 DSH 桌面端到端联调，arm64 未真机；② 电脑侧需要更新 lan-bridge（新流 allow：session/follow / workspace/follow / $events / sessionAutoResume / watch，含 $events 拆分修复）；③ 未改动用户桌面的 profile；④ 远控模式有意不加载电脑宿主的插件槽；⑤ goals/get、skills/list、schedule/catalog、messageFeedback/list 等非核心端点仍未 allow，远端里对应面板/反馈可能失败，不影响基础对话',
+      'versionCode 2054',
+    ],
+  },
+  'DSH-1.9.33-x86_64.apk': {
+    title: 'DSH 1.9.33 · x86_64',
+    tag: '模拟器',
+    lines: [
+      '安卓模拟器 / x86 设备用这个',
+      '与 arm64 版功能完全相同，只是 ABI 不同',
+      '同样包含远控首版（配对票 + TLS pin 连接电脑端会话；桥接放行 session/follow、workspace/follow、$events、sessionAutoResume/watch）',
+      '实测通过：远控连接进入电脑端会话、收发消息（对端为真实 lan-bridge + mock 测试服务，非真实桌面 DSH）；旧票失效后自动强制换票；远控模式不加载宿主插件槽、不误报红卡',
+      '边界：仅 x86_64 模拟器（Android 16），arm64 未真机、未与真实桌面 DSH 端到端；电脑侧需更新 lan-bridge（新流 allow + $events 拆分修复）；未改桌面 profile；goals/skills/schedule/messageFeedback 等非核心端点未 allow，相应面板可能失败',
+      'versionCode 4054',
+    ],
+  },
   'DSH-1.9.32-arm64-v8a.apk': {
     title: 'DSH 1.9.32 · arm64-v8a',
-    tag: '推荐',
+    tag: '历史',
     lines: [
       '真机（绝大多数安卓手机/平板）用这个',
       '修复命令无法停止：点「停止」时取消探针会传入正在执行的 shell / pwsh；shell 侧 5ms 轮询取消→杀整棵进程组→按 cancelled（不是 timeout）收尾；pwsh 侧取消→SIGKILL 宿主，不再进自动重试、也不再伪装成 SIGABRT',
@@ -95,7 +123,7 @@ const NOTES = {
   },
   'DSH-1.9.32-x86_64.apk': {
     title: 'DSH 1.9.32 · x86_64',
-    tag: '模拟器',
+    tag: '历史',
     lines: [
       '安卓模拟器 / x86 设备用这个',
       '与 arm64 版功能完全相同，只是 ABI 不同',

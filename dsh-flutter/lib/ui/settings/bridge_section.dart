@@ -6,6 +6,8 @@ import 'package:material_ui/material_ui.dart';
 import '../../dsh/client.dart';
 import '../../dsh/models.dart';
 import '../../dsh/theme.dart';
+import '../chat_page.dart';
+import '../../dsh/bridge_transport.dart';
 import 'settings_data.dart';
 import 'settings_rows.dart';
 
@@ -32,6 +34,16 @@ class BridgeSection extends StatefulWidget {
 
   final DshPalette pal;
   final DshClient client;
+
+  /// 远控传输的刷票回调（测试入口；生产路径同一实现见 _connectRemote）。
+  ///
+  /// 必须带 force:true —— lan-bridge 的票是电脑端进程内 HMAC，电脑一重启旧票
+  /// 在电脑侧即作废，而默认的 bridge/ticket 会「未过期就复用」把它原样还回来。
+  static Future<Map<String, dynamic>> Function() remoteRefreshTicketForTest(
+    DshClient client,
+  ) =>
+      () async =>
+          client.rpc('bridge/ticket', const <String, dynamic>{'force': true});
 
   @override
   State<BridgeSection> createState() => _BridgeSectionState();
@@ -463,6 +475,145 @@ class _BridgeSectionState extends State<BridgeSection> {
     unawaited(_refreshStatus());
   }
 
+  // ---------------------------------------------------------- 远控（连接电脑）
+  //
+  // 「远控」= 手机直接拿桥接链路去连电脑的会话端：地址 https://host:port、
+  // 凭据是配对时签的 deviceId + ticket（TLS 用 ca_file 钉住、server_name 做
+  // 主机名校验）。这一格只在**已配对**时出现：未配对给一个必然失败的按钮只会
+  // 让人反复点。
+  //
+  // 所有校验都在**发请求之前**做完：缺 ca_file / server_name / 端口 / ticket
+  // 直接给一句能照着做的提示，不碰网络。
+  bool _connecting = false;
+
+  /// 已配对才给「连接电脑（远控）」入口（判据与 _statusRow 的「配对」同一来源）。
+  bool get _paired => _status?['paired'] == true;
+
+
+  String? _remoteMissingReason() {
+    final String host = _data.stringOf('bridge', 'host').trim();
+    if (host.isEmpty) return '电脑 IP';
+    final String port = (_status?['port'] is num)
+        ? (_status!['port'] as num).toInt().toString()
+        : _data.stringOf('bridge', 'port').trim();
+    if (port.isEmpty) return '端口';
+    final String deviceId =
+        _status?['deviceId']?.toString().trim().isNotEmpty == true
+            ? _status!['deviceId'].toString().trim()
+            : _data.stringOf('bridge', 'device_id').trim();
+    if (deviceId.isEmpty) return '设备 ID';
+    if (_data.stringOf('bridge', 'ca_file').trim().isEmpty) return 'CA 文件路径';
+    if (_data.stringOf('bridge', 'server_name').trim().isEmpty) return 'TLS 主机名校验名';
+    if (_data.stringOf('bridge', 'ticket').trim().isEmpty) return 'ticket';
+    return null;
+  }
+
+  /// 连接电脑（远控）：先在本机换一张可用票，再用桥接传输打开远端的会话页。
+  ///
+  /// 票刷新回调走的是**本机** client（`widget.client.rpc('bridge/ticket')`）：
+  /// 远端 ChatPage 用的是另一条链路，它没有配对本机的能力，续票据此回调。
+  Future<void> _connectRemote() async {
+    if (_connecting) return;
+    if (!_paired) {
+      _toast('还没配对：先点「配对」');
+      return;
+    }
+    final String? missing = _remoteMissingReason();
+    if (missing != null) {
+      _toast('远控需要先填「$missing」（在电脑连接页的字段里）');
+      return;
+    }
+    setState(() => _connecting = true);
+    Map<String, dynamic>? ticket;
+    try {
+      ticket = await widget.client.rpc('bridge/ticket', const {});
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _connecting = false);
+      _toast('换票请求失败：$e');
+      return;
+    }
+    if (!mounted) return;
+    setState(() => _connecting = false);
+    if (ticket['ok'] != true) {
+      _toast('换票失败：${_errorText(ticket['error'], '换票被拒')}');
+      unawaited(_refreshStatus());
+      return;
+    }
+    final String fresh = ticket['ticket'] is String ? ticket['ticket'] as String : '';
+    if (fresh.isEmpty) {
+      _toast('换票失败：内核没有返回 ticket');
+      return;
+    }
+    // 把新票同步回设置层（只影响展示与下次读取；失败不阻断远控）。
+    unawaited(_applyTicket(fresh, ticket));
+
+    final String host = _data.stringOf('bridge', 'host').trim();
+    final String port = (_status?['port'] is num)
+        ? (_status!['port'] as num).toInt().toString()
+        : _data.stringOf('bridge', 'port').trim();
+    final String deviceId =
+        _status?['deviceId']?.toString().trim().isNotEmpty == true
+            ? _status!['deviceId'].toString().trim()
+            : _data.stringOf('bridge', 'device_id').trim();
+    final String caFile = _data.stringOf('bridge', 'ca_file').trim();
+    final String serverName = _data.stringOf('bridge', 'server_name').trim();
+
+    final DshBridgeTransport transport = DshBridgeTransport(
+      host: host,
+      port: int.tryParse(port) ?? 0,
+      serverName: serverName,
+      caFile: caFile,
+      deviceId: deviceId,
+      ticket: fresh,
+      // 远端页面要续票时回到**本机**：这台手机才是与电脑配对的那一端。
+      //
+      // 这里必须带 force:true：lan-bridge 的 ticket 是**进程内** HMAC（密钥在
+      // 电脑端进程内存里），桥接一重启，旧票在电脑侧就是不认识的 401。而
+      // bridge/ticket 默认语义是「未过期就复用」（留 60 秒余量）——照默认调用
+      // 会把那张已被电脑作废的票原样再发回来，远控就此卡到 15 分钟自然过期。
+      // force 让内核无视本地 expiresAt 重新签一张，才能从「电脑重启」里恢复。
+      // （「换票」按钮仍走默认复用语义，见 _runTicket。）
+      refreshTicket: BridgeSection.remoteRefreshTicketForTest(widget.client),
+    );
+    if (!mounted) return;
+    await Navigator.of(context).push<Object?>(
+      MaterialPageRoute<Object?>(
+        builder: (_) => ChatPage(
+          baseUrl: 'https://$host:$port',
+          token: '',
+          bridgeTransport: transport,
+        ),
+      ),
+    );
+  }
+
+  /// 「连接电脑（远控）」行：已配对才画；未配对该行整行不出现。
+  Widget? _remoteRow(DshPalette pal) {
+    if (!_paired) return null;
+    final String? missing = _remoteMissingReason();
+    return SettingsRow(
+      pal: pal,
+      title: '连接电脑（远控）',
+      description: missing == null
+          ? '用配对好的桥接链路直接打开电脑侧的会话（票由本机现换）'
+          : '还缺「$missing」，补齐后才能远控',
+      stacked: true,
+      control: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          _actionButton(
+            pal,
+            buttonKey: 'bridge-remote-button',
+            label: '连接电脑（远控）',
+            busyLabel: '连接中…',
+            busy: _connecting,
+            onTap: () => unawaited(_connectRemote()),
+          ),
+        ],
+      ),
+    );
+  }
   @override
   Widget build(BuildContext context) {
     final pal = widget.pal;
@@ -511,6 +662,8 @@ class _BridgeSectionState extends State<BridgeSection> {
     rows.add(_portRow(pal));
     // 「凭据」紧跟状态：它回答的是同一件事的下一层——有没有一张可用的票。
     rows.add(_credentialRow(pal));
+    final Widget? remote = _remoteRow(pal);
+    if (remote != null) rows.add(remote);
     rows.add(_pairRow(pal));
     rows.add(_ticketRow(pal));
     rows.add(_probeRow(pal, last: false));

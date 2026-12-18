@@ -461,8 +461,10 @@ function serveMuxSocket(socket, state, deps) {
         }
         const slash = endpoint.indexOf('/')
         const source = await gateway.stream({
-          namespace: endpoint.slice(0, slash),
-          method: endpoint.slice(slash + 1),
+          // $events 没有斜杠：整串就是 namespace，method 为空（Host 侧只认 '$events'）。
+          // 旧写法 slice(0, slash) 在 slash=-1 时得到 '$event/$events'，被上层判成非法端点。
+          namespace: slash < 0 ? endpoint : endpoint.slice(0, slash),
+          method: slash < 0 ? '' : endpoint.slice(slash + 1),
           args,
           signal: active.controller.signal,
         })
