@@ -15,6 +15,7 @@ import 'bridge_test_cert.dart';
 
 /// 可按需要返回任意状态/JSON 的假 bridge。
 Future<HttpServer> _serve(Future<void> Function(HttpRequest req) handler) async {
+  // 证书与私钥由 helper 运行期生成（不再内嵌到源码）。
   final ctx = kTestSecurityContext();
   final server = await HttpServer.bindSecure(InternetAddress.loopbackIPv4, 0, ctx);
   server.listen((HttpRequest req) async {

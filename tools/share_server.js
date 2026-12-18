@@ -79,9 +79,38 @@ const NOTES = {
     lines: ['上一轮构建，保留作回退'],
   },
 
+  'DSH-1.9.34-arm64-v8a.apk': {
+    title: 'DSH 1.9.34 · arm64-v8a',
+    tag: '推荐',
+    lines: [
+      '真机（绝大多数安卓手机/平板）用这个',
+      '远控修复（1.9.33 之后）：bridge 模式下连接时也初始化 HTTP 客户端，远端会话列表不再被误判「未连接」——现在能列出、打开、切换电脑端已有的会话',
+      '403 与票失效分开处理：权限被拒不再被当成 ticket-invalid，不会误刷票；电脑端 bridge 重启导致旧票失效时，重连会走 bridge/auth 强制换票恢复',
+      '远控模式跳过电脑宿主的插件槽（不再出现 403 红卡），也不反复刷票',
+      '入口仍是 设置 → 电脑连接 →「连接电脑（远控）」，返回本地用系统返回键',
+      '边界（同 1.9.33）：电脑侧需更新 lan-bridge（新流 allow：session/follow / workspace/follow / $events / sessionAutoResume / watch，含 $events 拆分修复）；远控模式有意不加载电脑宿主插件槽；goals/get、skills/list、schedule/catalog、messageFeedback/list 等非核心端点仍未 allow，远端对应面板/反馈可能失败；不改动用户桌面 profile',
+      '实测（x86_64 模拟器 vC 4055）：远控进入后打开侧栏，列出 2 条电脑端会话「mock 电脑端会话」「另一个电脑会话」；点后者切换成功（session/follow 请求 sess-existing），在其中发 ping3 → 收到「（mock）已收到你的消息：ping3」，header 显示「另一个电脑会话」——即 _http 修复后 session/list 能加载、已有会话能打开并继续对话',
+      '实测（远端停止）：在另一会话 sess-mock 发 slow → UI 显示运行中/停止方块；点停止 → 电脑端 mock 日志出现 session/cancel（request.sessionId = sess-mock），随后 turn/end cancelled，UI 回到可发送的空闲态（取消路径与 1.9.33 相同，本次只新增 _http 初始化）',
+      '边界（必须知道）：① 只在 x86_64 模拟器 + 电脑端 mock 测试服务上验证，未与真实 DSH 桌面端做端到端联调；arm64 未真机；② 电脑侧需更新 lan-bridge（新流 allow：session/follow / workspace/follow / $events / sessionAutoResume / watch，含 $events 拆分修复）；③ 不改动用户桌面 profile；④ 远控模式不加载电脑宿主插件槽（有意）；⑤ goals/get、skills/list、schedule/catalog、messageFeedback/list 仍未 allow —— 发送回复后会看到「反馈状态加载失败」提示，属该限制，不影响基础对话；⑥ 返回本地用系统返回键',
+      'versionCode 2055',
+    ],
+  },
+  'DSH-1.9.34-x86_64.apk': {
+    title: 'DSH 1.9.34 · x86_64',
+    tag: '模拟器',
+    lines: [
+      '安卓模拟器 / x86 设备用这个',
+      '与 arm64 版功能完全相同，只是 ABI 不同',
+      '同样包含远控修复：远端会话列表可加载/可切换、403 与票失效分开、远控跳过宿主插件槽',
+      '边界同 1.9.33（电脑侧需更新 lan-bridge；非核心端点未 allow；不改桌面 profile）',
+      '实测通过：侧栏列出电脑端 2 条会话、切换并继续对话（ping3）、远端点停止能发出 session/cancel 并收到 turn/end cancelled（电脑端为 mock 测试服务）',
+      '边界：仅 x86_64 模拟器 + mock 服务，未与真实 DSH 桌面端到端、arm64 未真机；电脑侧需更新 lan-bridge；不改桌面 profile；远端不加载宿主插件槽；messageFeedback 等未 allow（会看到「反馈状态加载失败」提示）',
+      'versionCode 4055',
+    ],
+  },
   'DSH-1.9.33-arm64-v8a.apk': {
     title: 'DSH 1.9.33 · arm64-v8a',
-    tag: '推荐',
+    tag: '历史',
     lines: [
       '真机（绝大多数安卓手机/平板）用这个',
       '远控首版：设置 → 电脑连接 → 「连接电脑（远控）」，手机经 lan-bridge 直连电脑端的会话（不再只在本机跑会话）',
@@ -97,7 +126,7 @@ const NOTES = {
   },
   'DSH-1.9.33-x86_64.apk': {
     title: 'DSH 1.9.33 · x86_64',
-    tag: '模拟器',
+    tag: '历史',
     lines: [
       '安卓模拟器 / x86 设备用这个',
       '与 arm64 版功能完全相同，只是 ABI 不同',

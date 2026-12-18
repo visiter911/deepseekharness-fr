@@ -846,8 +846,19 @@ class DshClient extends ChangeNotifier {
       // 在每次逻辑重试前发一次，:254 的成功分支发 'connected'）。
       setConnectionState(DshConnectionState.connecting);
       if (bridgeTransport != null) {
-        // 远程电脑：没有 `/?token=` 这一步（桥接用设备票），HttpClient 也被
-        // 传输层自带的钉扎客户端取代；其余 connect 流程一字不动。
+        // 远程电脑：没有 `/?token=` 这一步（桥接用设备票），实际的网络请求由
+        // 传输层自带的钉扎客户端承担。
+        //
+        // 但 `_http` 仍要建：它不是“HTTP 连接”，而是本类内部的**「已就绪」
+        // 标记** —— `refreshSessions` / `renameSession` / `archiveSession` /
+        // `searchSessions` / `forkSession` / `importSessionToBridge` 等十几处入口
+        // 都以 `_http == null` 判「未连接」。远控时建了传输层却没建它，会话列表
+        // 就会直接回「未连接」而不发 `session/list`（实测：手机抽屉永远「还没有
+        // 会话」，mock 侧一条请求都没收到）。
+        //
+        // 这个 HttpClient 在远控下**从不发请求**：rpcResult 与 _openEventStream
+        // 在 bridge 分支里都提前转给了传输层。
+        _http = HttpClient()..connectionTimeout = const Duration(seconds: 10);
         _setStatus('连接电脑…');
         await bridgeTransport!.ensureReady();
       } else {

@@ -55,7 +55,8 @@ publish_to: 'none'
 # 1.9.31+52：流式思考重复修复；权限 chip 流式期间不再闪；图像生成设置新增「获取可用模型」；单轮步数上限 general.max_steps；pwsh 宿主崩溃不再自动重跑
 # 1.9.32+53：修命令无法停止（取消探针刺入 shell/pwsh、杀进程组、修工具返回后的历史与收尾）+ 强杀后会话可打开（缺 tool/result 时自动补 No result provided）
 # 1.9.33+54：远控首版（设置→电脑连接→连接电脑（远控），经 lan-bridge 直连电脑端会话；配对票 + TLS pin；桥接放行 session/follow、workspace/follow、$events、sessionAutoResume/watch）
-version: 1.9.33+54
+# 1.9.34+55：远控修复（bridge 模式也初始化 _http：远端会话列表不再被误判「未连接」，可列出/打开/切换电脑端已有会话）；403 与票失效分开处理；远控模式跳过宿主插件槽
+version: 1.9.34+55
 
 environment:
   sdk: ^3.14.0
