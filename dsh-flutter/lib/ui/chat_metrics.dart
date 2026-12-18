@@ -181,6 +181,16 @@ class ChatMetrics {
   /// 嵌入态：内容宽改为 `min(宽度 - 32, 880)`，余量 8。
   final bool embedded;
 
+  /// 宽屏（平板）断点：**整屏逻辑宽** ≥ 它时侧栏常驻成一列。
+  ///
+  /// 为什么按整屏宽而不是内容列宽判：常驻侧栏会吃掉 280px，内容列只剩
+  /// `整屏 - 280`。900 屏 → 620 的内容列（原版 clamp 后是 680，会略窄但可读）；
+  /// 840 屏 → 560，低于原版 contentWidth 下限，读起来会挤。所以取 900。
+  static const double kTabletBreakpoint = 900;
+
+  /// 常驻侧栏宽（与抽屉模式的上限 280 一致）。
+  static const double kPersistentSidebarWidth = 280;
+
   /// 字号偏移，对应 `--dsh-content-font-delta`。默认 0（14px 正文档）。
   ///
   /// 保留这个名字是因为它已在仓库里被引用过；语义就是 [FontScale.textDelta]。

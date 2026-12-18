@@ -207,6 +207,16 @@ class _ChatPageState extends State<ChatPage> {
   final GlobalKey<SlidingSidebarState> _sidebarKey =
       GlobalKey<SlidingSidebarState>();
 
+  /// 宽屏（平板）时侧栏常驻：顶栏按钮与左缘横滑都不再适用。
+  ///
+  /// 由 [build] 里的 `LayoutBuilder` 每帧写入（不触发重建：它只影响下一帧的
+  /// 按钮可见性，和当帧的布局决策用同一个值）。
+  bool _wideLayout = false;
+
+  /// 常驻时不放侧栏按钮（点了也没有可开合的抽屉）。
+  Widget? _maybeSidebarButton(DshPalette pal) =>
+      _wideLayout ? null : _sidebarButton(pal);
+
   /// 开合侧栏：按钮点一下就切换。
   void _toggleSidebar() => _sidebarKey.currentState?.toggle();
 
@@ -1290,9 +1300,17 @@ class _ChatPageState extends State<ChatPage> {
       // 侧栏不再常驻：用顶部按钮或左缘横滑把它「虚化划出」。
       // 具体交互见 lib/ui/sliding_sidebar.dart。
       body: SafeArea(
-        child: SlidingSidebar(
-          key: _sidebarKey,
-          panel: (_) => SessionDrawer(client: _client),
+        // 宽屏（平板）把会话列表做成常驻左列；窄屏仍是可划出的抽屉。
+        // 用整屏宽判（常驻侧栏会让出 280px 的内容列，见 kTabletBreakpoint）。
+        child: LayoutBuilder(
+          builder: (BuildContext _, BoxConstraints page) {
+            final bool wide = page.maxWidth >= ChatMetrics.kTabletBreakpoint;
+            _wideLayout = wide;
+            return SlidingSidebar(
+              key: _sidebarKey,
+              persistent: wide,
+              persistentWidth: ChatMetrics.kPersistentSidebarWidth,
+              panel: (_) => SessionDrawer(client: _client),
           // 宽度轴在内容列里算：原版这些变量由 .body 发布，
           // 只有内容列的宽度参与推导，侧栏的宽度不算进去。
           child: Stack(
@@ -1518,7 +1536,7 @@ class _ChatPageState extends State<ChatPage> {
                     padding: const EdgeInsets.fromLTRB(4, 4, 8, 0),
                     child: Row(
                       children: <Widget>[
-                        _sidebarButton(pal),
+                        ?_maybeSidebarButton(pal),
                         const Spacer(),
                         _rightPanelButton(pal),
                       ],
@@ -1527,6 +1545,8 @@ class _ChatPageState extends State<ChatPage> {
                 ),
             ],
           ),
+            );
+          },
         ),
       ),
     );
@@ -1604,9 +1624,8 @@ class _ChatPageState extends State<ChatPage> {
       child: Row(
         children: [
           // 侧栏开关：原版窄屏的侧栏按钮在 rail 的 logo 上；rail 撤掉之后
-          // 改放标题行左端（会话页唯一常驻的顶栏位置）。
-          _sidebarButton(pal),
-          const SizedBox(width: 2),
+          // 改放标题行左端（会话页唯一常驻的顶栏位置）。宽屏侧栏常驻时不需要。
+          ?_maybeSidebarButton(pal),          const SizedBox(width: 2),
           Expanded(
             child: _crumbs(pal),
           ),

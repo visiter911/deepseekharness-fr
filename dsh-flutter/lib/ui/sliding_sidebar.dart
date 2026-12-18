@@ -21,6 +21,8 @@ class SlidingSidebar extends StatefulWidget {
     super.key,
     required this.panel,
     required this.child,
+    this.persistent = false,
+    this.persistentWidth = 280,
   });
 
   /// 侧栏内容。构建时拿到的是侧栏自己的 BuildContext。
@@ -28,6 +30,16 @@ class SlidingSidebar extends StatefulWidget {
 
   /// 常驻内容（会话页）。
   final Widget child;
+
+  /// 宽屏（平板）模式：侧栏常驻在左侧，而不是抽屉。
+  ///
+  /// 为 false 时行为与以前完全一致（虚化划出、左缘横滑、先收侧栏）。
+  /// 为 true 时：面板固定占 [persistentWidth]，无遮罩、无模糊、无横滑，
+  /// 不添加历史记录（侧栏不弹出，返回键直接退出页面）。
+  final bool persistent;
+
+  /// 常驻模式下面板占的宽度。
+  final double persistentWidth;
 
   @override
   State<SlidingSidebar> createState() => SlidingSidebarState();
@@ -139,8 +151,24 @@ class SlidingSidebarState extends State<SlidingSidebar>
   /// 开合切换。
   void toggle() => _open ? close() : open();
 
+  /// 常驻形态：Row[侧栏, 内容]。侧栏不参与手势、历史栈与遮罩。
+  ///
+  /// 为什么用 Row 而不是在 Stack 里定位：常驻时必须真的让出宽度给内容列，
+  /// 否则内容列仍按整屏宽算 metrics，会被侧栏压在下面。
+  Widget _buildPersistent() {
+    final double width = widget.persistentWidth;
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        SizedBox(width: width, child: widget.panel(context)),
+        Expanded(child: widget.child),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (widget.persistent) return _buildPersistent();
     final double viewportWidth = MediaQuery.sizeOf(context).width;
     _width = (viewportWidth - 48).clamp(0.0, 280.0);
     final DshPalette pal = DshPalette.of(context);
