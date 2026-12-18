@@ -245,6 +245,9 @@ void main() {
       expect(find.bySemanticsLabel('用量 1.5K'), findsOneWidget);
       expect(find.text('本轮用量'), findsNothing);
       await tester.tap(find.byType(TurnUsagePanel).first);
+      // 浮层第一帧只量尺寸、**不可见**（避免面板先闪到视口顶端，见 r12），
+      // 第二帧才落位显示。所以这里要多等一帧。
+      await tester.pump();
       await tester.pump();
       expect(find.text('本轮用量'), findsOneWidget);
       expect(find.text('未缓存输入'), findsOneWidget);

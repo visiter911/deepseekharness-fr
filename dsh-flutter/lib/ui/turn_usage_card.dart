@@ -23,6 +23,9 @@
 /// 且本轮用量**可证明**时才出现这颗按钮。
 library;
 
+import 'dart:math' show min;
+
+import 'package:flutter/rendering.dart' show RenderProxyBox;
 import 'package:material_ui/material_ui.dart';
 
 import '../dsh/theme.dart';
@@ -136,16 +139,62 @@ class _TurnUsagePanelState extends State<TurnUsagePanel> {
   /// 都会在下一帧反映到面板位置上。
   Rect? _anchor;
 
+  /// 已排了一次“渲染后跟随锚点”的回调，避免同一帧排多次。
+  bool _followScheduled = false;
+
+  /// 正在监听的滚动位置（对话列表），以及它的监听回调。
+  ScrollPosition? _followedPosition;
+
   bool _open = false;
 
-  /// 现量触发器的屏幕矩形（纯记录，不触发重建）。
+  /// 量触发器的屏幕矩形。返回是否与上次不同（据此决定要不要重建）。
   ///
-  /// 在 `build` 里调用而不是靠 post-frame：父级在这一帧已经把触发器摆好，
-  /// `getTransformTo(null)` 读到的是本帧最终位置。
-  void _syncAnchor() {
+  /// 在 `build` 里调用：父级在这一帧已经把触发器摆好，`getTransformTo(null)`
+  /// 读到的是本帧最终位置。只在 `_open` 时量，关闭态省一次布局查询。
+  bool _syncAnchor() {
     final RenderBox? box = context.findRenderObject() as RenderBox?;
-    if (box == null || !box.attached || !box.hasSize) return;
-    _anchor = _globalRectOf(box);
+    if (box == null || !box.attached || !box.hasSize) return false;
+    final Rect? next = _globalRectOf(box);
+    if (next == null || _anchor == next) return false;
+    _anchor = next;
+    return true;
+  }
+
+  /// 打开期间跟随触发器：滚动 / 键盘顶起 / 旋转都会让触发器在屏幕上移动。
+  ///
+  /// 旧实现只在打开那一刻量一次，之后面板停在旧位置。这里在每一帧的
+  /// 渲染后回调里比对锚点，**变化时才** `setState`（避免每帧重建抖动的开销），
+  /// 面板与触发器一起移动。回调只在 `_open` 且已挂出浮层时排队。
+  void _scheduleAnchorFollow() {
+    if (!_open || _followScheduled) return;
+    _followScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _followScheduled = false;
+      if (!mounted || !_open) return;
+      if (_syncAnchor()) setState(() {});
+    });
+  }
+
+  /// 挂一个「滚动位置变化」监听：面板只在自己重建时才重算锚点，而滚动、
+  /// 键盘顶起、旋转都不会重建它。滚到哪一帧就跟到哪一帧。
+  ///
+  /// `Scrollable.of(context)` 是最近的滚动祖先（对话列表）；找不到就退化成
+  /// 在 `didChangeDependencies` 里一次性的 post-frame 重测。
+  void _attachScrollFollow() {
+    final ScrollableState? scrollable = Scrollable.maybeOf(context);
+    final ScrollPosition? pos = scrollable?.position;
+    if (identical(pos, _followedPosition)) return;
+    _followedPosition?.removeListener(_onScroll);
+    _followedPosition = pos;
+    pos?.addListener(_onScroll);
+  }
+
+  void _onScroll() {
+    if (!mounted || !_open) return;
+    // 监听器可能在布局**之前**被通知（`jumpTo` 会在同一次通知里改 offset），
+    // 那时触发器的全局矩形还是旧值。所以先立刻试一次，再在渲染后排一次兜底。
+    if (_syncAnchor()) setState(() {});
+    _scheduleAnchorFollow();
   }
 
   /// 打开/关闭：打开时 **先量锚点再挂浮层**，浮层第一帧就有正确落位。
@@ -162,22 +211,44 @@ class _TurnUsagePanelState extends State<TurnUsagePanel> {
   void _close() => _setOpen(false);
 
   @override
+  void dispose() {
+    _followedPosition?.removeListener(_onScroll);
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final DshPalette pal = DshPalette.of(context);
     final String label = turnUsageConsumedLabel(widget.usage);
-    // 锚点只在**打开时**量一次（`_setOpen`）：读 panel 时若还在 `Offset.zero`
-    // 之前取值会拿到未布局子树的历史位置。关闭态不量，省一次布局查询。
+    // 打开后才量锚点；量到变化就重建浮层（见 [_scheduleAnchorFollow]）。
+    if (_open) {
+      _attachScrollFollow();
+      _scheduleAnchorFollow();
+    }
     return OverlayPortal(
       controller: _portal,
       overlayChildBuilder: (BuildContext overlayContext) {
-        final Size viewport = MediaQuery.sizeOf(overlayContext);
-        // 面板宽度 = min(320, 视口宽 - 2×12)：窄屏收窄而不是溢出
-        // （原版 stat-dialog.module.css:3-40 的 `min(440px, 100vw - 24px)`
-        // 是同一口径，手机端 320 只是它的上限）。
-        final double maxWidth = viewport.width - kTurnUsageViewportInset * 2;
+        // 安全区只影响这一个浮层：Overlay 的坐标系从屏幕左上角开始（含状态栏），
+        // 所以用「整屏 - 安全区」做落位视口，面板不会压到状态栏/导航栏。
+        final MediaQueryData mq = MediaQuery.of(overlayContext);
+        final EdgeInsets safe = mq.padding;
+        final Size viewport = Size(
+          mq.size.width - safe.horizontal,
+          mq.size.height - safe.vertical,
+        );
+        final Offset viewportOrigin = safe.topLeft;
+        // 宽度上限：手机 320（原手机端上限），平板（宽视口）440（原版
+        // `stat-dialog.module.css:12` 的 `min(440px, 100vw - 24px)`），
+        // 两者都会被「视口宽 - 24」再夹一次。
+        final double cap = viewport.width >= kTurnUsageTabletBreakpoint
+            ? kTurnUsagePanelWidthWide
+            : kTurnUsagePanelWidth;
+        final double maxWidth = min(cap, viewport.width - kTurnUsageViewportInset * 2);
         return _UsagePanelAnchor(
           anchor: _anchor,
           viewport: viewport,
+          viewportOrigin: viewportOrigin,
+          panelMaxWidth: maxWidth,
           onDismiss: _close,
           child: TurnUsageDialog(
             usage: widget.usage,
@@ -250,8 +321,9 @@ Rect turnUsagePanelRect({
     top = inset;
   }
 
-  // 水平：右缘对齐触发器右缘，再夹紧。
-  final double left = (anchor.right - panelSize.width).clamp(inset, maxLeft);
+  // 水平：**左缘**对齐触发器左缘（原版 `left: max(12px, anchor(left))`，
+  // stat-dialog.module.css:32），再被右缘夹紧；左侧放不下时退化为右缘对齐。
+  final double left = min(anchor.left, maxLeft).clamp(inset, maxLeft);
   // safeWidth 只用来提醒：调用方负责把面板宽度收进 [safeWidth]。
   assert(panelSize.width <= safeWidth || viewport.width <= 0);
   return Rect.fromLTWH(
@@ -275,7 +347,15 @@ class _UsagePanelAnchor extends StatefulWidget {
     required this.viewport,
     required this.onDismiss,
     required this.child,
+    required this.viewportOrigin,
+    required this.panelMaxWidth,
   });
+
+  /// 安全区偏移（视口原点在屏幕坐标里的位置）。
+  final Offset viewportOrigin;
+
+  /// 面板宽度上限（手机 320 / 平板 440，均再被视口夹）。
+  final double panelMaxWidth;
 
   /// 触发器的屏幕矩形（宿主每帧现量，见 `_syncAnchor`）。
   final Rect? anchor;
@@ -295,29 +375,33 @@ class _UsagePanelAnchorState extends State<_UsagePanelAnchor> {
   Widget build(BuildContext context) {
     final Rect? anchor = widget.anchor;
     final Size? size = _panelSize;
-    final double safeWidth = widget.viewport.width - kTurnUsageViewportInset * 2;
-    // 锚点或尺寸还没量到（浮层刚挂上的那一帧）：先量尺寸，下一帧再摆。
+    // 锚点或尺寸还没量到（浮层刚挂上的那一帧）：只量尺寸，**不显示**。
+    //
+    // 旧实现在这一帧把面板画在视口顶端（`top: 12`）并且用整行宽，用户会看到
+    // 面板“先糊一块贴在顶上再跳到位”。这里用 `Offstage` 让子树照常布局
+    // （量得到真实尺寸）但不绘制、不参与命中测试，所以没有任何可见的中间帧。
     if (anchor == null || size == null) {
       return Stack(
         fit: StackFit.expand,
         clipBehavior: Clip.none,
         children: <Widget>[
           Positioned(
-            left: anchor == null ? kTurnUsageViewportInset : _clampedLeft(anchor, safeWidth),
-            top: kTurnUsageViewportInset,
-            width: safeWidth > 0 ? safeWidth : widget.viewport.width,
-            child: _MeasureSize(
-              onChange: (Size measured) {
-                if (measured == _panelSize) return;
-                setState(() => _panelSize = measured);
-              },
-              child: widget.child,
+            left: widget.viewportOrigin.dx + kTurnUsageViewportInset,
+            top: widget.viewportOrigin.dy + kTurnUsageViewportInset,
+            width: widget.panelMaxWidth > 0
+                ? widget.panelMaxWidth
+                : widget.viewport.width,
+            child: Offstage(
+              child: _MeasureChild(
+                onChange: (Size measured) {
+                  if (measured == _panelSize) return;
+                  setState(() => _panelSize = measured);
+                },
+                child: widget.child,
+              ),
             ),
           ),
-          // 同最终形态：遮罩排在被测量的面板之后。
-          Positioned.fill(
-            child: _UsagePanelDismissBarrier(onDismiss: widget.onDismiss),
-          ),
+          // 遮罩先不挂：这一帧面板还不可见，点一下应当只是关闭。
         ],
       );
     }
@@ -326,6 +410,7 @@ class _UsagePanelAnchorState extends State<_UsagePanelAnchor> {
       anchor: anchor,
       panelSize: size,
       viewport: widget.viewport,
+      viewportOrigin: widget.viewportOrigin,
     );
     // 面板高于视口时，在「视口 - 2×12」的可滚动区里滚 —— 竖直方向同样不出屏。
     final bool overflows =
@@ -359,18 +444,44 @@ class _UsagePanelAnchorState extends State<_UsagePanelAnchor> {
     );
   }
 
-  /// 量尺寸那一帧的横向起点：与最终落位同一套夹紧（此时高度未知）。
-  double _clampedLeft(Rect anchor, double safeWidth) {
-    final double maxLeft = safeWidth > 0
-        ? anchor.right - safeWidth
-        : kTurnUsageViewportInset;
-    return maxLeft.clamp(
-      kTurnUsageViewportInset,
-      maxLeft < kTurnUsageViewportInset ? kTurnUsageViewportInset : maxLeft,
-    );
+}
+
+/// 读子树的**实际**渲染尺寸（不是约束）。
+///
+/// 为什么不用 `LayoutBuilder` 的 `constraints.biggest`：外层 `Positioned` 把
+/// 可用宽给到整行（视口 - 24），面板就被量成 336/1000 这种“满屏宽”，落位跟着
+/// 撑满。这里用 RenderObject 在布局完成后读 `child.size`，也就是 TurnUsageDialog
+/// 自己夹过之后真正的宽高。
+class _MeasureChild extends SingleChildRenderObjectWidget {
+  const _MeasureChild({required this.onChange, required Widget super.child});
+
+  final ValueChanged<Size> onChange;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderMeasure(onChange: onChange);
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderMeasure renderObject) {
+    renderObject.onChange = onChange;
   }
 }
 
+class _RenderMeasure extends RenderProxyBox {
+  _RenderMeasure({required this.onChange});
+
+  ValueChanged<Size> onChange;
+  Size? _last;
+
+  @override
+  void performLayout() {
+    super.performLayout();
+    final Size now = size;
+    if (_last == now) return;
+    _last = now;
+    WidgetsBinding.instance.addPostFrameCallback((_) => onChange(now));
+  }
+}
 /// 点外关闭的透明遮罩。
 class _UsagePanelDismissBarrier extends StatelessWidget {
   const _UsagePanelDismissBarrier({required this.onDismiss});
@@ -387,27 +498,6 @@ class _UsagePanelDismissBarrier extends StatelessWidget {
   }
 }
 
-/// 子树的 LayoutBuilder 量尺寸：尺寸变化时回调一次。
-///
-/// 比 RenderObject 自定义组件轻，且天然在布局阶段拿到最终尺寸
-/// （面板宽度被 `LayoutBuilder` 夹过之后的真实值）。
-class _MeasureSize extends StatelessWidget {
-  const _MeasureSize({required this.onChange, required this.child});
-
-  final ValueChanged<Size> onChange;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (BuildContext context, BoxConstraints constraints) {
-        final Size size = constraints.biggest;
-        WidgetsBinding.instance.addPostFrameCallback((_) => onChange(size));
-        return child;
-      },
-    );
-  }
-}
 
 /// 明细面板（原版 `TurnUsagePanel.tsx:60-105`）。
 class TurnUsageDialog extends StatelessWidget {
@@ -517,6 +607,14 @@ class TurnUsageDialog extends StatelessWidget {
 /// 明细面板的宽度上限（原版 `stat-dialog.module.css:3-40`：`min(440px, 100vw-24px)`，
 /// 手机端沿用 320 的绝对值；视口更窄时由 [kTurnUsageViewportInset] 再收窄）。
 const double kTurnUsagePanelWidth = 320;
+
+/// 宽视口（平板）时的宽度上限：原版 `max-width: min(440px, 100vw - 24px)`
+/// （stat-dialog.module.css:12）。手机用 [kTurnUsagePanelWidth]，超宽屏用这个。
+const double kTurnUsagePanelWidthWide = 440;
+
+/// 视口宽超过它（逻辑像素）就按「平板」放开到 [kTurnUsagePanelWidthWide]。
+/// 600 是 Material 的 tablet 断点。
+const double kTurnUsageTabletBreakpoint = 600;
 
 /// 面板与屏幕左右边缘之间至少留的安全边距（原版 `100vw - 24px` 里的那 12）。
 const double kTurnUsageViewportInset = 12;
