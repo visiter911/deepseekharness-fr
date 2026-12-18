@@ -46,6 +46,7 @@
 #include <string>
 
 #include "dsh/core/json.h"
+#include "dsh/tools/cancel_probe.h"
 #include "dsh/core/status.h"
 
 namespace dsh {
@@ -60,6 +61,8 @@ struct PwshResult {
   std::string stderr_text;
   /// 是否因超时被杀。
   bool timed_out = false;
+  /// 用户按了「停止」：常驻宿主已被杀，结果既不是超时也不是脚本自己的失败。
+  bool cancelled = false;
   /// 启动层面（找库、dlopen、hostfxr 初始化）的失败原因；kOk 表示命令确实执行了。
   Status status;
 };
@@ -113,8 +116,10 @@ class PwshHosted final {
   ///                   只覆盖「命令执行」这一段，不含冷启动/等就绪的预算。
   /// @param cwd       子进程的工作目录（也作为 PowerShell 的 Set-Location）；空则不切。
   /// @returns 输出与退出码；未能启动时 status 非 kOk（调用方应把它转成「不可用」文本）。
+  /// @param cancel 用户取消探针（见 cancel_probe.h）；非空时轮询里每 5 ms 查一次，
+  ///        为真就杀掉常驻宿主并返回 cancelled=true（**不**触发自动重试）。
   PwshResult Run(const std::string& script, std::int64_t timeout_ms,
-                 const std::string& cwd);
+                 const std::string& cwd, CancelProbe cancel = nullptr);
 
   /// 便捷：从工具参数 {command, cwd?, timeout_ms?} 取字段并调用 Run。
   PwshResult RunArgs(const Json& args);

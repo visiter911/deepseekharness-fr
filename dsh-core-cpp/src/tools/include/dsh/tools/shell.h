@@ -13,6 +13,7 @@
 
 #include "dsh/core/json.h"
 #include "dsh/core/status.h"
+#include "dsh/tools/cancel_probe.h"
 
 namespace dsh {
 
@@ -26,6 +27,8 @@ struct ShellResult {
   std::string stderr_text;
   /// 是否因超时被整棵进程树终止。
   bool timed_out = false;
+  /// 用户按了「停止」：进程组已被整组杀掉（不是超时、也不是命令自己失败）。
+  bool cancelled = false;
   /// 启动层面的失败原因；kOk 表示命令确实跑起来了（退出码非零不算失败）。
   Status status;
   /// 输出被截断时写出的完整输出文件（POSIX；没有截断或落盘失败时为空）。
@@ -54,7 +57,7 @@ Result Run(const std::string& dir, std::size_t max_bytes,
 }  // namespace spill_test
 #endif
 
-/// 命令执行工具。args = {command, cwd?, timeout_ms?}。
+/// 命令执行工具。args = {command, cwd?, timeout_ms?}；cancel 见 cancel_probe.h。
 /// Run() 不抛异常、可并发调用（每次调用各自持有管道与 Job Object）。
 class ShellTool final {
  public:
@@ -63,7 +66,8 @@ class ShellTool final {
   ///        可选 spill_dir：截断时的完整输出落盘目录（缺省 "<home>/shell-spill"，
   ///        再缺省 $TMPDIR 下 shell-spill）。
   /// @returns 进程输出与退出码；参数非法/平台不支持/CreateProcess 失败时 status 非 kOk。
-  ShellResult Run(const Json& args);
+  /// @param cancel 用户取消探针（见 cancel_probe.h；空 = 不观察取消）。
+  ShellResult Run(const Json& args, ::dsh::tools::CancelProbe cancel = nullptr);
 
   /// 后台启动一条命令，立刻返回句柄（不阻塞对话）。
   /// @returns 失败时 code 非 kOk；成功时 out 写入内部句柄 id。

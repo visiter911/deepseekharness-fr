@@ -79,9 +79,35 @@ const NOTES = {
     lines: ['上一轮构建，保留作回退'],
   },
 
+  'DSH-1.9.32-arm64-v8a.apk': {
+    title: 'DSH 1.9.32 · arm64-v8a',
+    tag: '推荐',
+    lines: [
+      '真机（绝大多数安卓手机/平板）用这个',
+      '修复命令无法停止：点「停止」时取消探针会传入正在执行的 shell / pwsh；shell 侧 5ms 轮询取消→杀整棵进程组→按 cancelled（不是 timeout）收尾；pwsh 侧取消→SIGKILL 宿主，不再进自动重试、也不再伪装成 SIGABRT',
+      '工具返回后的收尾：AgentLoop 在工具返回后仍落 tool/result，并按取消收尾、补齐未派发的调用',
+      '强杀后会话可打开：日志停在 assistant(tool_calls) 与 tool/result 之间时，派生历史自动补一条 {role:\'tool\', content:\'No result provided\', isError:true}，避免上游 400 让会话永久打不开',
+      '实测（x86_64 模拟器 vC 4053）：前台 shell `sleep 600`（pid 25303）运行中点停止，2 秒内 sleep/sh 进程消失；session 日志有 tool/result cancelled=true、文本「[shell: 已按用户停止中止（进程组已整组终止）]」、turn/end {"kind":"cancelled"}；UI 轮末显示「已停止」',
+      '实测（同一模拟器）：sleep 600 运行中 am force-stop → 冷启出现「正在继续会话 0/1」，auto-resume 在补上缺失 tool/result 后成功发起续跑；点恢复卡的会话行可打开会话，打开后主按钮是**停止方块**（不是发送箭头）→ 点击后新 sleep 进程 2 秒内消失、turn/end cancelled，恢复卡变「已继续 1 个会话」',
+      '边界：以上为 x86_64 模拟器实测；自动续跑仍会尝试续跑被强停的会话（是否改为不续跑属另一个产品决策），但现在可以先打开会话、再点停止',
+      'versionCode 2053',
+    ],
+  },
+  'DSH-1.9.32-x86_64.apk': {
+    title: 'DSH 1.9.32 · x86_64',
+    tag: '模拟器',
+    lines: [
+      '安卓模拟器 / x86 设备用这个',
+      '与 arm64 版功能完全相同，只是 ABI 不同',
+      '同样包含：停止能真正杀掉 shell/pwsh、工具返回后按取消收尾、强杀后缺的 tool/result 自动补 No result provided',
+      '实测通过：前台 sleep 600 点停止 → 2 秒内进程消失、tool/result cancelled=true、turn/end cancelled、轮末「已停止」；强杀冷启后 auto-resume 续跑，打开会话即有停止方块可点停',
+      '边界：仅 x86_64 模拟器实测；自动续跑仍会尝试续跑被强停的会话（产品决策另议）',
+      'versionCode 4053',
+    ],
+  },
   'DSH-1.9.31-arm64-v8a.apk': {
     title: 'DSH 1.9.31 · arm64-v8a',
-    tag: '推荐',
+    tag: '历史',
     lines: [
       '真机（绝大多数安卓手机/平板）用这个',
       '流式思考不再重复：网关在同一个 chunk 里同时给 reasoning_content 与 reasoning 时只发一片，优先用 reasoning_content（此前会把同一段话追加两遍）',
@@ -97,7 +123,7 @@ const NOTES = {
   },
   'DSH-1.9.31-x86_64.apk': {
     title: 'DSH 1.9.31 · x86_64',
-    tag: '模拟器',
+    tag: '历史',
     lines: [
       '安卓模拟器 / x86 设备用这个',
       '与 arm64 版功能完全相同，只是 ABI 不同',

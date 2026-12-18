@@ -9,6 +9,7 @@
 #include "dsh/core/engine.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,7 @@
 #include <map>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include <cstdio>
@@ -28,6 +30,7 @@
 // 权限判定（沙箱模式 read-only / workspace-write / danger-full-access）：
 // 模块边界与全部原版出处见 permission.h 顶部注释。
 #include "dsh/core/permission.h"
+#include "dsh/core/tool_result_repair.h"
 #include "dsh/core/wire.h"
 // 局域网桥接的一元远程转发（bridge/probe 用）。
 #include "dsh/net/bridge_forward.h"
@@ -5084,6 +5087,8 @@ bool ParticipatesInHistory(const Json& env) {
 /// @param attachments_home 附件库的 $DSH_HOME；空串表示「没有附件库」（只做文本投影）。
 ///        传入后，user 里**能读回字节**的 image 块不再拼 TextOnlyImageText 占位，
 ///        它的图片改由 llm 层随消息发出（见 RunPrompt 的 LlmMessage 转换）。
+
+
 JsonArray RebuildHistoryFromEvents(const std::vector<Json>& events,
                                    const std::string& attachments_home) {
   // ---- 第一步：折叠出「当前模型可见表面」（原版 foldSurface，surface.ts:600-615）----
@@ -5115,6 +5120,17 @@ JsonArray RebuildHistoryFromEvents(const std::vector<Json>& events,
   }
 
   JsonArray out;
+  // 历史里出现过的 tool_call id（不管有没有结果）：用来判断 assistant 的承诺是否兑现。
+  // 先收一遍，再在循环**之后**补缺失的结果 —— 日志里结果总在调用之后，所以两遍是对的。
+  std::vector<std::string> known_results;
+  for (const Json& env : events) {
+    if (env.get_string("type") != "tool/result") continue;
+    const Json* data = env.find("data");
+    const Json* message = data == nullptr ? nullptr : data->find("message");
+    if (message != nullptr) known_results.push_back(message->get_string("toolCallId"));
+  }
+  // (callId, 它在 out 里的下标)：补结果时要插到那条 assistant 消息**之后**。
+  std::vector<std::pair<std::string, std::size_t>> pending_pairs;
   for (const std::size_t event_index : surface.node_indices) {
     if (event_index >= events.size()) continue;
     const Json& env = events[event_index];
@@ -5302,6 +5318,11 @@ JsonArray RebuildHistoryFromEvents(const std::vector<Json>& events,
           entry.emplace_back("type", Json(std::string("function")));
           entry.emplace_back("function", Json(std::move(fn)));
           wire_calls.push_back(Json(std::move(entry)));
+          // 记下「这条 assistant 消息承诺了哪些 tool_call」，第一遍结束后再核对：
+          // 强杀 App 等场景会让日志停在 tool/call 与 tool/result 之间，缺结果时
+          // 上游（OpenAI/Anthropic）会以「tool_calls 没有配对 tool 消息」整条 400，
+          // 该会话就再也发不出消息（用户实测「强停后会话打不开」）。
+          pending_pairs.push_back(std::make_pair(c.get_string("id"), out.size()));
         }
         msg.emplace_back("tool_calls", Json(std::move(wire_calls)));
       }
@@ -5350,8 +5371,35 @@ JsonArray RebuildHistoryFromEvents(const std::vector<Json>& events,
     // 不是对话文本 —— pi-ai 侧由 projectToolUpdates 折进 tools 声明，
     // dsh-llm/src/content.ts:445-509）。本内核此时不发工具增量，跳过。
   }
+
+  // ---- 补齐缺失的工具结果（强杀 App / 崩溃后的恢复）----
+  // 规则抽在 dsh/core/tool_result_repair.h（与单测共用同一份实现）：日志若停在
+  // tool/call 与 tool/result 之间，派生历史里 assistant(tool_calls) 后面没有配对
+  // tool 消息，上游必 400、会话再也发不出消息。这里按原版 pi-ai 的口径补一条
+  // {role:'tool', content:'No result provided', isError:true}。
+  {
+    std::vector<PendingToolCall> pending;
+    pending.reserve(pending_pairs.size());
+    for (const auto& item : pending_pairs) {
+      pending.push_back(PendingToolCall{item.first, item.second});
+    }
+    RepairMissingToolResults(&out, pending, known_results);
+  }
   return out;
 }
+
+// 前台命令的取消探针（见 tools/cancel_probe.h）：thread_local 位 + 裸函数指针，
+// 放在**文件作用域**而不是任何函数体内（函数里不能开 namespace）。
+// shell/pwsh 的 Run 在等待循环里每 5 ms 调一次，不能有分配/锁；call_tool 在模型
+// 线程上同步执行，会话指针在这一轮内稳定。
+namespace {
+thread_local const std::atomic<bool>* g_session_cancel_probe = nullptr;
+
+bool ProbeSessionCancel() {
+  const std::atomic<bool>* bit = g_session_cancel_probe;
+  return bit != nullptr && bit->load(std::memory_order_relaxed);
+}
+}  // namespace
 
 // ------------------------------------------------------- 手动压缩（/compact）
 //
@@ -6981,6 +7029,16 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
 
   // ---- 执行工具 ----
   cb.call_tool = [&](const std::string& name, const Json& args, Json* result) -> Status {
+    // 本轮工具调用期间挂上会话取消位：shell / pwsh 的前台 Run 会用它中断等待。
+    // RAII 保证无论走哪个分支返回都复位（脚本里可能在很深的分支 return）。
+    class SessionCancelProbeScope {
+     public:
+      explicit SessionCancelProbeScope(const std::atomic<bool>* bit) { g_session_cancel_probe = bit; }
+      ~SessionCancelProbeScope() { g_session_cancel_probe = nullptr; }
+      SessionCancelProbeScope(const SessionCancelProbeScope&) = delete;
+      SessionCancelProbeScope& operator=(const SessionCancelProbeScope&) = delete;
+    } cancel_scope(session != nullptr ? &session->cancel_requested : nullptr);
+    (void)cancel_scope;
     // ---- 权限判定：必须在**任何原生分支之前**、在任何副作用之前 ----
     //
     // 原版依据（两处都说明「拒绝发生在派发前，不是执行完后报错」）：
@@ -7284,8 +7342,9 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
           session != nullptr ? session->cwd : std::string());
       // 原版 pwsh 生产者登记的 kind 是 'pwsh'（dsh-tool-pwsh/src/index.ts:304-306）。
       const std::string job_id = BeginPwshJob(session_id, command);
+      // 取消探针同样传下去：pwsh 轮询里查取消 -> 杀常驻宿主，且**不**触发自动重试。
       const tools::PwshResult pr =
-          pwsh_->Run(command, timeout_ms, cwd);
+          pwsh_->Run(command, timeout_ms, cwd, &ProbeSessionCancel);
       if (!pr.status.ok()) {
         FinishShellJob(job_id, -1, false, pr.status.message());
         std::string text = "PowerShell 不可用：" + pr.status.message();
@@ -7308,9 +7367,11 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
       out["stderr"] = Json(pr.stderr_text);
       out["exitCode"] = Json(static_cast<std::int64_t>(pr.exit_code));
       out["timedOut"] = Json(pr.timed_out);
+      out["cancelled"] = Json(pr.cancelled);
       Json meta(JsonObject{});
       meta["exitCode"] = Json(static_cast<std::int64_t>(pr.exit_code));
       meta["timedOut"] = Json(pr.timed_out);
+      meta["cancelled"] = Json(pr.cancelled);
       out["meta"] = std::move(meta);
       *result = std::move(out);
       return Status();
@@ -7354,7 +7415,8 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
       }
       // 作业表不是异步句柄：登记一条记录，跑完回填，供 job/list 观察。
       const std::string job_id = BeginShellJob(session_id, command);
-      const ShellResult sr = shell_->Run(args);
+      // 传取消探针：用户按停止时 Run 会在 5 ms 内发现并整组杀掉进程（见 shell.cc）。
+      const ShellResult sr = shell_->Run(args, &ProbeSessionCancel);
       if (!sr.status.ok()) {
         FinishShellJob(job_id, -1, false, sr.status.message());
         return sr.status;
@@ -7373,9 +7435,11 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
       out["stderr"] = Json(sr.stderr_text);
       out["exitCode"] = Json(static_cast<std::int64_t>(sr.exit_code));
       out["timedOut"] = Json(sr.timed_out);
+      out["cancelled"] = Json(sr.cancelled);
       Json meta(JsonObject{});
       meta["exitCode"] = Json(static_cast<std::int64_t>(sr.exit_code));
       meta["timedOut"] = Json(sr.timed_out);
+      meta["cancelled"] = Json(sr.cancelled);
       out["meta"] = std::move(meta);
       *result = std::move(out);
       return Status();

@@ -19,6 +19,10 @@ add_executable(dsh_tests
   pwsh_result_tests.cc
   # 1.9.31：宿主死后是否重跑同一条脚本（纯策略，pwsh_retry_policy.h）。
   pwsh_retry_policy_tests.cc
+  # 1.9.32：前台命令取消（shell Run 的取消探针；POSIX 分支）。
+  cancel_probe_tests.cc
+  # 1.9.32：强杀后缺失 tool 结果的补齐（会话必须还能打开/继续）。
+  tool_result_repair_tests.cc
   # rc3 自动压缩 pre-step 判定（DecidePressure / ShouldCompact）：纯数据，只 include
   # compaction.h，链接沿用下面的 dsh_session。
   compaction_pressure_tests.cc
@@ -59,6 +63,9 @@ target_link_libraries(dsh_tests PRIVATE dsh_team_tools_test)
 target_include_directories(dsh_tests PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/team/include
   ${CMAKE_CURRENT_SOURCE_DIR}/../src/tools/include
+  # 1.9.32：tool_result_repair.h 住在 src/core/include（非公开头），测试按相对路径取；
+  # 缺这一项时 MSVC 上 dsh_tests 直接编译失败（POSIX/NDK 侧靠别的目录偶然能找到）。
+  ${CMAKE_CURRENT_SOURCE_DIR}/../src/core/include
 )
 target_compile_features(dsh_tests PRIVATE cxx_std_20)
 # subagent_ops.h 住在 src/core（不在公开 include 里），测试直接按相对路径取。

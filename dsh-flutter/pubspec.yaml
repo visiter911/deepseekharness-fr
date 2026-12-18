@@ -53,7 +53,8 @@ publish_to: 'none'
 # 1.9.29+50：pwsh PATH shim（在 HOME/bin 建绝对路径 shim 并前置 PATH，不再枚举 /system/bin）；新「+」菜单「授权文件给 Agent」：系统文件选择器逐次授权、持久 URI、复制到 workspace/_grants
 # 1.9.30+51：预置 CPython 3.14.11 基础包（官方 Android embeddable 裁剪 x64/arm64，首启解压到 dsh/python，pwsh 内 python3/python 可用）
 # 1.9.31+52：流式思考重复修复；权限 chip 流式期间不再闪；图像生成设置新增「获取可用模型」；单轮步数上限 general.max_steps；pwsh 宿主崩溃不再自动重跑
-version: 1.9.31+52
+# 1.9.32+53：修命令无法停止（取消探针刺入 shell/pwsh、杀进程组、修工具返回后的历史与收尾）+ 强杀后会话可打开（缺 tool/result 时自动补 No result provided）
+version: 1.9.32+53
 
 environment:
   sdk: ^3.14.0

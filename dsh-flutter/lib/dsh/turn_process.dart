@@ -69,7 +69,14 @@ class TurnProcessInfo {
   bool get open => endedAtMs == null;
 
   /// 是否被中止（用户取消 / 父级取消 / 进程中断）。
-  bool get stopped => endReasonKind == 'aborted' || endReasonKind == 'interrupted';
+  ///
+  /// 1.9.32：引擎在「点停止」后发的 `turn/end` 是 `{"kind":"cancelled"}`
+  /// （AgentLoop 的 EndTurnCancelled，与 `turn_failure.dart` 认的同一套原因），
+  /// 早先这里漏了 `cancelled`，于是轮末摘要仍显示「已完成，用时 N」而不是「已停止」。
+  bool get stopped =>
+      endReasonKind == 'aborted' ||
+      endReasonKind == 'interrupted' ||
+      endReasonKind == 'cancelled';
 
   /// 是否以错误收尾。
   bool get failed => endReasonKind == 'error';

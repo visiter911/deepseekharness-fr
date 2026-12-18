@@ -325,7 +325,9 @@ void main() {
     });
 
     test('被中止 / 出错的轮：不能折（turnProcessAlwaysOpen）', () {
-      for (final String reason in <String>['aborted', 'interrupted', 'error']) {
+      // 1.9.32：引擎点停止后发的是 turn/end {"kind":"cancelled"}，也要算「被中止」。
+      for (final String reason
+          in <String>['aborted', 'interrupted', 'cancelled', 'error']) {
         final TurnProcessSeat seat = turnProcessSeat(
           memberCount: 2,
           info: TurnProcessInfo(
@@ -353,6 +355,40 @@ void main() {
       expect(seat.foldable, isFalse);
       expect(seat.canCollapse, isFalse);
       expect(seat.effectiveOpen, isTrue, reason: 'TurnProcessNodeView.tsx:14 的 !foldable');
+    });
+  });
+
+  group('轮末摘要文案（1.9.32 cancelled 也认「已停止」）', () {
+    test('cancelled / aborted / interrupted 都显示「已停止」', () {
+      for (final String reason in <String>['cancelled', 'aborted', 'interrupted']) {
+        final TurnProcessInfo info = TurnProcessInfo(
+          turnNumber: 1,
+          startedAtMs: 0,
+          endedAtMs: 67000,
+          endReasonKind: reason,
+        );
+        expect(info.stopped, isTrue, reason: reason);
+        expect(turnProcessLabel(info), kTurnProcessStopped, reason: reason);
+      }
+    });
+
+    test('正常完成仍显示「已完成，用时 …」；error 仍显示失败', () {
+      final TurnProcessInfo done = TurnProcessInfo(
+        turnNumber: 1,
+        startedAtMs: 0,
+        endedAtMs: 67000,
+      );
+      expect(done.stopped, isFalse);
+      expect(turnProcessLabel(done), startsWith(kTurnProcessTook));
+
+      final TurnProcessInfo failed = TurnProcessInfo(
+        turnNumber: 1,
+        startedAtMs: 0,
+        endedAtMs: 5000,
+        endReasonKind: 'error',
+      );
+      expect(failed.stopped, isFalse);
+      expect(turnProcessLabel(failed), kTurnProcessFailed);
     });
   });
 }

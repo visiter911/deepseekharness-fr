@@ -657,7 +657,7 @@ Status PwshHosted::EnsureChildLocked() {
 }
 
 PwshResult PwshHosted::Run(const std::string& script, std::int64_t timeout_ms,
-                           const std::string& cwd) {
+                           const std::string& cwd, CancelProbe cancel) {
   PwshResult out;
   const PwshAvailability avail = Available();
   if (!avail.available) {
@@ -699,6 +699,7 @@ PwshResult PwshHosted::Run(const std::string& script, std::int64_t timeout_ms,
   // 跑到一半宿主就崩了）；对一个「跑 shell 命令」的工具，这个代价远小于
   // 「命令莫名失败」。
   bool timed_out = false;
+  bool cancelled = false;
   std::string response;
   // 子进程死亡的人话原因（区分正常退出 / 被哪个信号杀掉）。
   // 声明在重试循环外：两次尝试都没成功时，这条原因要拼进最终错误里。
@@ -767,6 +768,13 @@ PwshResult PwshHosted::Run(const std::string& script, std::int64_t timeout_ms,
         child_pid_.store(-1);
         break;
       }
+      // 用户按了「停止」：和超时一样要杀掉常驻宿主（同步 Invoke 没法从外面打断），
+      // 但语义不同 —— 返回 cancelled，**绝不**走下面的自动重试（retry policy 只认
+      // 「请求没递交出去」那一种）。先杀后收尾，避免命令继续跑。
+      if (cancel != nullptr && cancel()) {
+        cancelled = true;
+        break;
+      }
       if (NowMs() - started >= timeout_ms) {
         timed_out = true;
         break;
@@ -774,8 +782,8 @@ PwshResult PwshHosted::Run(const std::string& script, std::int64_t timeout_ms,
       ::usleep(kPollIntervalUs);
     }
 
-    if (timed_out) {
-      // 超时走**立即** SIGKILL，不走优雅 shutdown：此刻子进程正卡在
+    if (timed_out || cancelled) {
+      // 超时/取消都走**立即** SIGKILL，不走优雅 shutdown：此刻子进程正卡在
       // while($true) 里，它根本读不到 shutdown 请求，等 3 s 宽限期纯属浪费
       // （会让「timeout_ms=1500」实际耗时 4.5 s）。
       const std::int64_t pid = child_pid_.exchange(-1);
@@ -786,11 +794,17 @@ PwshResult PwshHosted::Run(const std::string& script, std::int64_t timeout_ms,
       UnlinkQuiet(run_dir_ + "/req.json");
       UnlinkQuiet(run_dir_ + "/resp.json");
       UnlinkQuiet(run_dir_ + "/ready");
-      out.timed_out = true;
       out.exit_code = -1;
-      // 超时那一刻子进程已经杀了，拿不到它的输出；给一句人话说明发生了什么。
-      out.stderr_text = "\n[pwsh: timed out after " + std::to_string(timeout_ms) +
-                        " ms; resident host killed]";
+      if (cancelled) {
+        // 用户停止：不是超时、也不是脚本失败；模型看到的是一句明确的「已中止」。
+        out.cancelled = true;
+        out.stderr_text = "\n[pwsh: 已按用户停止中止（常驻宿主已终止）]";
+      } else {
+        out.timed_out = true;
+        // 超时那一刻子进程已经杀了，拿不到它的输出；给一句人话说明发生了什么。
+        out.stderr_text = "\n[pwsh: timed out after " + std::to_string(timeout_ms) +
+                          " ms; resident host killed]";
+      }
       return out;
     }
     if (!child_died) {
@@ -913,7 +927,8 @@ Status PwshHosted::EnsureChildLocked() {
                        "本平台不支持进程内托管 PowerShell（仅 Android 构建提供）");
 }
 
-PwshResult PwshHosted::Run(const std::string&, std::int64_t, const std::string&) {
+PwshResult PwshHosted::Run(const std::string&, std::int64_t, const std::string&,
+                           CancelProbe) {
   PwshResult out;
   out.status = Status::Error(ErrorCode::kUnsupported,
                              "本平台不支持进程内托管 PowerShell（仅 Android 构建提供）");

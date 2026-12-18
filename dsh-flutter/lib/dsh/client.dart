@@ -1851,7 +1851,14 @@ class DshClient extends ChangeNotifier {
   ///
   /// 由 assistant-stream 的 start/end 帧维护：start 置真、end 置假。
   /// 发送按钮据此在「发送」与「停止」两态之间切换（原版行为）。
-  bool get streaming => _attemptId.isNotEmpty;
+  ///
+  /// 1.9.32：**还认「有未结束的轮」**。用户实测：强杀后冷启、auto-resume 已在服务端
+  /// 起了一轮新 turn，而客户端刚 `session/follow` 时 baseline 里**没有**
+  /// activeAttempt，只有 baseline 记录里的 `turn/start` → `_turnOpen == true`
+  /// 但 `_attemptId` 为空。早先只认 `_attemptId`，界面就停在「发送箭头」，
+  /// 用户发不出 `session/cancel`，那个 `sleep 600` 只能等到超时。
+  /// 现在：有未结束的轮（或仍有流式 attempt）都算 running，主按钮变停止。
+  bool get streaming => _attemptId.isNotEmpty || _turnOpen;
 
   /// `attachWait` 流的 streamId。
   String? _waitStreamId;

@@ -1935,6 +1935,8 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
 
       Json result;
       bool is_error = false;
+      // 本条工具是否在执行途中被用户取消（见下面 call_tool 之后的判定）。
+      bool cancelled_mid_tool = false;
       if (!failure_status.ok()) {
         is_error = true;
       } else if (!cb_.call_tool) {
@@ -1950,6 +1952,14 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
           failure_status = ran;  // 原样保留 details
           is_error = true;
         }
+        // 工具在执行途中被用户取消（shell/pwsh 的前台 Run 发现取消 -> 杀掉进程并
+        // 报 cancelled）：结果已经按「已中止」落盘（tool/result 不能缺，否则历史
+        // 无法回放），这里立即收尾 —— 不再派发本轮剩余调用，也不让模型继续跑。
+        // 注意：这是「已经执行过的」那一条，不能走 skip_undispatched_calls（那套
+        // 只给**未派发**的调用补 ABORTED_BEFORE_DISPATCH）。
+        // 收尾位置：在下面 tool/result 落盘**之后**再判（见 commit_tool_result 之后），
+        // 这里只记下「这条是被取消的」，避免在 content 尚未组装时就 return。
+        cancelled_mid_tool = !is_error && cancelled();
       }
 
       JsonArray content;
@@ -1967,6 +1977,15 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
           is_error && InferToolErrorIdentity(failure_status, &error_identity);
       commit_tool_result(call.id, call.name, Json(std::move(content)), is_error,
                          has_identity ? &error_identity : nullptr, &result);
+
+      // 命令执行途中被用户取消：这条结果已经落盘（不能缺，否则历史无法回放），
+      // 现在立刻按取消收尾 —— 不再派发本轮剩余调用，也不让模型继续。（原版
+      // batch.ts:225-229 的 abort 语义：已提交的 assistant/message 保留，
+      // 未开始的调用逐个补跳过结果。）
+      if (cancelled_mid_tool) {
+        skip_undispatched_calls(call_index + 1);
+        return EndTurnCancelled(turn);
+      }
     }
 
     {

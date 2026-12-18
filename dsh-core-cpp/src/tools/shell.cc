@@ -3,6 +3,7 @@
 // 单文件自检（只 -I 仓库根 include）时退回相对路径，保证本文件能独立编译。
 #if defined(__has_include)
 #if __has_include("dsh/tools/shell.h")
+#include "dsh/tools/cancel_probe.h"
 #include "dsh/tools/shell.h"
 #else
 #include "include/dsh/tools/shell.h"
@@ -317,7 +318,10 @@ std::string LastErrorText(DWORD code) {
 }  // namespace
 
 
-ShellResult ShellTool::Run(const Json& args) {
+// Windows 桌面构建里没有这条取消路径（Android 走 POSIX 分支）；参数保留签名一致，
+// 未使用时显式忽略，避免 -Wunused-parameter。
+ShellResult ShellTool::Run(const Json& args, ::dsh::tools::CancelProbe cancel) {
+  (void)cancel;
   ShellResult result;
   RunSpec spec;
   result.status = ParseRunArgs(args, &spec);
@@ -730,7 +734,7 @@ Result Run(const std::string& dir, std::size_t max_bytes,
 
 }  // namespace spill_test
 
-ShellResult ShellTool::Run(const Json& args) {
+ShellResult ShellTool::Run(const Json& args, ::dsh::tools::CancelProbe cancel) {
   ShellResult result;
   RunSpec spec;
   result.status = ParseRunArgs(args, &spec);
@@ -869,6 +873,14 @@ ShellResult ShellTool::Run(const Json& args) {
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                               std::chrono::steady_clock::now() - started)
                               .count();
+    // 用户取消优先于超时：两者都要整组杀，但语义不同（取消不能让调用方当成超时/失败）。
+    // 探针每 5 ms 至少查一次（循环体末尾的 usleep），所以 sleep 600 也能秒级被停。
+    if (!exited && cancel != nullptr && cancel()) {
+      KillProcessGroup(pid, &status);
+      exited = true;
+      result.cancelled = true;
+      break;
+    }
     if (!exited && elapsed > spec.timeout_ms) {
       // 超时：整棵进程组一起杀（子进程可能又派生了孙子，单独杀 pid 会让
       // 孙子继续持有管道写端，收尾读不到 EOF）。
@@ -899,7 +911,9 @@ ShellResult ShellTool::Run(const Json& args) {
   ::close(out_pipe[0]);
   ::close(err_pipe[0]);
 
-  if (result.timed_out) {
+  // 取消与超时都用 -1：命令不是自己退出的，任何正的退出码都是「被杀后的残值」，
+  // 不能让调用方当成命令自己的结果（区别在 cancelled / timed_out 两个标记上）。
+  if (result.timed_out || result.cancelled) {
     result.exit_code = -1;
   } else if (WIFEXITED(status)) {
     result.exit_code = WEXITSTATUS(status);
@@ -910,6 +924,11 @@ ShellResult ShellTool::Run(const Json& args) {
   //
   // 只有「内存尾部真的丢过字节、或 spill 侧丢过字节」才算截断；短输出在这里
   // 一个字节都不改（1.9.27 的零填充回归正是按长度判导致的，这里改判「丢过字节」）。
+  if (result.cancelled) {
+    // 模型与用户都要一眼看出是「被停止」，而不是命令失败或超时。
+    if (!result.stderr_text.empty() && result.stderr_text.back() != '\n') result.stderr_text.push_back('\n');
+    result.stderr_text += "[shell: 已按用户停止中止（进程组已整组终止）]";
+  }
   if (out_dropped > 0 || out_spill.truncated()) {
     result.stdout_spill_path = out_spill.ok() ? out_spill.path() : std::string();
     ApplyTruncationNote(&result.stdout_text, result.stdout_spill_path);
