@@ -1074,3 +1074,22 @@ RUN_TEST(LlmReasoningDeltaFallsBackAndSkipsEmpty) {
   non_string["reasoning"] = dsh::Json(static_cast<std::int64_t>(1));
   EXPECT_TRUE(!dsh::llm_headers::PickReasoningDelta(non_string, &out));
 }
+
+// ---- 1.9.38 修复：LLM 请求 dump 默认关闭 + 8 MiB 上限 ----
+// 用户报告：旧实现无条件把出站请求追加到固定路径，长会话到 300+ MB。
+RUN_TEST(LlmDumpDisabledByDefault) {
+  EXPECT_TRUE(!dsh::llm_headers::LlmDumpEnabled(nullptr));
+  EXPECT_TRUE(!dsh::llm_headers::LlmDumpEnabled(""));
+  EXPECT_TRUE(dsh::llm_headers::LlmDumpEnabled("/tmp/x.json"));
+}
+
+RUN_TEST(LlmDumpStopsAtSizeCap) {
+  const std::size_t cap = dsh::llm_headers::kLlmDumpMaxBytes;
+  // 还没满：可以写。
+  EXPECT_TRUE(dsh::llm_headers::LlmDumpAllows(0u, 1024u));
+  EXPECT_TRUE(dsh::llm_headers::LlmDumpAllows(cap - 10u, 10u));
+  // 满/超：不写（保证文件不会无限增长）。
+  EXPECT_TRUE(!dsh::llm_headers::LlmDumpAllows(cap, 1u));
+  EXPECT_TRUE(!dsh::llm_headers::LlmDumpAllows(cap - 10u, 11u));
+  EXPECT_TRUE(!dsh::llm_headers::LlmDumpAllows(cap + 1000u, 1u));
+}

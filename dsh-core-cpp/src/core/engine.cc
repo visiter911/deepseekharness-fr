@@ -56,6 +56,7 @@
 // 再按表面顺序投影。原版 dsh-session/src/surface.ts 的 foldSurface。
 #include "dsh/session/surface_fold.h"
 #include "dsh/session/tool_result_prune.h"
+#include "dsh/session/tool_result_prune_plan.h"
 // compaction 纯函数层（计价 / 阈值 / 选段 / 摘要框架 / 事务）。
 // 原版 dsh-compaction-basic 的 config.ts + region.ts + summarizer.ts；
 // 装配层只负责把 SessionStore / LLM / 取消位注入成 CompactionDeps。
@@ -712,6 +713,10 @@ Status Engine::Start() {
   if (config_.home_dir.empty()) return Status::Error(ErrorCode::kArgumentsInvalid, "home_dir is empty");
   fs::create_directories(config_.home_dir, ec);
   if (ec) return Status::Error(ErrorCode::kIo, "cannot create home: " + ec.message());
+
+  // 1.9.38：清掉旧版本无条件落盘的 LLM 请求 dump（用户实测 300 MB）。
+  // 只删固定路径那一份；新逻辑默认关闭，删除失败（不存在/无权限）忽略、不影响启动。
+  llm_headers::RemoveLegacyLlmDump();
 
   const std::string cwd = config_.cwd.empty() ? fs::current_path(ec).string() : config_.cwd;
   if (!config_.cwd.empty()) config_.cwd = cwd;
@@ -5424,35 +5429,30 @@ bool Engine::PruneToolResultsAtStepBoundary(SessionRuntime* session,
                                             const std::vector<Json>& events,
                                             const dsh::SurfaceFoldResult& surface) {
   if (session == nullptr) return false;
-  bool changed = false;
-  for (const std::int64_t seq : surface.nodes) {
-    // 事件 seq 与数组下标差 1（AppendEvent 从 cursor()+1 起）。
-    const std::size_t idx = static_cast<std::size_t>(seq - 1);
-    if (seq <= 0 || idx >= events.size()) continue;
-    const Json& env = events[idx];
-    if (env.get_string("type") != "tool/result") continue;
+  // 找「哪些节点要剪」交给纯函数（见 tool_result_prune_plan.cc）：那里用
+  // **surface.node_indices** 取事件，不用 seq 当下标 —— 首条事件 seq 可能为 0，
+  // 用 seq-1 会整体偏一位、把真实会话里的剪枝变成 no-op（1.9.38 的瘸腿 bug）。
+  std::vector<dsh::ToolResultPrunePlan> plans;
+  const dsh::ToolResultPruneConfig config;  // 原版默认 8192 / 4096 / 1024
+  if (!dsh::PlanToolResultPrunes(events, surface, config, &plans).ok()) return false;
+  for (const dsh::ToolResultPrunePlan& plan : plans) {
+    const Json& env = events[plan.event_index];
     const Json* data = env.find("data");
     if (data == nullptr || !data->is_object()) continue;
     const Json* message = data->find("message");
     if (message == nullptr || !message->is_object()) continue;
-    const Json* content = message->find("content");
-    if (content == nullptr || !content->is_array()) continue;
-    const dsh::ToolResultPruneConfig config;  // 原版默认 8192 / 4096 / 1024
-    JsonArray pruned;
-    dsh::ToolResultPruneStats stats;
-    if (!dsh::PruneToolResultContent(content->array(), config, &pruned, &stats)) continue;
 
     // ① compaction/prune：给被遮蔽节点记启发式价（原版 index.ts:160-164）。
     {
       JsonObject range;
-      range.emplace_back("start", Json(seq));
-      range.emplace_back("end", Json(seq));
+      range.emplace_back("start", Json(plan.seq));
+      range.emplace_back("end", Json(plan.seq));
       JsonArray shadowed;
-      shadowed.push_back(Json(seq));
+      shadowed.push_back(Json(plan.seq));
       Json price(JsonObject{});
       price["shadowedRange"] = Json(JsonObject(std::move(range)));
       price["shadowedSeqs"] = Json(std::move(shadowed));
-      price["shadowedTokenCount"] = Json(dsh::EstimateMessageTokens(*message));
+      price["shadowedTokenCount"] = Json(plan.shadowed_token_count);
       SessionEvent ev;
       ev.type = "compaction/prune";
       ev.data = std::move(price);
@@ -5468,13 +5468,13 @@ bool Engine::PruneToolResultsAtStepBoundary(SessionRuntime* session,
     {
       Json next = *data;
       next["message"] = *message;
-      next["message"]["content"] = Json(pruned);
+      next["message"]["content"] = Json(plan.pruned_content);
       JsonObject op;
       op.emplace_back("op", Json(std::string("replace")));
-      op.emplace_back("startSeq", Json(seq));
-      op.emplace_back("endSeq", Json(seq));
+      op.emplace_back("startSeq", Json(plan.seq));
+      op.emplace_back("endSeq", Json(plan.seq));
       JsonArray sources;
-      sources.push_back(Json(seq));
+      sources.push_back(Json(plan.seq));
       SessionEvent ev;
       ev.type = "tool/result";
       ev.data = std::move(next);
@@ -5487,12 +5487,11 @@ bool Engine::PruneToolResultsAtStepBoundary(SessionRuntime* session,
         AppendEvent(session, std::move(ev));
       }
     }
-    changed = true;
     std::fprintf(stderr, "[compaction] prune: seq=%lld 码点 %zu -> %zu（省 %zu）\n",
-                 static_cast<long long>(seq), stats.chars_before, stats.chars_after,
-                 stats.chars_removed);
+                 static_cast<long long>(plan.seq), plan.stats.chars_before,
+                 plan.stats.chars_after, plan.stats.chars_removed);
   }
-  return changed;
+  return !plans.empty();
 }
 
 void Engine::NotifyHistoryChanged() {

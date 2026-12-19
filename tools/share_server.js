@@ -79,9 +79,32 @@ const NOTES = {
     lines: ['上一轮构建，保留作回退'],
   },
 
+  'DSH-1.9.39-arm64-v8a.apk': {
+    title: 'DSH 1.9.39 · arm64-v8a',
+    tag: '推荐',
+    lines: [
+      '真机（绝大多数安卓手机/平板）用这个',
+      '修 1.9.38 新 tool-result 剪枝的**下标偏一位** bug：原先按「事件序号 - 1」取节点，而真实会话首条事件的 seq 就是 0 —— 真机上剪枝实际是 no-op，且对 seq=0 会无符号下溢（可 segfault）。现在改用 surface 的 node_indices，并补了 seq-zero 回归与 tool_result_prune_plan 计划构造；旧会话里那些 1MiB/NUL 的巨型 tool 结果，从此才会真正走进原版剪枝路径',
+      'LLM 请求 dump（澄清并修复此前 bug）：旧实现**无条件**把每次请求的整包 body 追加到固定路径 /Android/data/…/files/dsh_llm_dump.json，长会话可到 300 MB；现在默认**关闭**（只有环境变量 DSH_LLM_DUMP 非空才写），有 8 MiB 硬上限（满了不再追加），并在引擎启动时删掉旧版留下的那份文件',
+      'logcat 不再泄漏配对凭据：`/?token=…` 与 `/connect?token=…` 的调试日志（含 catch 分支）现在打码成 `token=***`',
+      '注意：本包**待实测**——尚未在真实旧会话 / 已装 APK 上做端到端验证；旧会话里残留的 1MiB NUL 巨型 tool 结果是 1.9.24–1.9.27 写进去的，1.9.38 与 1.9.39 的 shell 都不会再产生，升级后需让旧会话触发一次压力剪枝（或开新会话）观察是否清掉；arm64 未真机',
+      'versionCode 2060',
+    ],
+  },
+  'DSH-1.9.39-x86_64.apk': {
+    title: 'DSH 1.9.39 · x86_64',
+    tag: '模拟器',
+    lines: [
+      '安卓模拟器 / x86 设备用这个',
+      '与 arm64 版功能完全相同，只是 ABI 不同',
+      '同样包含：tool-result 剪枝下标修复（node_indices + seq=0 回归）、LLM dump 默认关闭/8 MiB 上限/清旧文件、logcat token 打码',
+      '本包待实测；arm64 未真机',
+      'versionCode 4060',
+    ],
+  },
   'DSH-1.9.38-arm64-v8a.apk': {
     title: 'DSH 1.9.38 · arm64-v8a',
-    tag: '推荐',
+    tag: '历史',
     lines: [
       '真机（绝大多数安卓手机/平板）用这个',
       '上下文压力缓解：压力阈值达标后、真正调模型做摘要**之前**，先按 DSH 原版口径做一次**不需要模型的 tool-result 剪枝**——单条结果超过 8192 码点时，保留前 4096 + 标记「[\n\n[... tool result middle pruned ...]\n\n]」+ 后 1024；按 UTF-8 码点计数、全局头尾、可跨 text 块、只放一个标记、非文本块保持原顺序',
@@ -93,7 +116,7 @@ const NOTES = {
   },
   'DSH-1.9.38-x86_64.apk': {
     title: 'DSH 1.9.38 · x86_64',
-    tag: '模拟器',
+    tag: '历史',
     lines: [
       '安卓模拟器 / x86 设备用这个',
       '与 arm64 版功能完全相同，只是 ABI 不同',

@@ -8,6 +8,7 @@
 #include <memory>
 #include <cstdlib>
 #include <fstream>
+#include <sys/stat.h>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -663,17 +664,24 @@ std::string BuildRequestBody(const LlmRequest& req) {
     root.emplace_back("tools", Json(std::move(tools)));
   }
   const std::string body_text = Json(std::move(root)).dump();
-  // 调试落盘：DSH_LLM_DUMP=<path> 时把出站请求原样写进去。
-  // Android 上 stderr 不进 logcat，只能落文件确认模型收到了什么。
+  // 调试落盘（1.9.38 修复）：原先**无条件**追加整包 body 到固定路径，永不轮转，
+  // 长会话可到 300+ MB（用户实测），且把整段对话落在外部私有目录。现在：
+  //   * 默认关闭 —— 只有显式设置了 `DSH_LLM_DUMP` 才写；
+  //   * 有硬上限（8 MiB），已满就不再追加；
+  //   * 启动时由 [RemoveLegacyDump] 清掉旧版本留下的那份文件。
+  // 单行可能很长，所以先查大小再打开：不在内存里多缓存一份 body。
   {
-    // 固定路径：Android 上没法给 App 进程设环境变量，且 /data/local/tmp
-    // 对 App 不可写；写到 App 自己的外部私有目录（adb 可读）。
-    const char* dump_path =
-        "/storage/emulated/0/Android/data/com.deepseek.dsh_flutter/files/"
-        "dsh_llm_dump.json";
-    if (dump_path != nullptr && dump_path[0] != 0) {
-      std::ofstream dump_out(dump_path, std::ios::binary | std::ios::app);
-      if (dump_out) dump_out << body_text << "\n---\n";
+    const char* dump_path = std::getenv("DSH_LLM_DUMP");
+    if (llm_headers::LlmDumpEnabled(dump_path)) {
+      std::size_t current = 0;
+      if (struct stat st{}; ::stat(dump_path, &st) == 0) {
+        current = static_cast<std::size_t>(st.st_size);
+      }
+      const std::size_t append_size = body_text.size() + 5 /* "\n---\n" */;
+      if (llm_headers::LlmDumpAllows(current, append_size)) {
+        std::ofstream dump_out(dump_path, std::ios::binary | std::ios::app);
+        if (dump_out) dump_out << body_text << "\n---\n";
+      }
     }
   }
   return body_text;
@@ -781,6 +789,7 @@ std::string StrMember(const Json& obj, std::string_view key) {
   if (v == nullptr || !v->is_string()) return std::string();
   return v->as_string();
 }
+
 
 
 // 思考片段的挑选规则见 openai.h 的 llm_headers::PickReasoningDelta（与单测同一份实现）。
@@ -1936,5 +1945,9 @@ Status ClassifyStreamErrorForTest(const Json& error_value) {
   root["error"] = error_value;
   return ErrorFromJson(root);
 }
+
+// 1.9.38 修复：删掉旧版本留下的固定路径 dump（引擎启动时调用一次）。
+// 删不掉（权限/不存在）就忽略：只影响磁盘占用，不影响功能。
+void llm_headers::RemoveLegacyLlmDump() { std::remove(LlmDumpLegacyPath()); }
 
 }  // namespace dsh

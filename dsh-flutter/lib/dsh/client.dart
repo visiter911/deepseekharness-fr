@@ -911,7 +911,9 @@ class DshClient extends ChangeNotifier {
       '/connect?token=$token&interactions=answer',
     ]) {
       try {
-        debugPrint('[dsh] GET $baseUrl$path');
+        // 1.9.38/1.9.39：path 里带 `token=`（配对 token），**不能**原样进 logcat
+        // （用户报告 logcat 打印了带 token 的 URL）。先打码再打日志。
+        debugPrint('[dsh] GET $baseUrl${redactToken(path)}');
         final req = await _http!.getUrl(Uri.parse('$baseUrl$path'));
         // 必须关掉自动重定向：内核回 303 -> ./，Dart 会自动跟到 /，
         // 而 Dart 的 HttpClient 没有 cookie jar，跟过去的那次请求不带 Cookie，
@@ -931,7 +933,7 @@ class DshClient extends ChangeNotifier {
         if (cookies.isEmpty) continue;
         return cookies.map((c) => '${c.name}=${c.value}').join('; ');
       } catch (e) {
-        debugPrint('[dsh] connect probe failed for $path: $e');
+        debugPrint('[dsh] connect probe failed for ${redactToken(path)}: ${redactToken('$e')}');
         continue;
       }
     }
@@ -4324,4 +4326,35 @@ class ImportResult {
     }
     return ImportResult(error: text);
   }
+}
+
+/// 1.9.38：把 URL/文本里的 `token=` 值打码（日志只能看到 `token=***`）。
+///
+/// 用户实测 logcat 里出现过 `GET http://…/?token=<明文>`：配对 token 属凭据，
+/// 任何能读 logcat 的人都能拿到。这里只做字符串级替换，不改请求本身。
+/// @param text 待打日志的 URL 或异常文本；null/空原样返回。
+/// @returns 把 `token=` 之后到下一个分隔符（`&`、`#`、空格、引号、`)`）的部分换成 `***`。
+String redactToken(String text) {
+  if (text.isEmpty) return text;
+  const String key = 'token=';
+  if (!text.contains(key)) return text;
+  final StringBuffer out = StringBuffer();
+  int i = 0;
+  while (i < text.length) {
+    final int at = text.indexOf(key, i);
+    if (at < 0) {
+      out.write(text.substring(i));
+      break;
+    }
+    out.write(text.substring(i, at + key.length));
+    int j = at + key.length;
+    while (j < text.length) {
+      final String ch = text[j];
+      if (ch == '&' || ch == '#' || ch == ' ' || ch == '\'' || ch == '"' || ch == ')') break;
+      j++;
+    }
+    out.write('***');
+    i = j;
+  }
+  return out.toString();
 }

@@ -1,5 +1,6 @@
 add_executable(dsh_tests
   main.cc
+  tool_result_prune_seq_zero_test.cc
   prune_rebuild_history_tests.cc
   tool_result_prune_measurement_tests.cc
   tool_result_prune_tests.cc

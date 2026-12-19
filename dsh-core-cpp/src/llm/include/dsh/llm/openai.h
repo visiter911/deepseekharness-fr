@@ -862,6 +862,43 @@ inline bool PickReasoningDelta(const Json& delta, std::string* out) {
   return false;
 }
 
+
+/// 1.9.38 修复：出站请求是否允许落盘。
+///
+/// 背景（用户报告）：1.9.38 及之前 `openai.cc` 在每次请求后都往固定路径追加
+/// 整包 body（含全部历史、system prompt、工具输出），永不轮转 —— 长会话即可到
+/// 300+ MB，且把整段对话落在外部私有目录。现在默认**关闭**。
+/// @param env_value `DSH_LLM_DUMP` 的当前值（Android 上通常为空）。
+/// @returns true 表示应落盘（仅在显式给了非空值时）。
+inline bool LlmDumpEnabled(const char* env_value) {
+  return env_value != nullptr && env_value[0] != 0;
+}
+
+/// 1.9.38 修复：旧版本固定落盘文件的位置。
+///
+/// 旧版 `openai.cc` 无条件往这里追加整包请求 body（用户实测到 300 MB）；
+/// 新逻辑默认关闭，但那份旧文件仍会一直占存储，需要启动时删掉。
+inline const char* LlmDumpLegacyPath() {
+  return "/storage/emulated/0/Android/data/com.deepseek.dsh_flutter/files/"
+         "dsh_llm_dump.json";
+}
+
+/// 单份 dump 文件的大小上限：8 MiB。超过就停止追加。
+constexpr std::size_t kLlmDumpMaxBytes = 8u * 1024u * 1024u;
+
+/// 1.9.38 修复：这次追加是否会超过上限（超过就不写，避免无限增长）。
+/// @param current_size 现有文件字节数。
+/// @param append_size 这次要追加的字节数。
+/// @returns true 表示可以写。
+inline bool LlmDumpAllows(std::size_t current_size, std::size_t append_size) {
+  return current_size < kLlmDumpMaxBytes &&
+         append_size <= kLlmDumpMaxBytes - current_size;
+}
+
+/// 1.9.38 修复：启动时删掉旧版本留下的固定路径 dump（用户实测 300 MB）。
+/// 定义在 openai.cc 里；删不掉（不存在/无权限）就忽略，不影响启动。
+void RemoveLegacyLlmDump();
+
 }  // namespace llm_headers
 
 /// 配额/余额类措辞判定（原版 `dsh-llm/src/error.ts:158-166` 的

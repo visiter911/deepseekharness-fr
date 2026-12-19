@@ -12,6 +12,7 @@ add_library(dsh_session STATIC
   # 计价对齐 dsh-token-meter/src/estimate.ts。纯函数层，探针见 probes/。
   compaction.cc
   tool_result_prune.cc
+  tool_result_prune_plan.cc
 )
 target_include_directories(dsh_session PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/../../include
