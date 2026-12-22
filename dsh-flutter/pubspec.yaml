@@ -61,7 +61,8 @@ publish_to: 'none'
 # 1.9.37+58：平板宽屏（逻辑宽 ≥900dp）常驻 280dp 会话侧栏，隐藏顶栏侧栏按钮与左缘横滑；窄屏抽屉不变
 # 1.9.38+59：按 DSH 原版在压力阈值后、摘要前做无模型 tool-result 剪枝（8192/4096+marker+1024），并让剪枝/压缩在同轮后续 step 生效
 # 1.9.39+60：修 pruner 的 seq 下标偏一位（用 surface.node_indices + seq=0 回归）；LLM dump 默认关闭/8MiB 上限/清旧文件；logcat 里的 token 打码
-version: 1.9.39+60
+# 1.9.40+61：HarmonyOS 4.2 TLS 修复（APK 自带 OpenSSL3 + CA bundle 保留 padding + R8 keep + 运行时兼容层）；实验性 P2P 直连入口（电脑端插件不在本仓）
+version: 1.9.40+61
 
 environment:
   sdk: ^3.14.0
@@ -69,7 +70,12 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  # Dart FFI：加载内置 C++ 内核（libdsh_core.so）
+  # 手机↔电脑 P2P 直连（lib/dsh/p2p/）：§6 HKDF / §7 HMAC / §8 AES-256-GCM。
+  # crypto 原本只是传递依赖，这里显式声明（HKDF 与双向认证都用它）。
+  crypto: ^3.0.6
+  # AES-GCM 不在 crypto 内（它只提供哈希/HMAC）。pointycastle 树摇后约 +64 KB，
+  # 远低于引入 flutter_webrtc 的 15 MB。
+  pointycastle: ^4.0.0  # Dart FFI：加载内置 C++ 内核（libdsh_core.so）
   ffi: ^2.1.3
   # HTTP 与真正的 WebSocket（dart:io 自带，但高层 API 更省事）
   web_socket_channel: ^3.0.1

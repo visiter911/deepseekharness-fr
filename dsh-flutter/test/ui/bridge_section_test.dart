@@ -178,7 +178,9 @@ Future<_FakeClient> _pump(
   // 六个输入行 + 状态 + 端口 + 凭据 + 配对/换票/自检/重新配对 是竖排长列表；
   // 默认 800×600 会让底部的行不被 ListView 构建，断言就找不到它们。
   // 新增四行后总高约 1600，这里给到 2400 一次留够。
-  tester.view.physicalSize = const Size(900, 2400);
+  // 1.9.39：又插入 5 个 P2P 字段行 + 一行「P2P 连接」，总高约 2400+；给到 3600，
+  // 免得「重新配对」这类末尾按钮落到屏幕外导致 tap 打不中。
+  tester.view.physicalSize = const Size(900, 3600);
   tester.view.devicePixelRatio = 1.0;
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
@@ -207,6 +209,15 @@ Future<_FakeClient> _pump(
   return fake;
 }
 
+/// P2P 直连区块的字段标题（对应 `bridge_section.dart` 的 `_p2pFields`）。
+const List<String> _p2pFieldTitles = <String>[
+  'Rendezvous 地址',
+  'STUN 服务器',
+  '本机 peer id',
+  '电脑 peer id',
+  '预共享密钥（PSK）',
+];
+
 /// 配对码输入框（hint 是它唯一的稳定标识）。
 Finder _pairCodeField() => find.byWidgetPredicate(
   (Widget w) =>
@@ -222,8 +233,8 @@ void main() {
       'bridge/status': _status(connected: false, paired: false),
     });
 
-    // 6 个桥接字段 + 1 个「一次性 6 位配对码」输入框（1.9.21 审计：配对必须带码）。
-    expect(find.byType(TextField), findsNWidgets(7));
+    // 输入框数量改成按**语义**断言（配对码框唯一 + 下面逐个标题都在），
+    // 不钉死总数：1.9.39 接入 P2P 后从 7 变 12，以后再增字段也不该让这条白白变红。
     expect(_pairCodeField(), findsOneWidget);
 
     final String text = _texts(tester);
@@ -234,6 +245,8 @@ void main() {
       'ticket',
       '钉住的 CA 文件',
       'TLS 主机名校验名',
+      // 1.9.39 接入的 P2P 直连字段（同一套 SettingsTextField，键是 p2p_*）。
+      ..._p2pFieldTitles,
     ]) {
       expect(text.contains(title), isTrue, reason: '缺少字段行：$title');
     }

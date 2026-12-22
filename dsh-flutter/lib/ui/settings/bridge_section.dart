@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:material_ui/material_ui.dart';
 
 import '../../dsh/client.dart';
+import '../../dsh/p2p_connect.dart';
 import '../../dsh/models.dart';
 import '../../dsh/theme.dart';
 import '../chat_page.dart';
@@ -30,7 +31,15 @@ import 'settings_rows.dart';
 /// 刻意**不做**「搬到电脑」入口：那条路的内核端点还没做完，先摆按钮
 /// 只会让用户点到一个必然失败的东西。
 class BridgeSection extends StatefulWidget {
-  const BridgeSection({super.key, required this.pal, required this.client});
+  /// 可注入的 P2P 连接器（测试用假实现；生产走默认）。
+  final P2pConnector? connector;
+
+  const BridgeSection({
+    super.key,
+    required this.pal,
+    required this.client,
+    this.connector,
+  });
 
   final DshPalette pal;
   final DshClient client;
@@ -102,8 +111,31 @@ const List<_BridgeField> _fields = <_BridgeField>[
   ),
 ];
 
+/// P2P 直连（实验）的字段：**仍然落在 `bridge` 命名空间**，只是键是新的。
+///
+/// 为什么不新建 core schema 命名空间：这些字段读写走的还是同一个
+/// `settings/describe` + `settings/update`（CAS + 现有权限链路），新增字段对内核
+/// 是纯数据（schema 里没有的键照样能存，`settings/describe` 只是不返回 description），
+/// 因此**不需要动 core**。
+const List<_BridgeField> _p2pFields = <_BridgeField>[
+  _BridgeField('p2p_rendezvous_url', 'Rendezvous 地址',
+      'http://203.0.113.10:7443', '候选交换用的 broker 地址（只转发信令，不看数据）'),
+  _BridgeField('p2p_stun', 'STUN 服务器', 'stun.example.com:3478',
+      '取 srflx 候选；同网段可留空'),
+  _BridgeField('p2p_local_peer_id', '本机 peer id', 'phone-<随机>',
+      '在 rendezvous 上的登记名，需与电脑端看到的一致'),
+  _BridgeField('p2p_peer_id', '电脑 peer id', 'pc-<随机>', '电脑端的登记名'),
+  _BridgeField('p2p_psk', '预共享密钥（PSK）', '64 个十六进制字符',
+      '32 字节 hex，由电脑端生成；填错会握手 AUTH_FAILED'),
+];
+
+/// 所有需要输入框的字段（普通桥接 + P2P）。
+const List<_BridgeField> _allFields = <_BridgeField>[..._fields, ..._p2pFields];
+
 class _BridgeSectionState extends State<BridgeSection> {
   late final SettingsData _data = SettingsData(widget.client);
+
+  late final P2pConnector _connector = widget.connector ?? P2pConnector();
 
   /// key -> 输入框控制器；失焦/回车才写回，避免每敲一个字刷一次 CAS 写。
   final Map<String, TextEditingController> _ctl = <String, TextEditingController>{};
@@ -122,6 +154,10 @@ class _BridgeSectionState extends State<BridgeSection> {
   bool _pairing = false;
   bool _ticketing = false;
   bool _rekeying = false;
+
+  /// P2P 连接进行中（防连点 + 转圈）。
+  bool _p2pConnecting = false;
+  P2pConnection? _p2p;
 
   /// 电脑侧展示的一次性 6 位配对码（原版 1.9.21 审计要求「配对必须带一次性码」）。
   ///
@@ -146,7 +182,7 @@ class _BridgeSectionState extends State<BridgeSection> {
     super.initState();
     // 用当前值初始化：此刻 describe 还没回来，拿到的是空默认值；
     // 真正的服务端值在 _onData 里补一次（见 [_syncControllers]）。
-    for (final f in _fields) {
+    for (final f in _allFields) {
       _ctl[f.key] = TextEditingController(text: _data.stringOf('bridge', f.key));
     }
     _data.addListener(_onData);
@@ -175,7 +211,7 @@ class _BridgeSectionState extends State<BridgeSection> {
   void _syncControllers() {
     if (_syncedFromServer || _data.loading) return;
     _syncedFromServer = true;
-    for (final f in _fields) {
+    for (final f in _allFields) {
       final c = _ctl[f.key];
       final v = _data.stringOf('bridge', f.key);
       // 用户已经改过的框不覆盖：否则慢网下一次 describe 会把输入吞掉。
@@ -632,31 +668,14 @@ class _BridgeSectionState extends State<BridgeSection> {
   List<Widget> _rows(DshPalette pal) {
     final rows = <Widget>[_header(pal)];
     for (final f in _fields) {
-      rows.add(SettingsRow(
-        pal: pal,
-        title: f.title,
-        description: _descriptionOf(f),
-        // 手机宽度下「标题 + 右侧输入框」会把输入框挤到几十像素，
-        // 所以和外观行一样换成 stacked：输入框独占下一行整宽。
-        stacked: true,
-        // Focus 只是用来接「失焦」这一半的提交时机：输入框自己只报
-        // onSubmitted（回车/完成键）。不包一层的话，把光标点到别处
-        // 这次编辑就丢了——用户以为已经保存。包住后 hasFocus 变 false
-        // 就写回；与回车重复时 _commit 里「值没变就不写」会挡掉。
-        control: Focus(
-          onFocusChange: (focused) {
-            if (!focused) unawaited(_commit(f.key, _ctl[f.key]!.text));
-          },
-          child: SettingsTextField(
-            pal: pal,
-            controller: _ctl[f.key]!,
-            hint: f.hint,
-            // ticket 不 obscure：用户要能核对，它 15 分钟就过期。
-            obscure: false,
-            onSubmitted: (v) => unawaited(_commit(f.key, v)),
-          ),
-        ),
-      ));
+      rows.add(_fieldRow(pal, f));
+    }
+    // ---- P2P 直连（实验）----
+    // 字段与普通桥接同一套 SettingsRow/SettingsTextField，只是键是 `p2p_*`。
+    for (final f in _p2pFields) {
+      rows.add(_fieldRow(pal, f,
+          // PSK 是长期密钥：遮挡显示（与 api_key 同口径）。
+          obscure: f.key == 'p2p_psk'));
     }
     rows.add(_statusRow(pal));
     rows.add(_portRow(pal));
@@ -667,11 +686,150 @@ class _BridgeSectionState extends State<BridgeSection> {
     rows.add(_pairRow(pal));
     rows.add(_ticketRow(pal));
     rows.add(_probeRow(pal, last: false));
+    rows.add(_p2pConnectRow(pal));
     // 危险动作永远排最后，且点之前必须确认（见 [_confirmRekey]）。
     rows.add(_rekeyRow(pal, last: true));
     return rows;
   }
 
+
+  /// 一个字段行（普通桥接与 P2P 共用）。
+  Widget _fieldRow(DshPalette pal, _BridgeField f, {bool obscure = false}) {
+    return SettingsRow(
+      pal: pal,
+      title: f.title,
+      description: _descriptionOf(f),
+      // 手机宽度下「标题 + 右侧输入框」会把输入框挤到几十像素，
+      // 所以换成 stacked：输入框独占下一行整宽。
+      stacked: true,
+      // Focus 接「失焦」这一半的提交时机；回车走 onSubmitted。
+      control: Focus(
+        onFocusChange: (bool focused) {
+          if (!focused) unawaited(_commit(f.key, _ctl[f.key]!.text));
+        },
+        child: SettingsTextField(
+          pal: pal,
+          controller: _ctl[f.key]!,
+          hint: f.hint,
+          obscure: obscure,
+          onSubmitted: (String v) => unawaited(_commit(f.key, v)),
+        ),
+      ),
+    );
+  }
+
+  // ------------------------------------------------------------------ P2P
+
+  /// 通过 P2P 连接电脑：读当前输入 -> 校验 -> connect -> 跳 ChatPage。
+  ///
+  /// 成功后 ChatPage 的 bridgeTransport 就是这个 transport；DshClient 在
+  /// bridgeTransport != null 时不建 HttpClient、不做 cookie 交换，RPC 与 mux 全走 P2P。
+  Future<void> _connectViaP2p() async {
+    if (_p2pConnecting) return;
+    final String stunRaw = _ctl['p2p_stun']!.text.trim();
+    final P2pConfig config = P2pConfig(
+      rendezvousUrl: _ctl['p2p_rendezvous_url']!.text,
+      stunHost: stunRaw.contains(':')
+          ? stunRaw.substring(0, stunRaw.lastIndexOf(':'))
+          : stunRaw,
+      stunPort: stunRaw.contains(':')
+          ? int.tryParse(stunRaw.substring(stunRaw.lastIndexOf(':') + 1)) ?? 3478
+          : 3478,
+      localPeerId: _ctl['p2p_local_peer_id']!.text,
+      peerId: _ctl['p2p_peer_id']!.text,
+      pskHex: _ctl['p2p_psk']!.text,
+    );
+    final String? invalid = config.validate();
+    if (invalid != null) {
+      _toast(P2pConnector.messageFor(invalid));
+      return;
+    }
+    for (final String k in <String>[
+      'p2p_rendezvous_url',
+      'p2p_stun',
+      'p2p_local_peer_id',
+      'p2p_peer_id',
+      'p2p_psk',
+    ]) {
+      unawaited(_commit(k, _ctl[k]!.text));
+    }
+    setState(() => _p2pConnecting = true);
+    P2pConnection? conn;
+    try {
+      conn = await _connector.connect(config);
+    } on P2pConnectException catch (e) {
+      if (!mounted) return;
+      setState(() => _p2pConnecting = false);
+      // 失败原因原样展示（code 稳定，便于用户/客服对齐）。
+      _toast('P2P 连接失败：${e.code} — ${e.message}');
+      return;
+    }
+    if (!mounted) {
+      await conn.close();
+      return;
+    }
+    setState(() => _p2pConnecting = false);
+    final P2pConnection? old = _p2p;
+    setState(() => _p2p = conn);
+    if (old != null) unawaited(old.close());
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => ChatPage(
+        baseUrl: 'http://127.0.0.1',
+        token: '',
+        bridgeTransport: conn!.transport,
+      ),
+    ));
+    if (mounted) setState(() {});
+  }
+
+  /// P2P 区：连接按钮 + 已连接状态与断开。
+  Widget _p2pConnectRow(DshPalette pal) {
+    final P2pConnection? conn = _p2p;
+    return SettingsRow(
+      pal: pal,
+      title: 'P2P 直连（实验）',
+      description: '手机与电脑直连 UDP 数据面（无中转）；填好上面五项后点下面的按钮',
+      stacked: true,
+      control: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          _actionButton(
+            pal,
+            buttonKey: 'bridge-p2p-connect-button',
+            label: '通过 P2P 连接电脑',
+            busyLabel: '正在 P2P 连接…',
+            busy: _p2pConnecting,
+            onTap: () => unawaited(_connectViaP2p()),
+          ),
+          if (conn != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              '已连接：${conn.transport.host}',
+              key: const ValueKey<String>('p2p-connected-line'),
+              style: TextStyle(
+                fontSize: 12,
+                height: 18 / 12,
+                color: pal.labelTertiary,
+              ),
+            ),
+            const SizedBox(height: 6),
+            _actionButton(
+              pal,
+              buttonKey: 'bridge-p2p-disconnect-button',
+              label: '断开 P2P 连接',
+              busyLabel: '正在断开…',
+              busy: false,
+              onTap: () {
+                final P2pConnection c = conn;
+                setState(() => _p2p = null);
+                unawaited(c.close());
+              },
+            ),
+          ],
+        ],
+      ),
+    );
+  }
   Widget _header(DshPalette pal) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,

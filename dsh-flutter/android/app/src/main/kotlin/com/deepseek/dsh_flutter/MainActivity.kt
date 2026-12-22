@@ -19,6 +19,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.util.zip.ZipInputStream
 
 /**
  * 原生半边：路径 / 权限 / 系统文件选择器。
@@ -59,6 +60,8 @@ class MainActivity : FlutterActivity() {
 
 
     companion object {
+        /** 日志 tag（SSL/CA 相关，release 里也只打 info/warn）。 */
+        private const val TAG = "DshSsl"
         private const val PERMISSION_REQUEST_CODE = 4701
         private const val PICK_REQUEST_CODE = 4702
         private const val PREFS_NAME = "dsh_permissions"
@@ -96,30 +99,111 @@ class MainActivity : FlutterActivity() {
 
     }
     private fun prepareSslAssets() {
-        // 注意：内核的 homeDir 是 `appSupportDir()`，它返回
-        // `filesDir.parentFile/dsh` = /data/data/<pkg>/dsh（不是 filesDir/dsh）。
-        // ssl 目录必须跟着它走，否则内核找不到 <homeDir>/ssl。
+        // 注意：内核的 homeDir 是 appSupportDir()，它返回 filesDir.parentFile/dsh
+        // （/data/data/<pkg>/dsh）。ssl 目录必须跟着它走，否则内核找不到 <homeDir>/ssl。
         val dir = File(File(filesDir.parentFile, "dsh"), "ssl")
         if (!dir.exists()) dir.mkdirs()
+        prepareSslLibsFromAssets(dir)
+        prepareCaBundle(dir)
+    }
+
+    /**
+     * 从 APK 自带的 pwsh 包里取 OpenSSL 3 的 libssl / libcrypto。
+     *
+     * 为什么不再用系统的：HarmonyOS 4.2 的 system/lib64/libssl.so 是 2018 年的
+     * BoringSSL（缺 SSL_set1_host，内核一加载就 TLS 不可用），且没有
+     * apex/com.android.conscrypt。pwsh 包里本来就是 OpenSSL 3。
+     *
+     * 四个 entry 都要拷：ELF 头的 SONAME/DT_NEEDED 用 .so.3 版本名
+     * （libssl.so -> SONAME libssl.so.3, NEEDED libcrypto.so.3），只放普通名时
+     * 动态链接器找不到 libcrypto.so.3，libssl 一加载就失败。.so 与 .so.3 在 zip
+     * 里同字节（CRC 相同），多占 6 MB 私有盘、不增加 APK 体积。
+     *
+     * 资产路径必须是 flutter_assets 下（AssetManager 相对 assets/，不带前缀）。
+     * 幂等（长度相同就跳过）、临时文件 + renameTo 原子替换、失败回退系统库。
+     */
+    private fun prepareSslLibsFromAssets(sslDir: File) {
+        val abi = selectedPwshAbi() ?: run {
+            android.util.Log.w(TAG, "ssl: unsupported ABI ${Build.SUPPORTED_ABIS.joinToString()}")
+            return
+        }
+        val zipName = "pwsh-bionic-$abi.zip"
+        val assetPath = "flutter_assets/assets/pwsh/$zipName"
+        var opened = false
+        try {
+            assets.open(assetPath).use { raw ->
+                opened = true
+                android.util.Log.i(TAG, "ssl: opened asset $assetPath")
+                ZipInputStream(raw).use { zip ->
+                    val base = "pwsh-bionic-$abi/"
+                    val names = listOf("libssl.so", "libcrypto.so", "libssl.so.3", "libcrypto.so.3")
+                    val wanted = names.map { base + it }.toSet()
+                    val done = mutableSetOf<String>()
+                    while (done.size < wanted.size) {
+                        val entry = zip.nextEntry ?: break
+                        val entryName = entry.name ?: continue
+                        if (entryName !in wanted) continue
+                        done.add(entryName)
+                        val target = File(sslDir, entryName.substringAfterLast('/'))
+                        if (target.exists() && target.length() == entry.size) {
+                            android.util.Log.i(TAG, "ssl: keep $entryName ($entry.size bytes)")
+                            continue
+                        }
+                        val tmp = File(sslDir, target.name + ".tmp")
+                        try {
+                            tmp.outputStream().use { out -> zip.copyTo(out) }
+                            if (!tmp.renameTo(target)) tmp.delete()
+                            target.setReadable(true, false)
+                            android.util.Log.i(TAG, "ssl: extracted $entryName -> $target.absolutePath ($target.length bytes)")
+                        } catch (e: Throwable) {
+                            tmp.delete()
+                            android.util.Log.w(TAG, "ssl: extract $entryName failed", e)
+                        }
+                    }
+                    if (!done.containsAll(wanted)) {
+                        android.util.Log.w(TAG, "ssl: missing ${wanted - done} in $assetPath")
+                    }
+                }
+            }
+        } catch (e: Throwable) {
+            if (!opened) {
+                val listed = runCatching { assets.list("flutter_assets/assets/pwsh/")?.joinToString() }.getOrNull()
+                android.util.Log.w(TAG, "ssl: open $assetPath failed (listed = $listed), fallback to system", e)
+            }
+        }
         val libDirs = listOf(
             "/apex/com.android.conscrypt/lib64",
+            "/vendor/lib64",
             "/system/lib64",
             "/system/lib",
         )
         for (name in listOf("libcrypto.so", "libssl.so")) {
-            val target = File(dir, name)
+            val target = File(sslDir, name)
+            if (target.exists() && target.length() > 0) continue
             val source = libDirs.map { File(it, name) }.firstOrNull { it.exists() } ?: continue
-            if (target.exists() && target.length() == source.length()) continue
             try {
+                val tmp = File(sslDir, name + ".tmp")
                 source.inputStream().use { input ->
-                    target.outputStream().use { output -> input.copyTo(output) }
+                    tmp.outputStream().use { output -> input.copyTo(output) }
                 }
+                if (!tmp.renameTo(target)) tmp.delete()
                 target.setReadable(true, false)
+                android.util.Log.w(TAG, "ssl: $name from system $source (not OpenSSL3)")
             } catch (_: Throwable) {
-                // 复制失败不影响其它功能；内核会报 TLS 不可用。
             }
         }
-        prepareCaBundle(dir)
+    }
+
+    /** 按设备 ABI 选 pwsh 包后缀（与 lib/dsh/pwsh_install.dart 同一套口径）。 */
+    private fun selectedPwshAbi(): String? {
+        for (abi in Build.SUPPORTED_ABIS) {
+            when (abi) {
+                "arm64-v8a" -> return "arm64"
+                "x86_64" -> return "x64"
+                else -> Unit
+            }
+        }
+        return null
     }
 
     private fun prepareCaBundle(dir: File) {
@@ -133,13 +217,12 @@ class MainActivity : FlutterActivity() {
                 val alias = aliases.nextElement()
                 val cert = ks.getCertificate(alias) ?: continue
                 try {
-                    val pem = "-----BEGIN CERTIFICATE-----\n" +
-                        android.util.Base64.encodeToString(
-                            cert.encoded,
-                            android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING,
-                        ).chunked(64).joinToString("\n") +
-                        "\n-----END CERTIFICATE-----\n"
-                    out.append(pem)
+                    // 1.9.39 修复：Base64 只能用 NO_WRAP（NO_PADDING 会省掉 '='，OpenSSL 3 拒收）。
+                    out.append(
+                        PemBundle.pemOf(
+                            android.util.Base64.encodeToString(cert.encoded, android.util.Base64.NO_WRAP),
+                        ),
+                    )
                 } catch (_: Throwable) {
                     // 单个证书编码失败就跳过。
                 }
@@ -147,29 +230,38 @@ class MainActivity : FlutterActivity() {
         } catch (_: Throwable) {
             // AndroidCAStore 不可用时退回文件目录（见下）。
         }
-        // 2) 兜底：直接读系统目录（只有系统 CA，至少能连公网）。
-        if (out.isEmpty()) {
-            for (caDir in listOf(
-                "/apex/com.android.conscrypt/cacerts",
-                "/system/etc/security/cacerts",
-            )) {
-                val files = File(caDir).listFiles() ?: continue
-                for (f in files) {
-                    if (!f.isFile) continue
-                    try {
-                        out.append(f.readText()).append('\n')
-                    } catch (_: Throwable) {
-                    }
+        // 2) 兜底：把**所有**能读到的 CA 目录都并进来（HarmonyOS 没有 apex/conscrypt，
+        //    但 system/etc/security/cacerts 与 system/security/cacerts 至少有一个在；
+        //    老实现「第一个非空就停」，会漏掉另一处的系统根）。
+        for (caDir in listOf(
+            "/apex/com.android.conscrypt/cacerts",
+            "/system/etc/security/cacerts",
+            "/system/security/cacerts",
+            "/data/misc/keychain/cacerts-added",
+        )) {
+            val files = File(caDir).listFiles() ?: continue
+            for (f in files) {
+                if (!f.isFile) continue
+                try {
+                    out.append(f.readText().trimEnd()).append('\n')
+                } catch (_: Throwable) {
                 }
-                if (out.isNotEmpty()) break
             }
         }
-        if (out.isEmpty()) return
+        if (out.isEmpty()) {
+            android.util.Log.w(TAG, "ca: no CA found (AndroidCAStore and all cacerts dirs empty)")
+            return
+        }
+        val pemText = out.toString()
+        if (!PemBundle.isSane(pemText)) {
+            android.util.Log.w(TAG, "ca: bundle sanity check failed; skip writing")
+            return
+        }
         // 每次启动都重写：用户可能在系统设置里装了新根证书，
         // 用大小判断会一直用旧的（代价只是几十 KB 写盘）。
         val bundle = File(dir, "ca-bundle.pem")
         try {
-            bundle.writeText(out.toString())
+            bundle.writeText(pemText)
         } catch (_: Throwable) {
             // 写不了就退回系统默认路径。
         }

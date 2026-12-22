@@ -1,0 +1,1 @@
+-keep class com.deepseek.dsh_flutter.** { *; }

@@ -47,8 +47,18 @@ android {
     buildTypes {
         release {
             signingConfig = signingConfigs.getByName("debug")
+            // 保留 R8（体积/混淆照旧），但必须 keep 住本包：真机实测发现 R8 把
+            // MainActivity 的私有辅助方法（prepareSslAssets / prepareCaBundle 等）整段删掉，
+            // 于是 dsh/ssl 永远不会生成、logcat 里也一条 ssl 日志都没有。
+            // 规则在 proguard-rules.pro：keep com.deepseek.dsh_flutter.**。
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
+}
+
+dependencies {
+    // 纯 Kotlin 单测（android/app/src/test）：PEM 拼装/自检，不需要设备。
+    testImplementation("junit:junit:4.13.2")
 }
 
 kotlin {

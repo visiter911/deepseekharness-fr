@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "dsh/core/net.h"
+#include "dsh/core/tls_runtime_compat.h"
 
 namespace dsh {
 namespace {
@@ -442,6 +443,13 @@ using SSL_CTX = void;
 using SSL = void;
 using SSL_METHOD = void;
 
+struct Api;
+int SslCtxSetMinProtoVersion(SSL_CTX*, int);
+int SslCtxSetMaxProtoVersion(SSL_CTX*, int);
+int SslSetTlsextHostName(SSL*, const char*);
+int VerifyHostNameApi(const Api&);
+void ReleasePeerCert(const Api&, void*);
+
 struct Api {
   const SSL_METHOD* (*TLS_client_method)();
   SSL_CTX* (*SSL_CTX_new)(const SSL_METHOD*);
@@ -449,10 +457,17 @@ struct Api {
   int (*SSL_CTX_set_verify)(SSL_CTX*, int, void*);
   int (*SSL_CTX_set_default_verify_paths)(SSL_CTX*);
   int (*SSL_CTX_load_verify_locations)(SSL_CTX*, const char*, const char*);
+  /// **宏等价物**：OpenSSL 1.1+/3 里 `SSL_CTX_set_min_proto_version` 是宏
+  /// （展开成 `SSL_CTX_ctrl(..., SSL_CTRL_SET_MIN_PROTO_VERSION, ...)`），
+  /// dlsym 拿不到符号；BoringSSL 才是真函数。两种情形都由下面两个字段统一承载。
   int (*SSL_CTX_set_min_proto_version)(SSL_CTX*, int);
   /// 最高协议版本。诊断用：某些 VPN/中间盒处理不了 TLS 1.3 的 key_share 扩展，
   /// 会在握手期直接断 TCP（表现为 ssl_err=5, errno=0）。
   int (*SSL_CTX_set_max_proto_version)(SSL_CTX*, int);
+  /// 通用 ctrl：宏版本靠它实现（`SSL_CTX_ctrl` 在 OpenSSL/BoringSSL 都导出）。
+  long (*SSL_CTX_ctrl)(SSL_CTX*, int, long, void*);
+  /// 同上，SSL 级别（SNI 的宏版本走 `SSL_ctrl`）。
+  long (*SSL_ctrl)(SSL*, int, long, void*);
   SSL* (*SSL_new)(SSL_CTX*);
   void (*SSL_free)(SSL*);
   int (*SSL_set_fd)(SSL*, int);
@@ -461,7 +476,12 @@ struct Api {
   int (*SSL_read)(SSL*, void*, int);
   int (*SSL_write)(SSL*, const void*, int);
   int (*SSL_get_error)(const SSL*, int);
+  /// 主机名校验的直接入口。**BoringSSL 有、OpenSSL 没有**（可为空，靠回落链）。
   int (*SSL_set1_host)(SSL*, const char*);
+  /// 回落：取对端校验参数（`SSL_get0_param` 在 OpenSSL/BoringSSL 都导出）。
+  void* (*SSL_get0_param)(SSL*);
+  /// 回落：`X509_VERIFY_PARAM_set1_host(param, host, len)`（libcrypto）。
+  int (*X509_VERIFY_PARAM_set1_host)(void*, const char*, unsigned long);
   /// SNI 设置。BoringSSL 导出为真函数；OpenSSL 里是宏（走 SSL_ctrl）。
   int (*SSL_set_tlsext_host_name)(SSL*, const char*);
   /// ALPN 协议列表：「长度前缀 + 名字」串。
@@ -471,7 +491,10 @@ struct Api {
   /// —— 对端在握手期间关 TCP，而不是证书问题）。同一个域名用别的 App 正常、
   /// 只有本内核失败时，这就是第一个要排的差异。
   int (*SSL_set_alpn_protos)(SSL*, const unsigned char*, unsigned int);
-  void* (*SSL_get_peer_certificate)(const SSL*);
+  /// 对端证书。OpenSSL 3 把 `SSL_get_peer_certificate` 改成了宏（等价于
+  /// `SSL_get1_peer_certificate`，**返回新引用**）；BoringSSL 里旧名是真函数
+  /// （**同样返回引用**，需 X509_free）。两代都按「引用」语义统一处理。
+  void* (*SSL_get_peer_certificate)(SSL*);
   const char* (*X509_NAME_oneline)(const void*, char*, int);
   void (*X509_free)(void*);
   void* (*X509_get_subject_name)(const void*);
@@ -583,6 +606,16 @@ const Api& Get() {
       return out;
     }
     auto load = [ssl](const char* name) { return ::dlsym(ssl, name); };
+    // libcrypto 里的符号（X509_*/VERIFY_PARAM）从 crypto 句柄取，取不到再退回 ssl 句柄
+    // （某些平台把它们静态链进 libssl）。
+    auto load_any = [ssl, crypto](const char* name) {
+      void* p = crypto != nullptr ? ::dlsym(crypto, name) : nullptr;
+      return p != nullptr ? p : ::dlsym(ssl, name);
+    };
+    // 宏形态（OpenSSL 3）的常量在文件作用域，见 SslCtxSetMinProtoVersion 等自由函数。
+    out.SSL_CTX_ctrl =
+        reinterpret_cast<long (*)(SSL_CTX*, int, long, void*)>(load("SSL_CTX_ctrl"));
+    out.SSL_ctrl = reinterpret_cast<long (*)(SSL*, int, long, void*)>(load("SSL_ctrl"));
     out.TLS_client_method =
         reinterpret_cast<const SSL_METHOD* (*)()>(load("TLS_client_method"));
     out.SSL_CTX_new = reinterpret_cast<SSL_CTX* (*)(const SSL_METHOD*)>(load("SSL_CTX_new"));
@@ -598,6 +631,16 @@ const Api& Get() {
         reinterpret_cast<int (*)(SSL_CTX*, int)>(load("SSL_CTX_set_min_proto_version"));
     out.SSL_CTX_set_max_proto_version =
         reinterpret_cast<int (*)(SSL_CTX*, int)>(load("SSL_CTX_set_max_proto_version"));
+    // 宏形态：OpenSSL 3 里 set_min/max_proto_version 只是宏，dlsym 拿不到；
+    // 用与头文件宏逐字等价的 ctrl 自由函数补上（BoringSSL 用真函数）。
+    if (out.SSL_CTX_set_min_proto_version == nullptr &&
+        core::tls_compat::CanEmulateProtoVersionMacros(out.SSL_CTX_ctrl != nullptr)) {
+      out.SSL_CTX_set_min_proto_version = &SslCtxSetMinProtoVersion;
+    }
+    if (out.SSL_CTX_set_max_proto_version == nullptr &&
+        core::tls_compat::CanEmulateProtoVersionMacros(out.SSL_CTX_ctrl != nullptr)) {
+      out.SSL_CTX_set_max_proto_version = &SslCtxSetMaxProtoVersion;
+    }
     out.SSL_new = reinterpret_cast<SSL* (*)(SSL_CTX*)>(load("SSL_new"));
     out.SSL_free = reinterpret_cast<void (*)(SSL*)>(load("SSL_free"));
     out.SSL_set_fd = reinterpret_cast<int (*)(SSL*, int)>(load("SSL_set_fd"));
@@ -607,9 +650,19 @@ const Api& Get() {
     out.SSL_write =
         reinterpret_cast<int (*)(SSL*, const void*, int)>(load("SSL_write"));
     out.SSL_get_error = reinterpret_cast<int (*)(const SSL*, int)>(load("SSL_get_error"));
+    // 主机名：set1_host 只有 BoringSSL 有；OpenSSL 3 走 get0_param + verify_param。
     out.SSL_set1_host = reinterpret_cast<int (*)(SSL*, const char*)>(load("SSL_set1_host"));
+    out.SSL_get0_param = reinterpret_cast<void* (*)(SSL*)>(load("SSL_get0_param"));
+    out.X509_VERIFY_PARAM_set1_host =
+        reinterpret_cast<int (*)(void*, const char*, unsigned long)>(
+            load_any("X509_VERIFY_PARAM_set1_host"));
+    // SNI：OpenSSL 宏 `SSL_set_tlsext_host_name(s,n) = SSL_ctrl(s, SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, (void*)n)`
     out.SSL_set_tlsext_host_name =
         reinterpret_cast<int (*)(SSL*, const char*)>(load("SSL_set_tlsext_host_name"));
+    if (out.SSL_set_tlsext_host_name == nullptr &&
+        core::tls_compat::CanEmulateSniMacro(out.SSL_ctrl != nullptr)) {
+      out.SSL_set_tlsext_host_name = &SslSetTlsextHostName;
+    }
     // ALPN 可选：老版本 BoringSSL 没有它。拿不到就跳过，不影响其它功能。
     out.SSL_set_alpn_protos =
         reinterpret_cast<int (*)(SSL*, const unsigned char*, unsigned int)>(
@@ -619,8 +672,11 @@ const Api& Get() {
     out.X509_verify_cert_error_string =
         reinterpret_cast<const char* (*)(long)>(
             crypto != nullptr ? ::dlsym(crypto, "X509_verify_cert_error_string") : nullptr);
-    out.SSL_get_peer_certificate =
-        reinterpret_cast<void* (*)(const SSL*)>(load("SSL_get_peer_certificate"));
+    // 对端证书：OpenSSL 3 里 `SSL_get_peer_certificate` 是宏（= SSL_get1_peer_certificate），
+    // dlsym 拿不到旧名；BoringSSL 只有旧名。两个都试，语义统一为「返回新引用」。
+    out.SSL_get_peer_certificate = reinterpret_cast<void* (*)(SSL*)>(
+        load("SSL_get1_peer_certificate") != nullptr ? load("SSL_get1_peer_certificate")
+                                                 : load("SSL_get_peer_certificate"));
     out.X509_get_subject_name =
         reinterpret_cast<void* (*)(const void*)>(load("X509_get_subject_name"));
     out.X509_NAME_oneline =
@@ -641,20 +697,120 @@ const Api& Get() {
     out.ERR_error_string_n =
         reinterpret_cast<void (*)(unsigned long, char*, std::size_t)>(load("ERR_error_string_n"));
     // libcrypto 的符号：X509_* 在 crypto 里，不在 ssl 里。
-    const bool complete =
-        out.TLS_client_method != nullptr && out.SSL_CTX_new != nullptr &&
-        out.SSL_CTX_free != nullptr && out.SSL_CTX_set_verify != nullptr &&
-        out.SSL_CTX_set_default_verify_paths != nullptr && out.SSL_new != nullptr &&
-        out.SSL_free != nullptr && out.SSL_set_fd != nullptr &&
-        out.SSL_connect != nullptr && out.SSL_shutdown != nullptr &&
-        out.SSL_read != nullptr && out.SSL_write != nullptr &&
-        out.SSL_get_error != nullptr && out.SSL_set1_host != nullptr &&
-        out.SSL_get_verify_result != nullptr;
-    out.ok = complete;
-    if (!complete) out.detail = "symbols incomplete, ssl=" + last_error;
+    // 「必需符号」清单：逐项检查并把缺失的名字拼进 detail ——
+    // 只报「symbols incomplete」曾经让人无从下手（HarmonyOS 实测）。
+    const std::vector<std::pair<const char*, const void*>> needs = {
+      {"TLS_client_method", (const void*)(void (*)())out.TLS_client_method},
+      {"SSL_CTX_new", (const void*)(void (*)())out.SSL_CTX_new},
+      {"SSL_CTX_free", (const void*)(void (*)())out.SSL_CTX_free},
+      {"SSL_CTX_set_verify", (const void*)(void (*)())out.SSL_CTX_set_verify},
+      {"SSL_CTX_set_default_verify_paths", (const void*)(void (*)())out.SSL_CTX_set_default_verify_paths},
+      {"SSL_new", (const void*)(void (*)())out.SSL_new},
+      {"SSL_free", (const void*)(void (*)())out.SSL_free},
+      {"SSL_set_fd", (const void*)(void (*)())out.SSL_set_fd},
+      {"SSL_connect", (const void*)(void (*)())out.SSL_connect},
+      {"SSL_shutdown", (const void*)(void (*)())out.SSL_shutdown},
+      {"SSL_read", (const void*)(void (*)())out.SSL_read},
+      {"SSL_write", (const void*)(void (*)())out.SSL_write},
+      {"SSL_get_error", (const void*)(void (*)())out.SSL_get_error},
+      {"SSL_get_verify_result", (const void*)(void (*)())out.SSL_get_verify_result},
+    };
+    std::string missing;
+    for (const auto& n : needs) {
+      if (n.second == nullptr) missing += (missing.empty() ? "" : ",") + std::string(n.first);
+    }
+    // 主机名校验是**硬性**要求：两条路都没有就必须拒绝加载（绝不退化到「只校验链」）。
+    if (VerifyHostNameApi(out) == 0) missing += (missing.empty() ? "" : ",") + std::string("hostname-verify");
+    out.ok = missing.empty();
+    if (!out.ok) {
+      out.detail = std::string("symbols incomplete: missing=[") + missing + "]; " + last_error;
+    }
     return out;
   }();
   return api;
+}
+
+const Api& Get();  // 定义在上面的 Loader 单例里；这里前向声明给下面的宏等价函数用。
+
+/// 与 OpenSSL 头文件里的宏展开逐字等价的三个常量。
+constexpr int kSslCtrlSetMinProtoVersion = 123;  // SSL_CTRL_SET_MIN_PROTO_VERSION
+constexpr int kSslCtrlSetMaxProtoVersion = 124;  // SSL_CTRL_SET_MAX_PROTO_VERSION
+constexpr int kSslCtrlSetTlsextHostName = 55;    // SSL_CTRL_SET_TLSEXT_HOSTNAME
+constexpr long kTlsextServerName = 0;            // TLSEXT_NAMETYPE_host_name
+
+
+/// 宏版本 `SSL_CTX_set_min_proto_version(ctx, v)` 的实现。
+int SslCtxSetMinProtoVersion(SSL_CTX* ctx, int v) {
+  const Api& api = Get();
+  return (api.SSL_CTX_ctrl != nullptr &&
+          api.SSL_CTX_ctrl(ctx, kSslCtrlSetMinProtoVersion, v, nullptr) > 0)
+             ? 1
+             : 0;
+}
+
+int SslCtxSetMaxProtoVersion(SSL_CTX* ctx, int v) {
+  const Api& api = Get();
+  return (api.SSL_CTX_ctrl != nullptr &&
+          api.SSL_CTX_ctrl(ctx, kSslCtrlSetMaxProtoVersion, v, nullptr) > 0)
+             ? 1
+             : 0;
+}
+
+/// 宏版本 `SSL_set_tlsext_host_name(s, n)` 的实现。
+int SslSetTlsextHostName(SSL* s, const char* name) {
+  const Api& api = Get();
+  return (api.SSL_ctrl != nullptr &&
+          api.SSL_ctrl(s, kSslCtrlSetTlsextHostName, kTlsextServerName,
+                       const_cast<char*>(name)) > 0)
+             ? 1
+             : 0;
+}
+
+
+/// 主机名校验的实现路径（两代库各有一条，两条都不可用即视为加载失败）。
+enum HostNamePath {
+  kHostNameNone = 0,   ///< 没有任何可用路径 —— 不能退化成「只校验链」。
+  kHostNameSet1 = 1,    ///< SSL_set1_host（BoringSSL 专有）。
+  kHostNameVerifyParam = 2,  ///< SSL_get0_param + X509_VERIFY_PARAM_set1_host（两代通用）。
+};
+int VerifyHostNameApi(const Api& api) {
+  // 判定逻辑收在 include/dsh/core/tls_runtime_compat.h（可脱离 dlopen 单测）。
+  switch (core::tls_compat::ResolveHostNamePath(api.SSL_set1_host != nullptr,
+                                                api.SSL_get0_param != nullptr,
+                                                api.X509_VERIFY_PARAM_set1_host != nullptr)) {
+    case core::tls_compat::HostNamePath::kSet1Host: return kHostNameSet1;
+    case core::tls_compat::HostNamePath::kVerifyParam: return kHostNameVerifyParam;
+    case core::tls_compat::HostNamePath::kNone:
+    default: return kHostNameNone;
+  }
+}
+
+/// 给一条连接设主机名（校验用，不是 SNI）。返回 false = 设置失败（必须断开）。
+/// 两条路径的语义一致：握手时对端证书的 SAN/CN 必须匹配该名字。
+bool SetHostNameForVerify(const Api& api, SSL* ssl, const std::string& host, std::string* why) {
+  switch (VerifyHostNameApi(api)) {
+    case kHostNameSet1:
+      if (api.SSL_set1_host(ssl, host.c_str()) != 1) {
+        if (why != nullptr) *why = "SSL_set1_host 失败";
+        return false;
+      }
+      return true;
+    case kHostNameVerifyParam: {
+      void* param = api.SSL_get0_param(ssl);
+      if (param == nullptr) {
+        if (why != nullptr) *why = "SSL_get0_param 返回空";
+        return false;
+      }
+      if (api.X509_VERIFY_PARAM_set1_host(param, host.c_str(), host.size()) != 1) {
+        if (why != nullptr) *why = "X509_VERIFY_PARAM_set1_host 失败";
+        return false;
+      }
+      return true;
+    }
+    default:
+      if (why != nullptr) *why = "运行库不支持主机名校验（绝不关闭校验）";
+      return false;
+  }
 }
 
 /// 取最近一条 OpenSSL 错误文本（诊断用；没装 libcrypto 时退化成空串）。
@@ -790,10 +946,16 @@ std::string DescribeVerifyFailure(const Api& api, long verify, void* ssl,
       char line[512] = {0};
       if (name != nullptr) api.X509_NAME_oneline(name, line, sizeof(line));
       if (line[0] != '\0') out += "；对端证书: " + std::string(line);
-      if (api.X509_free != nullptr) api.X509_free(cert);
+      ReleasePeerCert(api, cert);
     }
   }
   return out;
+}
+
+/// 释放对端证书引用。OpenSSL 3 的 `SSL_get1_peer_certificate` 与 BoringSSL 的旧名
+/// **都返回新引用**（内部做了 up_ref），所以取到就必须 X509_free，否则每次握手泄漏一个 X509。
+void ReleasePeerCert(const Api& api, void* cert) {
+  if (cert != nullptr && api.X509_free != nullptr) api.X509_free(cert);
 }
 
 }  // namespace tls
@@ -988,8 +1150,14 @@ class TlsConnection final : public Connection {
       (void)api.SSL_set_alpn_protos(ssl_, kAlpn, sizeof(kAlpn));
     }
     // 主机名校验：不设的话只校验链，不校验「证书是不是发给这个域名的」。
-    if (!host.empty() && api.SSL_set1_host(ssl_, host.c_str()) != 1) {
-      return Status::Error(ErrorCode::kTransport, "TLS: SSL_set1_host 失败");
+    // BoringSSL 走 SSL_set1_host；OpenSSL 3 没有该符号，走 SSL_get0_param +
+    // X509_VERIFY_PARAM_set1_host。两条都不可用时 Loader 已经拒绝加载，
+    // 这里再兜一层：**绝不**退化到「只校验链」。
+    if (!host.empty()) {
+      std::string why;
+      if (!tls::SetHostNameForVerify(api, ssl_, host, &why)) {
+        return Status::Error(ErrorCode::kTransport, "TLS: 主机名校验设置失败（" + why + "）");
+      }
     }
     // 握手总时限（墙钟）。为什么必须有：下面的 WaitOne 超时返回 0（就绪）还是 0
     // （超时）在旧代码里被当成同一个「继续循环」——对端 accept 后既不回 TLS 帧
@@ -1069,7 +1237,7 @@ class TlsConnection final : public Connection {
         char line[512] = {0};
         if (name != nullptr) api.X509_NAME_oneline(name, line, sizeof(line));
         std::fprintf(stderr, "[tls] peer subject: %s\n", line);
-        if (api.X509_free != nullptr) api.X509_free(cert);
+        ReleasePeerCert(api, cert);
       }
     }
     // ---- 钉住模式：逐字节比对对端证书 ----
@@ -1110,7 +1278,7 @@ class TlsConnection final : public Connection {
         if (name != nullptr) api.X509_NAME_oneline(name, line, sizeof(line));
         subject = line;
       }
-      if (api.X509_free != nullptr) api.X509_free(peer);
+      ReleasePeerCert(api, peer);
       if (!matched) {
         return Status::Error(
             ErrorCode::kTransport,
