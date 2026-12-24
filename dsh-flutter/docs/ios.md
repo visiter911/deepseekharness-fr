@@ -75,7 +75,7 @@ flutter run \
 
 ## GitHub Actions macOS CI（本次新增）
 
-`.github/workflows/ios-ci.yml` 在推送到 `feat/ios-adaptation` 或手动 `workflow_dispatch` 时运行，使用 `macos-26` + Xcode + Flutter 3.50.1：
+`.github/workflows/ios-ci.yml` 在推送到 `feat/ios-adaptation` 或手动 `workflow_dispatch` 时运行，使用 `macos-15-arm64` + Xcode + Flutter 3.50.1：
 
 1. `flutter pub get`（Swift Package Manager，无 Podfile / CocoaPods 步骤）；
 2. `flutter analyze --no-pub --no-fatal-infos` 与 `boot_mode` / `model_setup` 20 条单测；
