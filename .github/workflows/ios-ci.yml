@@ -15,7 +15,7 @@ permissions:
 jobs:
   ios-simulator:
     name: Build and smoke-run (iPhone Simulator)
-    runs-on: macos-15-arm64
+    runs-on: macos-15
     timeout-minutes: 90
     env:
       FLUTTER_SUPPRESS_ANALYTICS: 'true'
