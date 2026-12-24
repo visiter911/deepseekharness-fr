@@ -3,6 +3,7 @@ import Dispatch
 import Flutter
 import Foundation
 import Photos
+import PhotosUI
 import UIKit
 import UniformTypeIdentifiers
 import UserNotifications
