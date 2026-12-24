@@ -74,7 +74,19 @@ flutter run \
 | Swift 静态检查（无 Xcode） | 成员重复扫描 0、括号平衡、两个 delegate extension 在类外顶层；Info.plist XML 合法；pbxproj 的 Swift fileRef/build file/Sources/group 4 处引用齐全 |
 | Xcode 编译 / iOS Simulator / 真机 | **未验证**（Windows 没有 Xcode；需在 macOS 上补） |
 
+## GitHub Actions macOS CI（本次新增）
+
+`.github/workflows/ios-ci.yml` 在推送到 `feat/ios-adaptation` 或手动 `workflow_dispatch` 时运行，使用 `macos-15` + Xcode + Flutter 3.50.1：
+
+1. `flutter pub get` → `pod install`；
+2. `flutter analyze --no-pub --no-fatal-infos` 与 `boot_mode` / `model_setup` 20 条单测；
+3. `flutter build ios --simulator --debug --no-pub`（用占位的 `DSH_BASE_URL`/`DSH_TOKEN`，不连接真实 host）；
+4. 选择一个可用 iPhone Simulator：boot → install `build/ios/iphonesimulator/Runner.app` → launch → 截图到 `build/ios-simulator-launch.png`，并上传 `ios-simulator-launch` artifact。
+
+CI 结果以 GitHub Actions 运行日志为准；首次运行的目的就是取得实际 Swift/Xcode 编译结果。CI 不需要 Apple 证书（仅 simulator 构建与启动），不能替代真机签名 / TestFlight。
+
 ## 仍需在 macOS 补做的事
+
 
 1. `flutter pub get` → `pod install` → `xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -sdk iphonesimulator build`（或 Xcode 直接运行）。
 2. 修可能出现的 Swift 编译/链接错误并验证三个通道：选图片、选视频、选文件；权限快照；路径/`grantFiles` 早退。

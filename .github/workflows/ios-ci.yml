@@ -1,0 +1,86 @@
+name: iOS build (macOS)
+
+on:
+  push:
+    branches:
+      - feat/ios-adaptation
+    paths:
+      - 'dsh-flutter/**'
+      - '.github/workflows/ios-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ios-simulator:
+    name: Build and smoke-run (iPhone Simulator)
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      FLUTTER_SUPPRESS_ANALYTICS: 'true'
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter 3.50.1
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.1'
+          channel: stable
+          cache: true
+
+      - name: Tool versions
+        run: |
+          flutter --version
+          xcodebuild -version
+          pod --version
+
+      - name: Flutter dependencies
+        working-directory: dsh-flutter
+        run: flutter pub get
+
+      - name: CocoaPods install
+        working-directory: dsh-flutter/ios
+        run: pod install
+
+      - name: Dart analyze and boot tests
+        working-directory: dsh-flutter
+        run: |
+          flutter analyze --no-pub --no-fatal-infos
+          flutter test --no-pub test/dsh/boot_mode_test.dart test/dsh/model_setup_test.dart
+
+      - name: Build iOS simulator app
+        working-directory: dsh-flutter
+        run: |
+          flutter build ios --simulator --debug --no-pub \
+            --dart-define=DSH_REMOTE=1 \
+            --dart-define=DSH_BASE_URL=http://127.0.0.1:18099 \
+            --dart-define=DSH_TOKEN=ci-placeholder-token
+
+      - name: Smoke run in iOS Simulator
+        working-directory: dsh-flutter
+        run: |
+          set -euo pipefail
+          UDID=$(python3 -c 'import json, subprocess; data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"])); print(next(dev["udid"] for devices in data["devices"].values() for dev in devices if dev.get("isAvailable", True) and "iPhone" in dev.get("name", "")))')
+          echo "Using iPhone simulator $UDID"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl install "$UDID" build/ios/iphonesimulator/Runner.app
+          xcrun simctl launch "$UDID" com.deepseek.dshFlutter
+          sleep 12
+          xcrun simctl io "$UDID" screenshot build/ios-simulator-launch.png
+          ls -lh build/ios-simulator-launch.png
+
+      - name: Upload simulator launch screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-simulator-launch
+          path: dsh-flutter/build/ios-simulator-launch.png
+          if-no-files-found: warn
