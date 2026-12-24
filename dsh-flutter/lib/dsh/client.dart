@@ -1058,21 +1058,26 @@ class DshClient extends ChangeNotifier {
     }
   }
 
-  /// 按 attachmentId 取附件字节（内核 `session/attachment`，ArgsShape::kRequest）。
+  /// 按**完整图片引用**取附件字节（内核 `session/attachment`，ArgsShape::kRequest）。
+  ///
+  /// 内核的 ImageRefFromJson 要求 attachmentId/mediaType/bytes/width/height
+  /// 全部在（attachment.h:82-116）：只给 attachmentId 会被判
+  /// INVALID_ATTACHMENT_REF。这里必须把用户消息里的 ref 原样传回去。
   ///
   /// 返回 `(attachmentRef, bytes)`：ref 是内核**校验过**的引用（原版
   /// commands.ts:427-440 回的就是它），bytes 是解 base64 后的原始字节。
   /// 失败返回 null（UI 层按`原版「图片无法预览」`处理，不抛）。
   Future<({Map<String, dynamic> attachment, List<int> bytes})?> loadAttachment(
-    String attachmentId,
+    Map<String, dynamic> attachment,
   ) async {
-    final sid = _sessionId;
-    if (sid == null) return null;
+    final sid = sessionId;
+    if (sid == null || sid.isEmpty) return null;
+    if (attachment['attachmentId'] is! String) return null;
     try {
       final v = await rpc('session/attachment', {
         'request': <String, dynamic>{
           'sessionId': sid,
-          'attachment': <String, dynamic>{'attachmentId': attachmentId},
+          'attachment': attachment,
         },
       });
       final ref = asMap(v['attachment']);

@@ -29,6 +29,7 @@ import 'turn_usage_card.dart' show TurnUsagePanel;
 import 'unknown_surface_card.dart' show UnknownSurfaceCard;
 import 'chat_metrics.dart';
 import 'file_preview_page.dart';
+import 'image_preview.dart';
 import 'message_actions.dart';
 import 'motion.dart';
 import 'read_image_card.dart'
@@ -1077,8 +1078,9 @@ void seedAttachmentThumb(String attachmentId, Uint8List bytes) {
 /// 复用，所以不需要失效策略。
 final Map<String, Uint8List?> _attachmentThumbCache = <String, Uint8List?>{};
 
-/// 正在取的 id：同一批 chip 不会对同一个附件各发一次请求。
-final Set<String> _attachmentThumbInflight = <String>{};
+/// 正在取的 id -> 正在进行的取图任务：同一批 chip 不会对同一个附件各发一次请求，
+/// 点开时也可以等待这一份（而不是再请求一遍）。
+final Map<String, Future<void>> _attachmentThumbInflight = <String, Future<void>>{};
 
 class _UserAttachmentChipState extends State<UserAttachmentChip> {
   /// 这个块的 attachmentId（取不到就是空串，直接画占位）。
@@ -1121,7 +1123,7 @@ class _UserAttachmentChipState extends State<UserAttachmentChip> {
       color: pal.labelSecondary,
     );
     if (widget.item['type'] == 'image') {
-      return Container(
+      final Widget image = Container(
         key: const ValueKey<String>('user-attachment-image'),
         width: 64,
         height: 64,
@@ -1132,6 +1134,18 @@ class _UserAttachmentChipState extends State<UserAttachmentChip> {
           border: Border.all(color: pal.borderL2, width: 0.5),
         ),
         child: _thumb(pal),
+      );
+      return Semantics(
+        button: true,
+        label: name.isEmpty ? '查看原图' : '查看原图：$name',
+        child: GestureDetector(
+          key: const ValueKey<String>('user-attachment-open'),
+          behavior: HitTestBehavior.opaque,
+          onTap: () {
+            unawaited(_openPreview());
+          },
+          child: image,
+        ),
       );
     }
     return Container(
@@ -1190,13 +1204,47 @@ class _UserAttachmentChipState extends State<UserAttachmentChip> {
         errorBuilder: (BuildContext _, Object error, StackTrace? stack) => placeholder,
       );
     }
-    if (_attachmentThumbInflight.add(id)) {
+    if (!_attachmentThumbInflight.containsKey(id)) {
       unawaited(_load(id));
     }
     return placeholder;
   }
 
+  /// 点开缩略图：缓存字节（含刚上传的种子）优先；未取到就等同一个取图任务，
+  /// 成功后用 [showImageLightbox] 压全屏原图（与工具有图卡片同一预览组件）。
+  Future<void> _openPreview() async {
+    final String id = _attachmentId;
+    if (id.isEmpty) return;
+    Uint8List? bytes = _attachmentThumbCache[id] ?? _attachmentSeedBytes[id];
+    if (bytes == null || bytes.isEmpty) {
+      await _load(id);
+      if (!mounted) return;
+      bytes = _attachmentThumbCache[id];
+    }
+    if (!mounted || bytes == null || bytes.isEmpty) return;
+    final String raw = _ref['name'] as String? ?? '';
+    final String name = raw.trim().isEmpty ? '图片' : raw.trim();
+    await showImageLightbox(context, src: MemoryImage(bytes), alt: name);
+  }
+
   Future<void> _load(String id) async {
+    final Future<void>? running = _attachmentThumbInflight[id];
+    if (running != null) {
+      await running;
+      return;
+    }
+    final Future<void> future = _fetchThumb(id);
+    _attachmentThumbInflight[id] = future;
+    try {
+      await future;
+    } finally {
+      if (identical(_attachmentThumbInflight[id], future)) {
+        _attachmentThumbInflight.remove(id);
+      }
+    }
+  }
+
+  Future<void> _fetchThumb(String id) async {
     List<int>? bytes;
     try {
       final Future<List<int>?> Function(String)? loader = widget.loader;
@@ -1206,14 +1254,12 @@ class _UserAttachmentChipState extends State<UserAttachmentChip> {
         final DshClient? c = widget.client;
         if (c != null) {
           final ({Map<String, dynamic> attachment, List<int> bytes})? got =
-              await c.loadAttachment(id);
+              await c.loadAttachment(_ref);
           bytes = got?.bytes;
         }
       }
     } catch (_) {
       bytes = null;
-    } finally {
-      _attachmentThumbInflight.remove(id);
     }
     _attachmentThumbCache[id] =
         (bytes == null || bytes.isEmpty) ? null : Uint8List.fromList(bytes);

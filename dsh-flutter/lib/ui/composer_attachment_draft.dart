@@ -12,6 +12,7 @@ import 'dart:typed_data';
 import '../dsh/attachment_picker.dart';
 import '../dsh/client.dart';
 import '../dsh/composer_attachments.dart';
+import 'chat_row.dart' show seedAttachmentThumb;
 
 /// 一条待发送附件：选择结果 + 上传进度 + 上传回执。
 class PendingAttachment {
@@ -198,6 +199,12 @@ Future<void> uploadPending(
     if (result.ok) {
       item.ref = result.ref;
       item.status = ComposerUploadStatus.ready;
+      // 上传时已经读过原图字节：登记给聊天行，发送后的缩略图/点开直接命中，
+      // 不必等 session/attachment 再取一次（旧会话仍走完整引用取字节）。
+      final Uint8List? preview = item.preview;
+      if (item.kind == ComposerAttachmentKind.image && preview != null) {
+        seedAttachmentThumb(result.attachmentId, preview);
+      }
     } else {
       item.error = result.error;
       item.status = ComposerUploadStatus.error;
