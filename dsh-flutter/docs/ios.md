@@ -16,12 +16,11 @@
 
 ## 在 macOS / Xcode 上构建
 
-要求：macOS、Xcode（含 Command Line Tools）、CocoaPods、Flutter 3.50.1 / Dart 3.14.0。
+要求：macOS、Xcode（含 Command Line Tools）、Flutter 3.50.1 / Dart 3.14.0。本项目走 Flutter 3.50 的 Swift Package Manager（SPM），**不要添加 `ios/Podfile` 或运行 `pod install`**。
 
 ```bash
 cd dsh-flutter
 flutter pub get
-cd ios && pod install && cd ..
 
 # iOS Simulator（Mac 本机 host；127.0.0.1 可直接到达 Mac）
 flutter run \
@@ -31,7 +30,7 @@ flutter run \
 ```
 
 - 真机：`DSH_BASE_URL` 改成手机可达的电脑 LAN 地址（不要用 127.0.0.1），`DSH_TOKEN` 用电脑端实际 ticket；首次直连局域网会弹“本地网络”权限，须允许。
-- 真机还须在 Xcode 里为 Runner 设置 Signing Team（`open ios/Runner.xcworkspace`）；模拟器不需要签名。`pod install` 后要打开 `Runner.xcworkspace`，不是 `.xcodeproj`。
+- 真机还须在 Xcode 里为 Runner 设置 Signing Team（`open ios/Runner.xcworkspace`）；模拟器不需要签名。Flutter 3.50 用 SwiftPM 自动接入插件，不需要 `pod install`。
 - iOS 上 `DSH_REMOTE=1` 可省略（代码会强制远程）；显式写上便于和 Android 共用一条命令。
 - `Info.plist` 已加 `NSLocalNetworkUsageDescription` 与 ATS 本地网络/`localhost` HTTP 例外；公网远程应使用系统信任的 HTTPS。
 
@@ -78,7 +77,7 @@ flutter run \
 
 `.github/workflows/ios-ci.yml` 在推送到 `feat/ios-adaptation` 或手动 `workflow_dispatch` 时运行，使用 `macos-15` + Xcode + Flutter 3.50.1：
 
-1. `flutter pub get` → `pod install`；
+1. `flutter pub get`（Swift Package Manager，无 Podfile / CocoaPods 步骤）；
 2. `flutter analyze --no-pub --no-fatal-infos` 与 `boot_mode` / `model_setup` 20 条单测；
 3. `flutter build ios --simulator --debug --no-pub`（用占位的 `DSH_BASE_URL`/`DSH_TOKEN`，不连接真实 host）；
 4. 选择一个可用 iPhone Simulator：boot → install `build/ios/iphonesimulator/Runner.app` → launch → 截图到 `build/ios-simulator-launch.png`，并上传 `ios-simulator-launch` artifact。
@@ -88,7 +87,7 @@ CI 结果以 GitHub Actions 运行日志为准；首次运行的目的就是取�
 ## 仍需在 macOS 补做的事
 
 
-1. `flutter pub get` → `pod install` → `xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -sdk iphonesimulator build`（或 Xcode 直接运行）。
+1. `flutter pub get` → 用 Xcode 打开 `ios/Runner.xcworkspace` 构建/运行，或 `flutter build ios --simulator --debug`。Flutter 3.50 的 SwiftPM 会自动生成插件包（`FlutterGeneratedPluginSwiftPackage`）；不要再添加 Podfile。
 2. 修可能出现的 Swift 编译/链接错误并验证三个通道：选图片、选视频、选文件；权限快照；路径/`grantFiles` 早退。
 3. 在 iOS Simulator 或真机验证连接 host → 会话列表 → 发送图片 → 缩略图 → 点开 lightbox；验证返回键/关闭、本地网络权限弹窗、文件共享。
 4. 签真机需要 Apple Developer Team / 描述文件；如要上架/分发另需图标、隐私清单等，此分支未做。

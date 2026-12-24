@@ -39,15 +39,10 @@ jobs:
         run: |
           flutter --version
           xcodebuild -version
-          pod --version
 
       - name: Flutter dependencies
         working-directory: dsh-flutter
         run: flutter pub get
-
-      - name: CocoaPods install
-        working-directory: dsh-flutter/ios
-        run: pod install
 
       - name: Dart analyze and boot tests
         working-directory: dsh-flutter
