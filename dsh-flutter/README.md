@@ -1,5 +1,7 @@
 # DSH Android 客户端（Flutter 版）
 
+> iOS 远程客户端适配见 [docs/ios.md](docs/ios.md)：iOS 强制远程内核（无内置 C++ 内核/pwsh/CPython），需在 macOS/Xcode 上实编与真机验证。
+
 日期：2026-11-20    Flutter 3.50.1 / Dart 3.14.0 / Impeller (OpenGLES)
 
 ## 结论
@@ -300,6 +302,8 @@ adb shell am start -n com.deepseek.dsh_flutter/.MainActivity
 ```
 
 `--dart-define` 也可传 `DSH_BASE_URL` 覆盖默认地址。
+
+iOS 构建/运行见 [docs/ios.md](docs/ios.md)。
 
 ## 实测数据
 

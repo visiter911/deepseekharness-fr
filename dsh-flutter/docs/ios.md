@@ -1,0 +1,82 @@
+# iOS 适配（远程客户端）
+
+日期：2026-12-25。分支：`feat/ios-adaptation`（基于含 Android 图片预览修复的 `bf7b919`）。
+
+## 状态
+
+`dsh-flutter/ios/` 已生成 Flutter iOS Runner 工程（`flutter create --platforms=ios --org com.deepseek --project-name dsh_flutter .`），补齐了 iOS 的 Swift/配置文件。
+**已做 Windows 上可做的验证（Dart analyze / 单测 / Swift 静态检查），尚未在 macOS/Xcode 上编译，也未在 iPhone 或 iOS Simulator 实跑。** 首次在 macOS 上构建若有 Swift 编译报错，应先按 Xcode 报错修。
+
+## 首版范围：远程客户端
+
+- iOS 一律走远程内核（即使给了 `DSH_REMOTE=0` 也降级为远程）：没有内置 C++ `libdsh_core`、内置 PowerShell 7、内置 CPython 资产；不应执行 Android 的 `PwshInstaller` / `PythonInstaller` / `DshKernel.create`。
+- 仍是同一套 Flutter UI/DshClient：会话、聊天、Markdown、图片预览、工具与设置均复用。
+- 连接参数是**构建期** `--dart-define`；当前没有 `DSH_BASE_URL`/`DSH_TOKEN` 的运行时设置页。缺失/非法时启动页显示“无法启动远程模式”的说明（不再静默停在正在连接）。
+- iOS 15.0+；Bundle id 为 `com.deepseek.dshFlutter`；主屏显示名 `DSH`（与 Android `android:label="DSH"` 对齐）。
+
+## 在 macOS / Xcode 上构建
+
+要求：macOS、Xcode（含 Command Line Tools）、CocoaPods、Flutter 3.50.1 / Dart 3.14.0。
+
+```bash
+cd dsh-flutter
+flutter pub get
+cd ios && pod install && cd ..
+
+# iOS Simulator（Mac 本机 host；127.0.0.1 可直接到达 Mac）
+flutter run \
+  --dart-define=DSH_REMOTE=1 \
+  --dart-define=DSH_BASE_URL=http://127.0.0.1:18099 \
+  --dart-define=DSH_TOKEN=<ticket>
+```
+
+- 真机：`DSH_BASE_URL` 改成手机可达的电脑 LAN 地址（不要用 127.0.0.1），`DSH_TOKEN` 用电脑端实际 ticket；首次直连局域网会弹“本地网络”权限，须允许。
+- 真机还须在 Xcode 里为 Runner 设置 Signing Team（`open ios/Runner.xcworkspace`）；模拟器不需要签名。`pod install` 后要打开 `Runner.xcworkspace`，不是 `.xcodeproj`。
+- iOS 上 `DSH_REMOTE=1` 可省略（代码会强制远程）；显式写上便于和 Android 共用一条命令。
+- `Info.plist` 已加 `NSLocalNetworkUsageDescription` 与 ATS 本地网络/`localhost` HTTP 例外；公网远程应使用系统信任的 HTTPS。
+
+## 原生层（Swift）
+
+`ios/Runner/DshNativeBridge.swift`（经 `AppDelegate` 在 `didInitializeImplicitFlutterEngine` 注册）提供与 Android 同名的三个 `FlutterMethodChannel`：
+
+| 通道 | 方法 | iOS 行为 |
+|---|---|---|
+| `dsh/paths` | `appSupportDir` | `~/Library/Application Support/dsh`（持久，确保存在） |
+| | `externalFilesDir` | `~/Documents/dsh`（Info.plist 开了 Files 可见） |
+| | `sharedStorageRoot` | `nil`（iOS 没有 host 可用的共享根；Dart 的全访问入口会给出提示） |
+| | `sslDebug` | 同形字符串（iOS 用 Security.framework，无自管 CA 库） |
+| | `hasAllFilesAccess` | `true`（沙盒语义；远端访问权限仍由 host 决定） |
+| `dsh/files` | `pickImages` | PHPicker：图片+视频多选；图片按 Android 同口径压成 JPEG（≤1568px / 300KB 目标），视频原样落盘；返回 `List<Map>`（`uri,name,size,mimeType,path`） |
+| | `pickFiles` | UIDocumentPicker 多选，复制到 `Application Support/dsh/picked` |
+| | `grantFiles` | Swift 有实现，但 iOS 的 Dart 入口已早退禁用（见下） |
+| `dsh/permissions` | `openAllFilesAccessSettings` | 打开本 App 系统设置，不抛 |
+| | `getPermissionStatus` / `requestPermissions` | 返回 `{granted, results}`；覆盖 camera / microphone / photos / notifications |
+
+`Info.plist` 另含：相机、麦克风、相册（读/写）用途说明；`UIFileSharingEnabled` 与 `LSSupportsOpeningDocumentsInPlace`；本地网络用途说明；ATS `NSAllowsLocalNetworking` + `localhost` 例外。未使用 Bonjour（不声明 `NSBonjourServices`）。
+
+## iOS 上明确关闭/降级的 Android-only 功能
+
+- **授权文件给 Agent**：iOS 远程模式下工作区根是电脑 host 的路径，iOS 沙盒写不到，Swift 的 SAF 语义不成立；Dart 在 `_grantFilesToAgent()` 入口早退，提示改用“选择文件”随消息上传，不调用 `grantFiles`。
+- **全访问（不限工作区）**：iOS 的 `sharedStorageRoot` 返回 nil，Dart 会提示“当前平台没有可用的共享存储根”，不会把设备路径发给 host。
+- **内置内核 / pwsh / CPython**：未移植到 iOS，iOS 只能远程连接电脑上的 DSH host。
+
+## 宿主导入兼容（0.4 远程 host）
+
+旧 Flutter 引导只认 `llm.base_url` / `models.providers`；当前 0.4 host 的 `settings/describe` 改为 `llm-pi-ai`、`llm-deepseek`（含 camelCase `baseURL`）、`agent-default-model`。`lib/dsh/model_setup.dart` 已做兼容检测：识别到已有 provider/models/default 时不再误弹引导页（否则 0.4 host 的 `settings/update llm` 会被拒）。**只做检测，未重做 0.4 host 的“首次模型配置”引导**；没配置过的 0.4 host 应先在电脑端配置好模型。
+
+## 本次已验证 / 未验证
+
+| 项目 | 结果 |
+|---|---|
+| `flutter analyze --no-pub --no-fatal-infos` | 退出 0；35 条均为既有 info，无 error / warning |
+| `flutter test test/dsh/boot_mode_test.dart test/dsh/model_setup_test.dart` | 20 条通过 |
+| 全量 Flutter 测试 | 2765 通过、1 失败；唯一失败仍是 `test/css/cascade_test.dart` 的 `setUpAll` 找不到外部参考仓库 `../deepseek-harness/.../SettingsRoot.module.css`（与本次改动无关） |
+| Swift 静态检查（无 Xcode） | 成员重复扫描 0、括号平衡、两个 delegate extension 在类外顶层；Info.plist XML 合法；pbxproj 的 Swift fileRef/build file/Sources/group 4 处引用齐全 |
+| Xcode 编译 / iOS Simulator / 真机 | **未验证**（Windows 没有 Xcode；需在 macOS 上补） |
+
+## 仍需在 macOS 补做的事
+
+1. `flutter pub get` → `pod install` → `xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -sdk iphonesimulator build`（或 Xcode 直接运行）。
+2. 修可能出现的 Swift 编译/链接错误并验证三个通道：选图片、选视频、选文件；权限快照；路径/`grantFiles` 早退。
+3. 在 iOS Simulator 或真机验证连接 host → 会话列表 → 发送图片 → 缩略图 → 点开 lightbox；验证返回键/关闭、本地网络权限弹窗、文件共享。
+4. 签真机需要 Apple Developer Team / 描述文件；如要上架/分发另需图标、隐私清单等，此分支未做。

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -10,6 +11,7 @@ import '../dsh/composer_hint.dart'
     show ComposerClaim, composerPlaceholder, ghostHintFor;
 import '../dsh/composer_quote.dart' show QuoteInsertion, quoteInsertText;
 import '../dsh/icons.dart';
+import '../dsh/model_setup.dart';
 import '../dsh/models.dart';
 import '../dsh/reference_item.dart';
 import '../dsh/session_info.dart';
@@ -315,6 +317,21 @@ class _ChatPageState extends State<ChatPage> {
   /// 与「选择文件」不同：这条**不上传**、不进待发附件，只把副本交给 agent
   /// （read/glob/grep 用提示里的相对路径读）。取消静默；部分失败按条给回执。
   Future<void> _grantFilesToAgent() async {
+    // iOS 远程模式**不能**走这条：
+    //   * 工作区根是 host（电脑）上的路径，iOS 沙盒写不到；
+    //   * `grantFiles` 的 Swift 侧按 SAF 语义复制到本地路径，iOS 上必然失败/误导；
+    //   * Dart 侧也无法知道 host 文件系统的可写位置。
+    // 所以在这里早退，给一句可执行的替代方案（随消息上传），不调 `_picker.grantFiles`。
+    // 刻意不隐藏菜单项：隐藏会让用户以为功能「消失」，说明原因更有用。
+    if (Platform.isIOS) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('iOS 远程模式暂不支持「授权文件给 Agent」，请用「选择文件」随消息上传'),
+        ),
+      );
+      return;
+    }
     final String root = _client.currentWorkspacePath ?? '';
     if (root.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -592,23 +609,19 @@ class _ChatPageState extends State<ChatPage> {
     }
   }
 
-  /// `llm.base_url` 与 `models.providers` 都为空时，需要引导配置。
+  /// 是否需要引导配置模型。
+  ///
+  /// 判定在 `dsh/model_setup.dart`（纯函数）：同时认旧版 `llm`/`models` 与当前
+  /// host 的 `llm-pi-ai`/`llm-deepseek`/`agent-default-model`，避免已配好的远程
+  /// 内核仍被弹引导页（引导页的 settings/update 会被 host 拒绝）。
   Future<bool> _needsModelSetup() async {
     try {
       final v = await _client.rpc('settings/describe', const {});
-      for (final item in (v['namespaces'] as List? ?? const [])) {
-        final ns = asMap(item);
-        final id = ns['ns'];
-        if (id == 'llm') {
-          final base = asMap(ns['value'])['base_url'];
-          if (base is String && base.isNotEmpty) return false;
-        }
-        if (id == 'models') {
-          final providers = asMap(ns['value'])['providers'];
-          if (providers is List && providers.isNotEmpty) return false;
-        }
+      final status = checkModelSetup(v);
+      if (status.configured) {
+        debugPrint('[model] 已配置（${status.source}），跳过引导页');
       }
-      return true;
+      return !status.configured;
     } catch (_) {
       // 读不到设置时不要拦住用户——可能只是暂时失败。
       return false;
@@ -2302,17 +2315,31 @@ class _ChatPageState extends State<ChatPage> {
         ),
       );
       // 直接打开本 App 的权限页，省得用户自己找。
-      try {
-        const MethodChannel('dsh/permissions')
-            .invokeMethod('openAllFilesAccessSettings');
-      } catch (_) {
-        // 打开失败不影响提示。
+      // iOS 上没有对应的系统设置（Swift 侧没有 openAllFilesAccessSettings），
+      // 调用会抛 MissingPluginException，所以先判平台再调。
+      if (!Platform.isIOS) {
+        try {
+          await const MethodChannel('dsh/permissions')
+              .invokeMethod<Object?>('openAllFilesAccessSettings');
+        } catch (_) {
+          // 打开失败不影响提示。
+        }
       }
       return;
     }
     final shared = await DshPaths.sharedStorageRoot();
-    final target = (shared != null && shared.isNotEmpty) ? shared : '/storage/emulated/0';
-    final err = await _client.ensureWorkspace(target);
+    // 不能硬编码 /storage/emulated/0：iOS 没有这个路径，且 sharedStorageRoot 返回 null；
+    // 拿它去 ensureWorkspace 会变成一次必然失败的工作区切换。
+    if (shared == null || shared.isEmpty) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('当前平台没有可用的共享存储根，无法切换到全访问工作区'),
+        ),
+      );
+      return;
+    }
+    final err = await _client.ensureWorkspace(shared);
     if (!mounted) return;
     if (err != null) {
       ScaffoldMessenger.of(context).showSnackBar(

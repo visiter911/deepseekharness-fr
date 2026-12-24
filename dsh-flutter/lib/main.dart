@@ -1,6 +1,8 @@
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/scheduler.dart';
 
+import 'dsh/boot_mode.dart';
 import 'dsh/native_kernel.dart';
 import 'dsh/paths.dart';
 import 'dsh/python_install.dart';
@@ -37,7 +39,6 @@ const bool _frameProbe = _frameProbeFlag == '1' || _frameProbeFlag == 'true';
 /// 默认开启：C++ 内核在本进程里 Listen 127.0.0.1，Dart 直连回环。
 /// 传 `--dart-define=DSH_REMOTE=1` 可以切回「连远程内核」模式（调试用）。
 const String _remoteFlag = String.fromEnvironment('DSH_REMOTE');
-const bool _useRemoteKernel = _remoteFlag == '1' || _remoteFlag == 'true';
 
 /// 内置内核的模型网关**不设默认值**。
 ///
@@ -65,7 +66,14 @@ void main() async {
   String baseUrl = _envBaseUrl.isEmpty ? _defaultBaseUrl : _envBaseUrl;
   String token = _envToken;
 
-  if (!_useRemoteKernel) {
+  // iOS 上没有内置 C++ 内核与 pwsh/python 资产：强制远程模式（见 boot_mode.dart）。
+  final BootMode mode = resolveBootMode(
+    flag: _remoteFlag,
+    isIOS: defaultTargetPlatform == TargetPlatform.iOS,
+  );
+  debugPrint('[boot] ${mode.reason} (remote=${mode.useRemoteKernel})');
+
+  if (!mode.useRemoteKernel) {
     // 内核数据放内部私有目录（卸载才删）；默认工作区放外部私有目录
     // （/sdcard/Android/data/<pkg>/files/dsh/workspace，文件管理器可见、
     // 免运行时权限）。外部存储不可用时回落到内部目录。
@@ -102,6 +110,17 @@ void main() async {
     } else {
       debugPrint('[kernel] native kernel unavailable, falling back to remote');
     }
+  }
+
+  // 远程模式必须显式给地址与令牌：空 baseUrl 会让 DshClient 在第一次请求时抛出
+  // SocketException，界面停在「正在连接」且没有任何提示。这里提前拦下并显示说明页。
+  final String? endpointProblem = mode.useRemoteKernel
+      ? validateRemoteEndpoint(baseUrl: baseUrl, token: token)
+      : null;
+  if (endpointProblem != null) {
+    debugPrint('[boot] $endpointProblem');
+    runApp(DshApp(baseUrl: baseUrl, token: token, startupError: endpointProblem));
+    return;
   }
 
   runApp(DshApp(baseUrl: baseUrl, token: token));
@@ -188,10 +207,18 @@ final ValueNotifier<ThemeMode> dshThemeMode =
     ValueNotifier<ThemeMode>(ThemeMode.system);
 
 class DshApp extends StatelessWidget {
-  const DshApp({super.key, required this.baseUrl, required this.token});
+  const DshApp({
+    super.key,
+    required this.baseUrl,
+    required this.token,
+    this.startupError,
+  });
 
   final String baseUrl;
   final String token;
+
+  /// 非空 = 启动配置有问题（例如远程模式缺 baseUrl/token）：显示说明页而不是建客户端。
+  final String? startupError;
 
   @override
   Widget build(BuildContext context) {
@@ -204,9 +231,47 @@ class DshApp extends StatelessWidget {
           theme: buildDshTheme(Brightness.light),
           darkTheme: buildDshTheme(Brightness.dark),
           themeMode: mode,
-          home: ChatPage(baseUrl: baseUrl, token: token),
+          home: startupError == null
+              ? ChatPage(baseUrl: baseUrl, token: token)
+              : _StartupErrorPage(message: startupError!),
         );
       },
+    );
+  }
+}
+
+/// 启动配置错误页（纯展示，不建网络客户端）。
+///
+/// 不用对话框：启动阶段还没有 Navigator，关掉对话框后 App 就是空壳。
+class _StartupErrorPage extends StatelessWidget {
+  const _StartupErrorPage({required this.message});
+
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    final ThemeData theme = Theme.of(context);
+    return Scaffold(
+      body: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Text('无法启动远程模式', style: theme.textTheme.titleLarge),
+              const SizedBox(height: 12),
+              SelectableText(message, style: theme.textTheme.bodyMedium),
+              const SizedBox(height: 12),
+              Text(
+                '示例：flutter run --dart-define=DSH_BASE_URL=http://<电脑IP>:<端口> --dart-define=DSH_TOKEN=<ticket>',
+                style: theme.textTheme.bodySmall,
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
