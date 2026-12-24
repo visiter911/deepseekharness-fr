@@ -480,7 +480,7 @@ extension DshNativeBridge: PHPickerViewControllerDelegate {
       // 建议文件名：优先 PHPicker 的 suggestedName（真名），临时文件名是 UUID 无意义。
       let suggested = provider.itemProvider.suggestedName
       let fallbackName = wantsImage ? "image.jpg" : "video.mov"
-      provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { [weak self] url, _ in
+      provider.itemProvider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { [weak self] url, _ in
         defer { group.leave() }
         guard let self, let url, let data = try? Data(contentsOf: url) else { return }
         lock.lock(); defer { lock.unlock() }
