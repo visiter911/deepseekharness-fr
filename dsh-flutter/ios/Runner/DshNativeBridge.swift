@@ -1,5 +1,7 @@
 import AVFoundation
+import Dispatch
 import Flutter
+import Foundation
 import Photos
 import UIKit
 import UniformTypeIdentifiers
@@ -47,15 +49,27 @@ final class DshNativeBridge: NSObject {
     self.registrar = registrar
     let paths = FlutterMethodChannel(name: "dsh/paths", binaryMessenger: registrar.messenger())
     paths.setMethodCallHandler { [weak self] call, result in
-      self?.handlePaths(call, result) ?? result(FlutterMethodNotImplemented)
+      guard let self = self else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      self.handlePaths(call, result)
     }
     let files = FlutterMethodChannel(name: "dsh/files", binaryMessenger: registrar.messenger())
     files.setMethodCallHandler { [weak self] call, result in
-      self?.handleFiles(call, result) ?? result(FlutterMethodNotImplemented)
+      guard let self = self else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      self.handleFiles(call, result)
     }
     let permissions = FlutterMethodChannel(name: "dsh/permissions", binaryMessenger: registrar.messenger())
     permissions.setMethodCallHandler { [weak self] call, result in
-      self?.handlePermissions(call, result) ?? result(FlutterMethodNotImplemented)
+      guard let self = self else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      self.handlePermissions(call, result)
     }
   }
 
@@ -354,7 +368,7 @@ final class DshNativeBridge: NSObject {
   /// 只留纯文件名，防路径穿越：`..`、`.`、空名、带分隔符的名字一律收敛到安全值。
   private func sanitize(_ name: String) -> String {
     let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-    let nonEmpty = trimmed.isEmpty ? "file" : trimmed as String
+    let nonEmpty = trimmed.isEmpty ? "file" : trimmed
     let base = (nonEmpty as NSString).lastPathComponent
     // lastPathComponent 对 ".." / "." 会原样返回，必须再挡一次。
     if base == "." || base == ".." || base.isEmpty { return "file" }
