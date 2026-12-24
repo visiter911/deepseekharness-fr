@@ -71,7 +71,8 @@ flutter run \
 | `flutter test test/dsh/boot_mode_test.dart test/dsh/model_setup_test.dart` | 20 条通过 |
 | 全量 Flutter 测试 | 2765 通过、1 失败；唯一失败仍是 `test/css/cascade_test.dart` 的 `setUpAll` 找不到外部参考仓库 `../deepseek-harness/.../SettingsRoot.module.css`（与本次改动无关） |
 | Swift 静态检查（无 Xcode） | 成员重复扫描 0、括号平衡、两个 delegate extension 在类外顶层；Info.plist XML 合法；pbxproj 的 Swift fileRef/build file/Sources/group 4 处引用齐全 |
-| Xcode 编译 / iOS Simulator / 真机 | **未验证**（Windows 没有 Xcode；需在 macOS 上补） |
+| Xcode 编译 / iOS Simulator 启动 | **已验证**：GitHub Actions run `51663966801`（commit `0e3e799`，`macos-15` + Xcode + Flutter 3.50.1）`flutter build ios --simulator --debug` 通过，并在 iPhone Simulator boot/install/launch 成功；启动截图作为 `ios-simulator-launch` artifact 上传。 |
+| 真机 / 真实 host 端到端 | **未验证**：CI 使用占位 `DSH_BASE_URL`（无 host），首屏显示“会话不可用”属预期；文件选择/权限通道、真实连接和图片发送未在该 CI 覆盖。 |
 
 ## GitHub Actions macOS CI（本次新增）
 
@@ -82,12 +83,11 @@ flutter run \
 3. `flutter build ios --simulator --debug --no-pub`（用占位的 `DSH_BASE_URL`/`DSH_TOKEN`，不连接真实 host）；
 4. 选择一个可用 iPhone Simulator：boot → install `build/ios/iphonesimulator/Runner.app` → launch → 截图到 `build/ios-simulator-launch.png`，并上传 `ios-simulator-launch` artifact。
 
-CI 结果以 GitHub Actions 运行日志为准；首次运行的目的就是取得实际 Swift/Xcode 编译结果。CI 不需要 Apple 证书（仅 simulator 构建与启动），不能替代真机签名 / TestFlight。
+2026-12-25 的 Actions run `51663966801` 在 `macos-15` + Xcode + Flutter 3.50.1 上全部步骤通过（8m43s；含 SwiftPM 编译、模拟器启动与截图上传）。这证明了 iOS 工程/Swift 编译和 App 启动；因 CI 无 host，启动后的首屏显示“会话不可用”，不代表远程连通已验证。CI 不需要 Apple 证书（仅 simulator），不能替代真机签名 / TestFlight。
 
-## 仍需在 macOS 补做的事
+## 仍需补做的运行验证
 
 
-1. `flutter pub get` → 用 Xcode 打开 `ios/Runner.xcworkspace` 构建/运行，或 `flutter build ios --simulator --debug`。Flutter 3.50 的 SwiftPM 会自动生成插件包（`FlutterGeneratedPluginSwiftPackage`）；不要再添加 Podfile。
-2. 修可能出现的 Swift 编译/链接错误并验证三个通道：选图片、选视频、选文件；权限快照；路径/`grantFiles` 早退。
-3. 在 iOS Simulator 或真机验证连接 host → 会话列表 → 发送图片 → 缩略图 → 点开 lightbox；验证返回键/关闭、本地网络权限弹窗、文件共享。
-4. 签真机需要 Apple Developer Team / 描述文件；如要上架/分发另需图标、隐私清单等，此分支未做。
+1. CI 已通过 simulator 构建与启动；下一步需在 iOS Simulator 或真机用**真实 `DSH_BASE_URL`/`DSH_TOKEN`** 连接 host，验证会话列表、发消息与图片上传/缩略图/点开原图。
+2. 验证三个 Swift 通道的真实交互：PHPicker 选图片/视频（含>512MiB 跳过路径）、UIDocumentPicker 选文件、权限快照与提示、`grantFiles`/全访问的 iOS 早退、本地网络权限弹窗和文件共享。
+3. 签真机需要 Apple Developer Team / 描述文件；如要上架/分发另需图标、隐私清单等，此分支未做。
