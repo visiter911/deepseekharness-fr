@@ -26,6 +26,9 @@ add_executable(dsh_tests
   pwsh_result_tests.cc
   # 1.9.31：宿主死后是否重跑同一条脚本（纯策略，pwsh_retry_policy.h）。
   pwsh_retry_policy_tests.cc
+  # 1.9.40 rc2：pwsh 输出上限对齐 shell（64,000 B 尾部 + 64 MiB spill + 短输出不建文件）。
+  # 纯逻辑（pwsh_output_spill.h），MSVC 上可跑。
+  pwsh_output_spill_tests.cc
   # 1.9.32：前台命令取消（shell Run 的取消探针；POSIX 分支）。
   cancel_probe_tests.cc
   # 1.9.32：强杀后缺失 tool 结果的补齐（会话必须还能打开/继续）。

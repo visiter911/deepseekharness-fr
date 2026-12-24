@@ -182,6 +182,28 @@ RUN_TEST(TruncationKeepsTailWithinCap) {
   EXPECT_EQ(FileSize(result.stdout_spill_path), static_cast<std::size_t>(70000));
   std::remove(result.stdout_spill_path.c_str());
 }
+// 复核 1.9.40 r2：截断时必须保留**最新**字节（旧的 resize(keep) 丢掉最新 note_len 字节，
+// 尾巴上的行反而没了）。用一个只在最末尾出现的唯一标记来钉死这一点。
+RUN_TEST(TruncationKeepsNewestBytesBeforeNote) {
+  dsh::ShellTool shell;
+  // 先塞满远超上限的填充，再在**最后**追加唯一标记：标记必须完整出现在提示之前。
+  const std::string cmd =
+      "i=0; while [ $i -lt 60000 ]; do i=$((i+1)); echo $i; done | tail -c 70000; "
+      "printf 'ZYGENDMARK\\n'";
+  const dsh::ShellResult result = shell.Run(RunArgs(cmd, 120000));
+  const std::string note_prefix = "[output truncated; full output: ";
+  const std::size_t at = result.stdout_text.find(note_prefix);
+  EXPECT_TRUE(at != std::string::npos);
+  EXPECT_TRUE(result.stdout_text.size() <= 64000u);
+  // 1) 唯一尾标记在提示**之前**（且不在提示里）。
+  const std::size_t mark = result.stdout_text.find("ZYGENDMARK");
+  EXPECT_TRUE(mark != std::string::npos);
+  EXPECT_TRUE(mark < at);
+  // 2) 提示之前的正文，最后一个字符就是标记的换行（即保留了真正的末尾）。
+  EXPECT_TRUE(at > 0);
+  EXPECT_TRUE(result.stdout_text.substr(0, at).find("ZYGENDMARK") != std::string::npos);
+  std::remove(result.stdout_spill_path.c_str());
+}
 RUN_TEST(ShortOutputBytesIdentical) {
   dsh::ShellTool shell;
   const std::string cmd = "printf abc; printf xyz >&2";

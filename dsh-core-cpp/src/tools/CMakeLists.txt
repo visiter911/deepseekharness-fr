@@ -5,6 +5,9 @@ add_library(dsh_tools STATIC
   # + hostfxr_main_startupinfo）。桌面构建也编进来（只有一片空壳，见 .cc
   # 里的 #ifdef），这样 engine.cc 不用按平台分叉。
   pwsh_hosted.cc
+  # pwsh 输出的截断/落盘纯逻辑（与 shell 的 64,000 B + 64 MiB spill 同口径）。
+  # 与 pwsh_hosted.cc 分开：这一段任何平台（含 MSVC）都能编、能单测。
+  pwsh_output_spill.cc
   # 原生生图工具：桌面插件 dsh-image-gen 的等价实现（手机插件宿主没有 tools 服务，
   # 也不支持 async handler，所以生图必须在内核里做）。
   image_gen.cc

@@ -65,6 +65,12 @@ struct PwshResult {
   bool cancelled = false;
   /// 启动层面（找库、dlopen、hostfxr 初始化）的失败原因；kOk 表示命令确实执行了。
   Status status;
+  /// 输出被截断时写出的完整输出文件（与 ShellResult 同名字段、同语义）。
+  /// 文本里已经带了 `[output truncated; full output: <path>]` 形状的提示；
+  /// 没有截断或落盘不可用时为空。
+  std::string stdout_spill_path;
+  /// stderr 侧的同类落盘文件。
+  std::string stderr_spill_path;
 };
 
 /// 可用性探测结果。
@@ -123,6 +129,10 @@ class PwshHosted final {
 
   /// 便捷：从工具参数 {command, cwd?, timeout_ms?} 取字段并调用 Run。
   PwshResult RunArgs(const Json& args);
+
+  /// 完整输出的落盘目录（与 shell 同口径：显式 > <DSH_HOME>/pwsh-spill > $TMPDIR/pwsh-spill）。
+  /// 桌面/Windows 上不落盘（路径仍解析，但提示写 (unavailable)）。
+  static std::string SpillDir();
 
   /// 安装目录（诊断用）。
   const std::filesystem::path& install_dir() const noexcept { return install_dir_; }

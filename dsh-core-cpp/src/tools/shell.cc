@@ -680,7 +680,10 @@ void ApplyTruncationNote(std::string* text, const std::string& spill_path) {
       spill_path.empty() ? std::string("(unavailable)") : spill_path);
   const std::size_t note_len = note.size();
   const std::size_t keep = kOutputCap > note_len ? kOutputCap - note_len : 0;
-  if (text->size() > keep) text->resize(keep);
+  // 只保留**最新**的 keep 字节：从头部 erase 到只剩末尾。
+  // 早先用 resize(keep) 会把窗口里较旧的**前半段**留下、丢掉最新的 note_len 个字节 ——
+  // 与本函数「丢最旧、保留尾部」的契约正好相反（复核 1.9.40 r2）。
+  if (text->size() > keep) text->erase(0, text->size() - keep);
   text->append(note);
 }
 /// 把子进程拖进它自己的进程组（父、子两边都要调一次，谁先谁赢）。

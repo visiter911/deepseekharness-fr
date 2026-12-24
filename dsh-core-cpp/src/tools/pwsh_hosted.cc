@@ -30,6 +30,8 @@
 #if defined(__has_include)
 #if __has_include("dsh/tools/pwsh_hosted.h")
 #include "dsh/tools/pwsh_hosted.h"
+
+#include "dsh/tools/pwsh_output_spill.h"
 #include "dsh/tools/pwsh_retry_policy.h"
 #else
 #include "include/dsh/tools/pwsh_hosted.h"
@@ -83,8 +85,8 @@ namespace {
 // 与 shell 工具相同的口径：缺省 120 s，上限 600 s。
 constexpr std::int64_t kDefaultTimeoutMs = 120000;
 constexpr std::int64_t kMaxTimeoutMs = 600000;
-// 输出上限 1 MiB（与 shell 工具的 kOutputCap 一致）。
-constexpr std::size_t kOutputCap = 1024u * 1024u;
+// 输出上限与 shell 工具对齐：每根流 64,000 B，保留尾部（见 pwsh_output_spill.h）。
+constexpr std::size_t kOutputCap = kPwshOutputCap;
 // 响应轮询粒度：5 ms。够快（用户感知不到）又不把 CPU 打满；Android 上
 // FileSystemWatcher/inotify 有限制且不稳，所以一律轮询（见 README 第 10 节）。
 constexpr std::int64_t kPollIntervalUs = 5 * 1000;
@@ -288,15 +290,15 @@ std::string ReadFile(const std::string& path) {
   return os.str();
 }
 
-/// 截断到 1 MiB（保留**尾部**，与 shell 工具一致：报错通常在最后）。
-std::string CapTail(std::string text) {
-  if (text.size() <= kOutputCap) return text;
-  const std::size_t excess = text.size() - kOutputCap;
-  text.erase(0, excess);
-  text = "[pwsh: output truncated, dropped first " + std::to_string(excess) +
-         " bytes]\n" + text;
-  if (text.size() > kOutputCap) text.resize(kOutputCap);
-  return text;
+/// 收口一根流：超过 64,000 B 保留尾部、补提示，并把**完整输出**落盘（spill）。
+/// 短输出原样返回且不建文件（与 shell 工具同一口径，见 pwsh_output_spill.h）。
+/// @param text  托管宿主一次性给的完整输出。
+/// @param stem  文件名前缀（区分 stdout/stderr）。
+/// @param out   写回落盘路径（空 = 没落盘）。
+std::string CapTail(std::string text, const std::string& stem, std::string* out_spill_path) {
+  const PwshSpillOutcome outcome = CollapsePwshOutput(text, PwshHosted::SpillDir(), stem);
+  if (out_spill_path != nullptr) *out_spill_path = outcome.spill_path;
+  return outcome.text;
 }
 
 /// 原子写文件：先写 <path>.tmp 再 rename。
@@ -902,14 +904,23 @@ PwshResult PwshHosted::Run(const std::string& script, std::int64_t timeout_ms,
 
   out.exit_code = JsonIntField(response, "exitCode", -1);
   // 走到这里说明第一条尝试就拿到了响应（不再有「崩溃后自动重启」的路径）。
-  out.stdout_text = CapTail(JsonStringField(response, "stdout"));
-  out.stderr_text += CapTail(JsonStringField(response, "stderr"));
+  // 两根流各自收口：截断时把**完整输出**落盘，路径回写进 PwshResult（与 ShellResult 同名）。
+  const std::string stem_suffix = std::to_string(static_cast<long>(::getpid()));
+  out.stdout_text = CapTail(JsonStringField(response, "stdout"),
+                            "pwsh-" + stem_suffix + "-stdout", &out.stdout_spill_path);
+  out.stderr_text += CapTail(JsonStringField(response, "stderr"),
+                             "pwsh-" + stem_suffix + "-stderr", &out.stderr_spill_path);
   const std::string hostError = JsonStringField(response, "error");
   if (!hostError.empty()) {
     if (!out.stderr_text.empty() && out.stderr_text.back() != '\n') out.stderr_text.push_back('\n');
     out.stderr_text += hostError;
   }
   return out;
+}
+
+std::string PwshHosted::SpillDir() {
+  // 与 shell 同口径：显式 > <DSH_HOME>/pwsh-spill > $TMPDIR/pwsh-spill。
+  return ResolvePwshSpillDir(std::string());
 }
 
 PwshResult PwshHosted::RunArgs(const Json& args) {
@@ -989,6 +1000,15 @@ PwshResult PwshHosted::RunArgs(const Json&) {
   out.status = Status::Error(ErrorCode::kUnsupported,
                              "本平台不支持进程内托管 PowerShell（仅 Android 构建提供）");
   return out;
+}
+
+// 落盘目录：桌面构建里**仍然**解析出路径（与 Android 走同一套优先级
+// <DSH_HOME>/pwsh-spill > $TMPDIR/pwsh-spill），但桌面从不真的写 spill 文件：
+// pwsh 分支在桌面根本跑不起来（Available() 恒 false，Run() 直接回 kUnsupported），
+// 也就永远不会有需要落盘的输出。保留这个定义是为了公共 API 的链接完备性 ——
+// 头文件声明了它，任何链接 dsh_tools 的目标都应当能找到符号（复核 1.9.40 r1）。
+std::string PwshHosted::SpillDir() {
+  return ResolvePwshSpillDir(std::string());
 }
 
 }  // namespace tools
