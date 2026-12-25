@@ -62,7 +62,7 @@ publish_to: 'none'
 # 1.9.38+59：按 DSH 原版在压力阈值后、摘要前做无模型 tool-result 剪枝（8192/4096+marker+1024），并让剪枝/压缩在同轮后续 step 生效
 # 1.9.39+60：修 pruner 的 seq 下标偏一位（用 surface.node_indices + seq=0 回归）；LLM dump 默认关闭/8MiB 上限/清旧文件；logcat 里的 token 打码
 # 1.9.40+61：HarmonyOS 4.2 TLS 修复（APK 自带 OpenSSL3 + CA bundle 保留 padding + R8 keep + 运行时兼容层）；实验性 P2P 直连入口（电脑端插件不在本仓）
-version: 1.9.40+61
+version: 1.9.41+62
 
 environment:
   sdk: ^3.14.0
