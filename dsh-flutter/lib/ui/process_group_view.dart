@@ -84,6 +84,7 @@ class ProcessGroupView extends StatefulWidget {
     this.liveProcessDetail = true,
     this.initiallyOpen = false,
     this.header,
+    this.groupVersion,
   });
 
   /// 组数据（原版 `GroupSnapshot<ProcessGroupData>`）。
@@ -100,12 +101,38 @@ class ProcessGroupView extends StatefulWidget {
   /// 组头（传入时替换默认组头，例如把整轮控件画在组头位置）。
   final Widget? header;
 
+  /// 组数据的**展示**版本号（closed / 标题 / 成员数变化的单调计数）。
+  ///
+  /// 为什么要它：组头 `ProcessGroupHeader` 自己用 `StableText` 保留最短展示时间，
+  /// 而 `ProcessGroupView` 是 StatefulWidget、宿主每次重建都会传**新实例**；
+  /// 只要 Element 被复用，`_ProcessGroupHeaderState._stable` 就还是旧的那个 ——
+  /// 轮结束后 wish 变了（「正在运行命令 · pwsh」→「已运行命令」），但 StableText
+  /// 仍停留在旧文案，界面上就一直显示运行态（1.9.41 真机实测）。
+  /// 把版本号作为组头的 key 的一部分：组状态一变就换一个 state，标题立刻刷新。
+  final Object? groupVersion;
+
   @override
   State<ProcessGroupView> createState() => _ProcessGroupViewState();
 }
 
 class _ProcessGroupViewState extends State<ProcessGroupView> {
   late bool _open = widget.initiallyOpen;
+
+  @override
+  void didUpdateWidget(covariant ProcessGroupView old) {
+    super.didUpdateWidget(old);
+    // 组体可见性的事实是 `initiallyOpen`（= 宿主的 seat.effectiveOpen）。
+    // **不能**用 header.open 同步：live 轮 canCollapse=false，header.open 恒 false，
+    // 而那时组体必须默认展开。
+    //
+    // 早先 _open 只在 initState 取一次，之后只由内部 setState 改 —— 宿主传的是
+    // 自己的 ProcessGroupHeader（onToggle 改宿主状态），两者不同步，点组头只改
+    // 了 padding 与行距、内容一动不动（用户实测「收不起来」）。
+    // 现在：宿主那个开合事实一变，组体就跟着变（收起时内容真正消失）。
+    if (widget.initiallyOpen != old.initiallyOpen) {
+      _open = widget.initiallyOpen;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -119,6 +146,7 @@ class _ProcessGroupViewState extends State<ProcessGroupView> {
       children: <Widget>[
         widget.header ??
             ProcessGroupHeader(
+              key: ValueKey<String>('grp-${widget.group.key}-${widget.groupVersion}'),
               group: widget.group,
               liveProcessDetail: widget.liveProcessDetail,
               open: _open,

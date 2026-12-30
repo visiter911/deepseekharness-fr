@@ -183,7 +183,11 @@ List<PositionedBox> resolveAbsolute(
   if (anchors != null) {
     anchorTable.addAll(anchors);
   }
-  final Map<String, AnchorPlacement> placements = <String, AnchorPlacement>{};
+  // 翻转状态表：**以 floater 节点 id 为键**而不是锚点名 —— 多个浮层可以共享同一个
+  // position-anchor（图标提示、相邻卡片都常见），按锚点名做键会让后算的浮层覆盖
+  // 先算的，回查时拿到别人的翻转状态；只用 anchor() 没写 position-anchor 的浮层
+  // 更是写进空串键，永远查不回来。
+  final Map<int, AnchorPlacement> placements = <int, AnchorPlacement>{};
   final rootRect = (
     x: 0.0,
     y: 0.0,
@@ -304,12 +308,18 @@ List<PositionedBox> resolveAbsolute(
 }
 
 /// 取某节点命中的锚点候选名（未翻转时为 null）。
-String? nodeAnchorFallback(LayoutNode node, Map<String, AnchorPlacement> placements) {
-  final String? name = node.css?.positionAnchor;
-  if (name == null || name == 'auto') {
+///
+/// 按**节点 id**回查该浮层自己的 placement（见 [resolveAbsolute] 里 placements
+/// 的键说明），与它用 position-anchor 还是只用 anchor() 无关。
+String? nodeAnchorFallback(
+  LayoutNode node,
+  Map<int, AnchorPlacement> placements,
+) {
+  final AnchorPlacement? placement = placements[node.id];
+  if (placement == null || !placement.flipped) {
     return null;
   }
-  return placements[name]?.flipped == true ? placements[name]!.fallbackName : null;
+  return placement.fallbackName;
 }
 void _collectNodes(LayoutNode node, List<LayoutNode> out) {
   out.add(node);
@@ -324,7 +334,7 @@ _Rect _computeRect(
   required _Rect? containingBlock,
   required _Rect rootRect,
   Map<String, AnchorRect>? anchors,
-  Map<String, AnchorPlacement>? placements,
+  Map<int, AnchorPlacement>? placements,
 }) {
   final staticAbsX = parentContent.x + node.staticX;
   final staticAbsY = parentContent.y + node.staticY;
@@ -334,10 +344,20 @@ _Rect _computeRect(
     var y = staticAbsY;
     if (node.position == CssPosition.relative) {
       // relative：top/left 做视觉偏移，right/bottom 反向；都不影响兄弟节点的流。
-      if (node.left != null) x += node.left!;
-      if (node.right != null) x -= node.right!;
-      if (node.top != null) y += node.top!;
-      if (node.bottom != null) y -= node.bottom!;
+      //
+      // CSS 2.1 §9.4.3：同一条轴同时给了两侧时只有一侧生效 —— 本渲染器只处理
+      // ltr / horizontal-tb，left、top 优先，right、bottom 被忽略。两者相加会得到
+      // `left - right` 的位移，比规范更"远"。
+      if (node.left != null) {
+        x += node.left!;
+      } else if (node.right != null) {
+        x -= node.right!;
+      }
+      if (node.top != null) {
+        y += node.top!;
+      } else if (node.bottom != null) {
+        y -= node.bottom!;
+      }
     }
     return (
       x: x,
@@ -378,7 +398,7 @@ _Rect _computeRect(
       containingBlock: cbRect,
     );
     if (placement != null) {
-      placements?[css.positionAnchor ?? css.anchorName?.first ?? ''] = placement;
+      placements?[node.id] = placement;
       final pos = placementPosition(placement, floaterSize, containingBlock: cbRect);
       return (
         x: cb.x + pos.left,

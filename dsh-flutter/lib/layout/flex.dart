@@ -179,8 +179,11 @@ LayoutResult _layoutNode(LayoutNode node, double width, double height) {
   final isRow = style.isRowDirection;
   final contentMain = isRow ? contentW : contentH;
   final contentCross = isRow ? contentH : contentW;
+  // CSS Flexbox 第 8 节（Gap）：row-gap 始终是行之间的间距（块轴），column-gap 是
+  // 列之间的间距（行内轴），与主轴方向无关。于是 row 容器的主轴间距是 column-gap、
+  // 交叉轴间距是 row-gap；column 容器正好相反。这里按实际方向取用。
   final mainGap = (isRow ? style.columnGap : style.rowGap) ?? 0.0;
-  final crossGap = (isRow ? style.rowGap : style.columnGap) ?? 0.0;
+  final crossGap = isRow ? (style.rowGap ?? 0.0) : (style.columnGap ?? 0.0);
 
   final items = <_Item>[];
   for (final child in flow) {

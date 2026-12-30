@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <sstream>
 #include <string>
 #include <type_traits>
@@ -114,6 +115,14 @@ void Expect(bool ok, const char* file, int line, const char* what,
               file, line, what, expected.c_str(), actual.c_str());
 }
 
+/// 只跑名字含该子串的用例（`DSH_TEST_FILTER`），用于在「某条既有用例会让进程退出」的
+ /// 机器上单独验证一批用例；不设置时行为与以前完全一致。
+bool MatchesFilter(const char* name) {
+  const char* filter = std::getenv("DSH_TEST_FILTER");
+  if (filter == nullptr || *filter == '\0') return true;
+  return std::string(name).find(filter) != std::string::npos;
+}
+
 int RunAll() {
   const std::size_t total = Cases().size();
   std::printf("[==========] %zu test(s) registered\n", total);
@@ -122,6 +131,7 @@ int RunAll() {
     return 1;  // 一个用例都没跑到，说明链接没接上，不能算通过
   }
   for (const Case& c : Cases()) {
+    if (!MatchesFilter(c.name)) continue;
     std::printf("[ RUN      ] %s\n", c.name);
     const int before = g_assert_failures;
     c.fn();

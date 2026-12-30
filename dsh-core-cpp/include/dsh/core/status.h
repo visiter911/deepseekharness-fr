@@ -30,6 +30,12 @@ enum class ErrorCode {
   kWorkspaceInvalidPath,
   kWorkspaceNameConflict,
   kWorkspaceNotFound,
+  /// 0.4：会话已被**另一个**工作区记账（原版 WorkspaceSessionOwnedError）。
+  kWorkspaceSessionOwned,
+  /// 0.4 rc.1：置顶一个已归档会话（原版 WorkspaceArchivedSessionPinError）。
+  /// 置顶与归档互斥；workspace-controller/src/commands.ts:287-289 把它映射成
+  /// gateway/bad-request（details 为空对象），所以这里的码名直接就是该 wire 码。
+  kWorkspaceArchivedSessionPin,
   kSessionNotFound,
   kDirectoryPickerUnavailable,
 

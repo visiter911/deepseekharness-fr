@@ -10,6 +10,8 @@ import '../dsh/composer_draft.dart'
     show MessageQuoteRange, messageQuoteRanges, quoteTextOf;
 import '../dsh/composer_attachments.dart' show fileSizeText;
 import '../dsh/composer_quote.dart' show QuotePreview, quoteAddLabel;
+import '../dsh/selection_markdown.dart'
+    show copyAsMarkdownLabel, copySelection, selectionToMarkdown;
 import '../dsh/icons.dart';
 import '../dsh/models.dart';
 import '../dsh/theme.dart';
@@ -466,7 +468,18 @@ class ChatRowView extends StatelessWidget {
         if (row.text.isNotEmpty)
           MarkdownBody(
             data: row.text,
-            selectable: true,
+            // **流式期间关闭选区层**（`!row.running`）；轮末 settled 后恢复可选。
+            //
+            // 真机闪屏根因：`flutter_markdown_plus` 的 selectable 分支把每个文本块
+            // 渲染成 `SelectableText.rich`，且 key 取 `key == null ? UniqueKey() :
+            // Key(key)`（`builder.dart:999,1013-1026`），而所有 `_buildRichText` 调用点
+            // 都不传 key（`:363/:365/:532/:568/:877`）。于是正文每追加一个 chunk，
+            // UniqueKey 就是新的 → 整段 SelectableText 子树（含选区手柄/光标层）
+            // 在每个 chunk 被重建一次，视觉上就是整行闪一下（1.9.41 真机）。
+            // 最小修复：只在「稳定文本」上启用选区层 —— 流式中不可选中，但不再闪；
+            // 轮次结束（running=false）后选区、复制为 Markdown、引用文本全部恢复。
+            // 不改第三方依赖、不重写 builders（那需要动 pubspec 之外的代码）。
+            selectable: !row.running,
             styleSheet: _markdownStyle(context, pal),
             // rc2 数学公式（原版 math.ts + katex.tsx）：定界符识别与排版。
             inlineSyntaxes: const MarkdownMathSyntax().inlineSyntaxes,
@@ -505,10 +518,17 @@ class ChatRowView extends StatelessWidget {
             // 选区浮层里的「引用文本」（原版 `conversation.chat.text-interaction` 槽
             // 的 QuoteSelection，`QuoteSelection.tsx:19-27`：按钮文案
             // `quote.add` = 引用文本）。`onQuoteSelection` 为 null 时原版也不画该按钮。
-            contextMenuBuilder: onQuoteSelection == null
+            // 流式期间选区层已关闭（selectable=false），这里的 builder 不会生效；
+            // 仍传 null 保持「不可选时口径唯一」。
+            contextMenuBuilder: (onQuoteSelection == null || row.running)
                 ? null
                 : (BuildContext ctx, EditableTextState state) =>
-                      _quoteMenu(ctx, state, onQuoteSelection!),
+                      _quoteMenu(
+                        ctx,
+                        state,
+                        onQuoteSelection!,
+                        source: row.text,
+                      ),
           ),
         // 未知内容块的 JSON 兜底（原版 `AssistantMarkdown.tsx:137-145` 的
         // default 分支 → `JsonBlock`）。flutter_markdown 没有自定义块渲染出口，
@@ -604,26 +624,61 @@ class ChatRowView extends StatelessWidget {
   static Widget _quoteMenu(
     BuildContext context,
     EditableTextState state,
-    void Function(String selected) onQuote,
-  ) {
+    void Function(String selected) onQuote, {
+    required String source,
+  }) {
     final selected = state.textEditingValue.selection.textInside(
       state.textEditingValue.text,
     );
+    // 选区是渲染后的纯文本，而引用/复制要还原成 Markdown 结构（上游 rc.1 #10914）。
+    // [source] 是这条正文的原始 Markdown（`ChatRow.text`，与 MarkdownBody 同源）。
+    final String markdown = selectionToMarkdown(
+      source: source,
+      selection: selected,
+    );
     return AdaptiveTextSelectionToolbar.buttonItems(
       anchors: state.contextMenuAnchors,
-      buttonItems: <ContextMenuButtonItem>[
-        ...state.contextMenuButtonItems,
-        if (selected.trim().isNotEmpty)
-          ContextMenuButtonItem(
-            label: quoteAddLabel,
-            onPressed: () {
-              state.hideToolbar();
-              onQuote(selected);
-            },
-          ),
-      ],
+      buttonItems: quoteMenuButtons(
+        selected: selected,
+        markdown: markdown,
+        baseItems: state.contextMenuButtonItems,
+        onQuote: onQuote,
+        hide: state.hideToolbar,
+      ),
     );
   }
+
+  /// 选区菜单的按钮表（原版 `text-interaction.ts`：复制为 Markdown 与引用文本两条
+  /// 命令并存，纯文本复制仍由系统菜单提供）。
+  ///
+  /// 抽成纯函数是为了可测：`EditableTextState` 的选区在 widget 测试里没法伪造，
+  /// 但「拿到了什么文本」这条契约可以单独钉住。
+  @visibleForTesting
+  static List<ContextMenuButtonItem> quoteMenuButtons({
+    required String selected,
+    required String markdown,
+    required List<ContextMenuButtonItem> baseItems,
+    required void Function(String selected) onQuote,
+    VoidCallback? hide,
+  }) => <ContextMenuButtonItem>[
+    ...baseItems,
+    if (selected.trim().isNotEmpty) ...<ContextMenuButtonItem>[
+      ContextMenuButtonItem(
+        label: copyAsMarkdownLabel,
+        onPressed: () {
+          (hide ?? () {})();
+          copySelection(copyText: markdown);
+        },
+      ),
+      ContextMenuButtonItem(
+        label: quoteAddLabel,
+        onPressed: () {
+          (hide ?? () {})();
+          onQuote(markdown);
+        },
+      ),
+    ],
+  ];
 
   /// Markdown 样式表，逐条对照原版 `MarkdownText.module.css` 与
   /// `ui-theme/src/styles/gradient-shadow-text.css`（L65-183 的 `--dsw-font-markdown-*`）。
@@ -842,7 +897,9 @@ class ChatRowView extends StatelessWidget {
       }
     }
     if (settled && !row.failed &&
-        (name == 'web_search' || name == 'web_fetch')) {
+        (name == 'web_search' ||
+            name == 'web_fetch' ||
+            name == 'image_search')) {
       final WebCardModel? web = webCardModel(
         toolName: name,
         argsJson: row.toolArgs ?? '',
@@ -1060,7 +1117,64 @@ class UserAttachmentChip extends StatefulWidget {
 
 /// 本进程里**已经拿在手上**的图片字节（发送前预览用的原图），等第一次要画缩略图
 /// 时才搬进 [_attachmentThumbCache]。由 [seedAttachmentThumb] 写入。
-final Map<String, Uint8List> _attachmentSeedBytes = <String, Uint8List>{};
+/// 附件缩略图缓存的上限（审计 #30：进程级 `final Map` 按 attachmentId 永久保留
+/// `Uint8List`，长会话里每张图都常驻内存）。
+///
+/// 条目数 32 + 总字节 8 MiB 双上限：缩略图不需要原图分辨率，超限按 LRU 淘汰最旧。
+const int kAttachmentThumbMaxEntries = 32;
+const int kAttachmentThumbMaxBytes = 8 * 1024 * 1024;
+
+/// 一个带容量上限的 LRU 表（按插入/命中顺序淘汰最旧）。
+class _BoundedBytesCache {
+  _BoundedBytesCache({required this.maxEntries, required this.maxBytes});
+
+  final int maxEntries;
+  final int maxBytes;
+  final Map<String, Uint8List?> _items = <String, Uint8List?>{};
+
+  Iterable<String> get keys => _items.keys;
+  int get length => _items.length;
+
+  bool containsKey(String key) => _items.containsKey(key);
+
+  Uint8List? operator [](String key) {
+    if (!_items.containsKey(key)) return null;
+    // 命中即提到最近（LRU 语义）。
+    final Uint8List? v = _items.remove(key);
+    _items[key] = v;
+    return v;
+  }
+
+  void operator []=(String key, Uint8List? value) {
+    _items.remove(key);
+    _items[key] = value;
+    _evict();
+  }
+
+  void remove(String key) => _items.remove(key);
+
+  void clear() => _items.clear();
+
+  int get totalBytes {
+    var sum = 0;
+    for (final Uint8List? v in _items.values) {
+      sum += v?.length ?? 0;
+    }
+    return sum;
+  }
+
+  void _evict() {
+    while (_items.isNotEmpty &&
+        (_items.length > maxEntries || totalBytes > maxBytes)) {
+      _items.remove(_items.keys.first);
+    }
+  }
+}
+
+final _BoundedBytesCache _attachmentSeedBytes = _BoundedBytesCache(
+  maxEntries: kAttachmentThumbMaxEntries,
+  maxBytes: kAttachmentThumbMaxBytes,
+);
 
 /// 登记一份「已经拿到了」的附件字节（上传前的原图）。
 ///
@@ -1069,14 +1183,38 @@ final Map<String, Uint8List> _attachmentSeedBytes = <String, Uint8List>{};
 /// 不再为同一次上传多打一次 `session/attachment`。
 void seedAttachmentThumb(String attachmentId, Uint8List bytes) {
   if (attachmentId.isEmpty || bytes.isEmpty) return;
+  // 两张表都写：一张给「点开看原图」，一张给气泡缩略图直接命中。
+  // 抽取到上传时刻（而不是 build 里搬运）就避免了渲染期副作用。
   _attachmentSeedBytes[attachmentId] = bytes;
+  _attachmentThumbCache[attachmentId] = bytes;
 }
 
 /// attachmentId -> 已取到的图片字节（null = 取失败 / 没有可取的）。
 ///
-/// 进程级缓存：同一会话滚上滚下、每帧重建都不再请求。附件删除/清理时 id 不会
-/// 复用，所以不需要失效策略。
-final Map<String, Uint8List?> _attachmentThumbCache = <String, Uint8List?>{};
+/// 进程级 LRU 缓存（**有界**，见 [kAttachmentThumbMaxEntries] / [kAttachmentThumbMaxBytes]）：
+/// 同一会话滚上滚下、每帧重建都不再请求；超出容量按最久未用淘汰。
+/// 测试钩子：清空两张表。
+void clearAttachmentThumbCache() {
+  _attachmentSeedBytes.clear();
+  _attachmentThumbCache.clear();
+}
+
+/// 测试钩子：当前缩略图缓存条目数。
+int get attachmentThumbCacheLength => _attachmentThumbCache.length;
+
+/// 测试钩子：当前缩略图缓存总字节。
+int get attachmentThumbCacheBytes => _attachmentThumbCache.totalBytes;
+
+/// 测试钩子：该 id 是否在缩略图缓存里。
+bool hasAttachmentThumb(String id) => _attachmentThumbCache.containsKey(id);
+
+/// 测试钩子：按 LRU 语义读一条（命中会把条目提到最近）。
+Uint8List? attachmentThumbForTest(String id) => _attachmentThumbCache[id];
+
+final _BoundedBytesCache _attachmentThumbCache = _BoundedBytesCache(
+  maxEntries: kAttachmentThumbMaxEntries,
+  maxBytes: kAttachmentThumbMaxBytes,
+);
 
 /// 正在取的 id -> 正在进行的取图任务：同一批 chip 不会对同一个附件各发一次请求，
 /// 点开时也可以等待这一份（而不是再请求一遍）。
@@ -1187,10 +1325,8 @@ class _UserAttachmentChipState extends State<UserAttachmentChip> {
     if (id.isEmpty) return placeholder;
     // 刚上传完的那条消息，本进程里已经有原图字节（见 seedAttachmentThumb），
     // 直接补进缓存：发送后即时能画出缩略图，不必为同一次上传再请求一遍内核。
-    if (!_attachmentThumbCache.containsKey(id)) {
-      final Uint8List? seeded = _attachmentSeedBytes[id];
-      if (seeded != null) _attachmentThumbCache[id] = seeded;
-    }
+    // 只读命中：不在 build 里写缓存（审计 #30 的副作用项）。种子在上传时就搬进
+    // 缩略图缓存（见 seedAttachmentThumb）。
     if (_attachmentThumbCache.containsKey(id)) {
       final Uint8List? data = _attachmentThumbCache[id];
       if (data == null || data.isEmpty) return placeholder;

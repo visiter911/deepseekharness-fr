@@ -268,6 +268,16 @@
     I.scheduleUpdate(fiber);
   }
 
+  /// 把 dispatch 的调度对象刷新成**本次渲染**的 fiber。
+  ///
+  /// 为什么不能只在建槽时绑一次（审计 #50）：早期 dispatch 闭包着第一次渲染的 fiber，
+  /// 而父组件重渲染可能让子组件换 fiber 对象；dispatch 于是 markDirty 到一颗脱离树的
+  /// 旧 fiber，宿主树照旧。现在 dispatch 只读 slot.fiber，每次渲染都覆盖成当前 fiber。
+  function bindSlotFiber(fiber, slot) {
+    slot.fiber = fiber;
+    return slot;
+  }
+
   // ---------------------------------------------------------------- useState
 
   function useState(initial) {
@@ -287,17 +297,20 @@
       throw new Error('React: hook order changed between renders (slot ' + index +
                       ' was ' + slot.kind + ', now useState)');
     }
+    bindSlotFiber(fiber, slot);
     drainQueue(slot, null);
     if (slot.dispatch === null) {
-      slot.dispatch = makeStateDispatch(fiber, slot);
+      slot.dispatch = makeStateDispatch(slot);
     }
     return [slot.value, slot.dispatch];
   }
 
-  function makeStateDispatch(fiber, slot) {
+  /// dispatch 的身份跨渲染保持不变（React 同理），但它调度的是 slot.fiber ——
+  /// 每次渲染都会刷新成当前 fiber，所以父组件重渲染后 setState 依然有效。
+  function makeStateDispatch(slot) {
     return function dispatch(action) {
       slot.queue.push(action);
-      scheduleFiber(fiber);
+      if (slot.fiber != null) scheduleFiber(slot.fiber);
     };
   }
 
@@ -322,12 +335,13 @@
       throw new Error('React: hook order changed between renders (slot ' + index +
                       ' was ' + slot.kind + ', now useReducer)');
     }
+    // 用**本次渲染传入的** reducer（审计 #54）：reducer 经常闭包外部变量（缩进倍数、
+    // 过滤条件…），只认建槽时那一个会让 dispatch 永远按第一次的闭包算。
+    slot.reducer = reducer;
+    bindSlotFiber(fiber, slot);
     drainQueue(slot, slot.reducer);
     if (slot.dispatch === null) {
-      slot.dispatch = function dispatch(action) {
-        slot.queue.push(action);
-        scheduleFiber(fiber);
-      };
+      slot.dispatch = makeStateDispatch(slot);
     }
     return [slot.value, slot.dispatch];
   }
@@ -466,26 +480,47 @@
   /// 订阅回调里读 getSnapshot 与当前槽值比较（React 的 checkIfSnapshotChanged）。
   function useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot) {
     var fiber = requireFiber('useSyncExternalStore');
-    var value = getSnapshot();
+    var value = typeof getSnapshot === 'function' ? getSnapshot() : undefined;
     var index = nextSlot(fiber);
     var slot = slotAt(fiber, index);
     if (slot === undefined) {
-      slot = setSlot(fiber, index, { kind: 'useSyncExternalStore', value: value });
+      slot = setSlot(fiber, index, {
+        kind: 'useSyncExternalStore',
+        value: value,
+        // 最新的 subscribe/getSnapshot 存在槽里，effect 永远调它们（见下）。
+        subscribe: subscribe,
+        getSnapshot: getSnapshot,
+      });
+    }
+    if (slot.kind !== 'useSyncExternalStore') {
+      throw new Error('React: hook order changed between renders (slot ' + index +
+                      ' was ' + slot.kind + ', now useSyncExternalStore)');
     }
     slot.value = value;
+    slot.subscribe = subscribe;
+    slot.getSnapshot = getSnapshot;
+    bindSlotFiber(fiber, slot);
+    // deps 恒为 []：审计 #58 —— 插件最常见的写法是内联箭头函数
+    // `useSyncExternalStore(s => {...}, () => x)`，若把这两个函数放进 deps，
+    // 每帧都不等 -> 每帧 cleanup + unsubscribe + subscribe + check()；而快照
+    // 不稳定时 check() 又 scheduleUpdate，就变成「渲染→重订阅→再渲染」的抖动。
+    // React 的实现同样是「订阅一次，回调里读最新引用」。
     useEffectImpl(false, function () {
       function check() {
-        var next = getSnapshot();
+        var read = slot.getSnapshot;
+        if (typeof read !== 'function') return;
+        var next = read();
         if (!Object.is(next, slot.value)) {
           slot.value = next;
-          scheduleFiber(fiber);
+          if (slot.fiber != null) scheduleFiber(slot.fiber);
         }
       }
-      if (typeof subscribe !== 'function') return undefined;
-      var unsubscribe = subscribe(check);
+      var sub = slot.subscribe;
+      if (typeof sub !== 'function') return undefined;
+      var unsubscribe = sub(check);
       check();
       return typeof unsubscribe === 'function' ? unsubscribe : undefined;
-    }, [subscribe, getSnapshot]);
+    }, []);
     return value;
   }
 

@@ -327,16 +327,29 @@ String _addCommas(String value) {
 ///
 /// 只为 [formatBalance] 存在，刻意做到最小：解析、比较大小、取绝对值、
 /// 按两位小数截断或四舍五入。不追求 big.js 的全量 API。
+///
+/// 审计 #34：旧实现用 int 存 unscaled、用 int 做 `unscaled * 10^n` —— 超过 19 位
+/// 十进制就 FormatException（int.parse）或静默 int64 溢出（比较/取整结果错）。现在
+/// unscaled 用 BigInt（`parse` 任意位数，比较/舍入都是精确 BigInt 运算）；只有
+/// `BigDec.of(int, int)` 的 const 构造仍保留 int 入参（调用方是 const 常量，值很小）。
 class BigDec {
-  const BigDec._(this.unscaled, this.scale, this.negative);
+  const BigDec._(this._unscaled, this.scale, this.negative);
 
-  /// 用 unscaled / 10^scale 构造。
-  const BigDec.of(int unscaled, int scale)
-      : this._(unscaled < 0 ? -unscaled : unscaled, scale, unscaled < 0);
+  /// 用 unscaled / 10^scale 构造（const：供 `const BigDec.of(1, 2)` 这类常量用）。
+  const BigDec.of(int unscaled, this.scale)
+      : _unscaled = unscaled,
+        negative = unscaled < 0;
 
-  final int unscaled;
+  /// 无符号 unscaled：`.of` 存 int，`parse` 存 BigInt（任意位数）。
+  final Object _unscaled;
   final int scale;
   final bool negative;
+
+  /// 非负的 unscaled 绝对值，统一成 BigInt（运算不会溢出）。
+  BigInt get _magnitude {
+    final Object raw = _unscaled;
+    return raw is BigInt ? raw : BigInt.from(raw as int).abs();
+  }
 
   /// 解析十进制字符串（原版 new Big(amount) 的入参形状）。
   ///
@@ -349,23 +362,23 @@ class BigDec {
     }
     final String fraction = m.group(3) ?? '';
     final String digits = (m.group(2) ?? '0') + fraction;
-    return BigDec._(int.parse(digits), fraction.length, m.group(1) == '-');
+    return BigDec._(BigInt.parse(digits), fraction.length, m.group(1) == '-');
   }
 
-  bool get isZero => unscaled == 0;
+  bool get isZero => _magnitude == BigInt.zero;
 
-  bool get isNegative => negative && unscaled != 0;
+  bool get isNegative => negative && !isZero;
 
-  BigDec abs() => BigDec._(unscaled, scale, false);
+  BigDec abs() => BigDec._(_magnitude, scale, false);
 
-  /// 与另一个值比大小（正确处理符号与不同 scale）。
+  /// 与另一个值比大小（正确处理符号与不同 scale；BigInt 对齐，不溢出）。
   int compareTo(BigDec other) {
     final bool aNeg = isNegative;
     final bool bNeg = other.isNegative;
     if (aNeg != bNeg) return aNeg ? -1 : 1;
     final int common = scale > other.scale ? scale : other.scale;
-    final int a = unscaled * _pow10(common - scale);
-    final int b = other.unscaled * _pow10(common - other.scale);
+    final BigInt a = _magnitude * _pow10(common - scale);
+    final BigInt b = other._magnitude * _pow10(common - other.scale);
     final int cmp = a.compareTo(b);
     return aNeg ? -cmp : cmp;
   }
@@ -375,35 +388,30 @@ class BigDec {
   /// halfUp 为 true：多余位四舍五入（big.js toFixed(2) 的默认行为）；
   /// halfUp 为 false：多余位截断（big.js round(2, ROUND_DOWN)）。
   String toFixed2({required bool halfUp}) {
+    final BigInt magnitude = _magnitude;
     if (scale <= 2) {
-      final int scaled = unscaled * _pow10(2 - scale);
-      return _fixed2(scaled);
+      return _fixed2(magnitude * _pow10(2 - scale));
     }
-    final int divisor = _pow10(scale - 2);
-    int scaled = unscaled ~/ divisor;
+    final BigInt divisor = _pow10(scale - 2);
+    BigInt scaled = magnitude ~/ divisor;
     if (halfUp) {
-      final int dropped = unscaled % divisor;
+      final BigInt dropped = magnitude % divisor;
       // big.js ROUND_HALF_UP：达到一半就进位。
-      if (dropped * 2 >= divisor) scaled += 1;
+      if (dropped * BigInt.two >= divisor) scaled += BigInt.one;
     }
     return _fixed2(scaled);
   }
 
-  static int _pow10(int n) {
-    int v = 1;
-    for (int i = 0; i < n; i++) {
-      v *= 10;
-    }
-    return v;
-  }
+  static BigInt _pow10(int n) => BigInt.from(10).pow(n);
 
   /// 把百分位整数拼成两位小数字符串（scaled 是 ×100 之后的值）。
   ///
   /// 刻意不写成插值表达式里带 ~/：Dart 会把 '~/' 当成对字符串做除法，
   /// 结果是 '1.toString().23' 这种运行期怪字符串（本轮实测踩到）。
-  static String _fixed2(int scaled) {
-    final int whole = scaled ~/ 100;
-    final int cents = scaled % 100;
+  static String _fixed2(BigInt scaled) {
+    final BigInt hundred = BigInt.from(100);
+    final BigInt whole = scaled ~/ hundred;
+    final int cents = (scaled % hundred).toInt();
     final String centsText = cents < 10 ? '0$cents' : '$cents';
     return '$whole.$centsText';
   }

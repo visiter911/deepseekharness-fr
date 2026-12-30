@@ -196,6 +196,68 @@ void main() {
       expect(child.paddingTop!.pxOrNull(child.context), 30);
     });
 
+    test('审计 #111：百分比字号按父元素计算字号解析，并写回 px', () {
+      final CssStyleSheet sheet = parse(r'''
+        .p { font-size: 20px; }
+        .c { font-size: 75%; padding: 1em; }
+      ''');
+      final ComputedStyle parent = computeStyle(
+        sheet: sheet,
+        element: el('div', classes: {'p'}),
+        media: desktop,
+      );
+      final ComputedStyle child = computeStyle(
+        sheet: sheet,
+        element: el('span', classes: {'c'}, parent: el('div', classes: {'p'})),
+        media: desktop,
+        parentStyle: parent,
+      );
+      // 75% * 20px = 15px；padding 的 1em 也按本元素字号 15 计。
+      expect(child.fontSize!.pxOrNull(child.context), 15);
+      expect(child.fontSize!.length!.unit, LengthUnit.px,
+          reason: '解析结果写回成 px，下游无需 percentBase');
+      expect(child.fontSize!.pxOrNull(child.context, percentBase: 20), 15);
+      expect(child.paddingTop!.pxOrNull(child.context), 15);
+    });
+
+    test('审计 #111：font-size: calc(100% + 2px) 的百分比不再被丢成 null', () {
+      final CssStyleSheet sheet = parse(r'''
+        .p { font-size: 20px; }
+        .c { font-size: calc(100% + 2px); }
+      ''');
+      final ComputedStyle parent = computeStyle(
+        sheet: sheet,
+        element: el('div', classes: {'p'}),
+        media: desktop,
+      );
+      final ComputedStyle child = computeStyle(
+        sheet: sheet,
+        element: el('span', classes: {'c'}, parent: el('div', classes: {'p'})),
+        media: desktop,
+        parentStyle: parent,
+      );
+      expect(child.fontSize!.pxOrNull(child.context), 22);
+    });
+
+    test('审计 #111：120% 字号相对父字号放大', () {
+      final CssStyleSheet sheet = parse(r'''
+        .p { font-size: 20px; }
+        .c { font-size: 120%; }
+      ''');
+      final ComputedStyle parent = computeStyle(
+        sheet: sheet,
+        element: el('div', classes: {'p'}),
+        media: desktop,
+      );
+      final ComputedStyle child = computeStyle(
+        sheet: sheet,
+        element: el('span', classes: {'c'}, parent: el('div', classes: {'p'})),
+        media: desktop,
+        parentStyle: parent,
+      );
+      expect(child.fontSize!.pxOrNull(child.context), 24);
+    });
+
     test('font-weight 关键字归一化', () {
       final CssStyleSheet sheet = parse(r'''
         .a { font-weight: bold; }

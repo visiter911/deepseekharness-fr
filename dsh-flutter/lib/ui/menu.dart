@@ -85,7 +85,15 @@ class DshMenuPanel extends StatelessWidget {
       // 原版 `.scrollable .viewport` 只给「视口」限高滚动；菜单有搜索框时，
       // 滚动区是行区（见 `_menuRows` 的 ConstrainedBox + SingleChildScrollView），
       // 外层再套一个无约束的滚动视图会让触屏滚动落空。
-      child: scrollable ? SingleChildScrollView(child: child) : child,
+      //
+      // `primary: false` 是必须的：这个滚动视图是**面板自己**的滚动层，
+      // 不能去抢页面根的 PrimaryScrollController。`MenuAnchor` 展开后的面板里
+      // 自带一个 `Scrollbar`（它要求 PrimaryScrollController 上**只有**一个
+      // ScrollPosition），本面板再挂一个就会抛
+      // 「The PrimaryScrollController is attached to more than one ScrollPosition」。
+      child: scrollable
+          ? SingleChildScrollView(primary: false, child: child)
+          : child,
     );
   }
 }

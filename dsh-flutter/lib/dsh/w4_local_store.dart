@@ -152,7 +152,12 @@ class W4BrowserTabState {
       if (t != null) entries.add(t);
     }
     final Object? indexRaw = raw['index'];
-    final int index = indexRaw is int ? indexRaw : 0;
+    final int rawIndex = indexRaw is int ? indexRaw : 0;
+    // 持久文件被截断/手改时 index 可能越界：这里夹进合法区间（审核 #83）。
+    // 空表没有合法下标，给 0 并靠 current 的越界判空返回 null；
+    // 夹取之后上游再取 entries[index] 也不会 RangeError。
+    final int index =
+        entries.isEmpty ? 0 : rawIndex.clamp(0, entries.length - 1);
     return W4BrowserTabState(entries: entries, index: index);
   }
 }
@@ -173,7 +178,14 @@ class W4BrowserRestoreStore {
   final String sessionKey;
 
   /// 读取某 tab 的记录；没有记录时返回 null。
-  Future<W4BrowserTabState?> read(String tabId) async {
+  ///
+  /// 也排进同一条写队列（审核 #80）：读不插队就不会在某个 write 的
+  /// readAll/writeAll 之间看到旧值，读到的永远是某次写入完成后的整份快照。
+  /// read 本身不写，所以与 write 交替排队也不会互相等待。
+  Future<W4BrowserTabState?> read(String tabId) =>
+      _serialize<W4BrowserTabState?>(() => _readNow(tabId));
+
+  Future<W4BrowserTabState?> _readNow(String tabId) async {
     final Map<String, Object?> all = await store.readAll();
     final Object? ns = all[kW4BrowserPersistKey];
     if (ns is! Map) return null;
@@ -182,15 +194,45 @@ class W4BrowserRestoreStore {
     return W4BrowserTabState.fromJson(bySession[tabId]);
   }
 
-  /// 写入某 tab 的记录（整段读改写）。
-  Future<void> write(String tabId, W4BrowserTabState state) async {
-    final Map<String, Object?> all = await store.readAll();
-    final Map<String, Object?> ns = _asStringMap(all[kW4BrowserPersistKey]);
-    final Map<String, Object?> bySession = _asStringMap(ns[sessionKey]);
-    bySession[tabId] = state.toJson();
-    ns[sessionKey] = bySession;
-    all[kW4BrowserPersistKey] = ns;
-    await store.writeAll(all);
+  /// 写入队列：所有「读改写」排成一条 Future 链，串行执行（审核 #80）。
+  ///
+  /// 为什么必须串行：write() 是 readAll → 改 → writeAll 的三步读改写。两个
+  /// 并发调用（地址连续变化、或两个 tab）会交错成 readA/readB/…/writeB/writeA，
+  /// 后写的整段快照把先写的那条覆盖掉（丢更新）。排成链后每个调用都建立在
+  /// 前一个写完的基础上，不会互相覆盖。
+  ///
+  /// 不用锁（dart:async 没有内建的互斥量），也不用 sync 重入锁：链尾只记
+  /// 「最后一个调用完成的时刻」，下一个调用 await 它即可，读与写都在同一个
+  /// 队列位置里做，不存在读等写、写等读的交叉等待——所以不会死锁。
+  /// 前一个调用抛错也不断链：链上挂一个吞掉错误的续接，让队列继续往前走，
+  /// 真实异常仍抛给**发起该次调用**的调用方。
+  /// 队列尾按**底层 KV 实例**共享：同一个人物可能被两个 store 包起来
+  /// （不同 sessionKey 各一个），各自一条链的话整段快照仍会互相覆盖。
+  static final Map<W4KeyValueStore, Future<void>> _queueTails =
+      <W4KeyValueStore, Future<void>>{};
+
+  Future<void> get _queueTail =>
+      _queueTails[store] ?? (_queueTails[store] = Future<void>.value());
+
+  /// 把一个读改写动作排到队尾执行，返回**该动作本身**的结果。
+  Future<T> _serialize<T>(Future<T> Function() action) {
+    final Future<T> next = _queueTail.then((_) => action());
+    // 链尾只关心「这件事结束了」，不关心成败。
+    _queueTails[store] = next.then<void>((_) {}, onError: (Object _) {});
+    return next;
+  }
+
+  /// 写入某 tab 的记录（整段读改写；经 [_serialize] 串行化）。
+  Future<void> write(String tabId, W4BrowserTabState state) {
+    return _serialize<void>(() async {
+      final Map<String, Object?> all = await store.readAll();
+      final Map<String, Object?> ns = _asStringMap(all[kW4BrowserPersistKey]);
+      final Map<String, Object?> bySession = _asStringMap(ns[sessionKey]);
+      bySession[tabId] = state.toJson();
+      ns[sessionKey] = bySession;
+      all[kW4BrowserPersistKey] = ns;
+      await store.writeAll(all);
+    });
   }
 
   /// 记一个观察到的地址（原版 provider 每次地址确认都 persist，

@@ -210,6 +210,16 @@ class _FontSettingsGroupState extends State<FontSettingsGroup> {
 
   late final SettingsData _data = SettingsData(widget.client);
 
+  /// 三个字体族输入框的 controller：按 role 长期持有，只在 [dispose] 释放。
+  ///
+  /// 审计 #28：以前 `_familyRow` 每次 build 都新建 TextEditingController（从不释放），
+  /// 既泄漏又让光标/焦点随重建丢失。现在同一个 role 复用同一个 controller + 稳定的
+  /// key，重建不再动输入状态；只有服务端值真的变了（[_syncFamilyControllers]）才同步文本。
+  final Map<String, TextEditingController> _familyCtl = <String, TextEditingController>{};
+
+  /// role -> 上一次同步进 controller 的服务端值（判「外部值变了」）。
+  final Map<String, String> _familySynced = <String, String>{};
+
   /// 展开区是否显示；每次挂载都从 false 起（\\`FontSettingsGroup.tsx:35\\`）。
   bool _open = false;
 
@@ -228,12 +238,42 @@ class _FontSettingsGroupState extends State<FontSettingsGroup> {
   @override
   void dispose() {
     _data.removeListener(_onData);
+    for (final TextEditingController ctl in _familyCtl.values) {
+      ctl.dispose();
+    }
+    _familyCtl.clear();
+    _familySynced.clear();
     _data.dispose();
     super.dispose();
   }
 
   void _onData() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    _syncFamilyControllers();
+    setState(() {});
+  }
+
+  /// 按 role 取长生命周期 controller（首次用到时按当前值建）。
+  TextEditingController _familyController(String role) {
+    final TextEditingController? existing = _familyCtl[role];
+    if (existing != null) return existing;
+    final String value = _familyOf(role);
+    _familySynced[role] = value;
+    final TextEditingController ctl = TextEditingController(text: value);
+    _familyCtl[role] = ctl;
+    return ctl;
+  }
+
+  /// 服务端值变化时把它同步进 controller（原版 defaultValue={value} + key={value}
+  /// 的「外部值一变就重建输入」语义）。用户没改、服务端值也没变时不碰 controller ——
+  /// 光标与焦点因此不会因为别的 setState/重建而丢。
+  void _syncFamilyControllers() {
+    for (final MapEntry<String, TextEditingController> e in _familyCtl.entries) {
+      final String value = _familyOf(e.key);
+      if (_familySynced[e.key] == value) continue;
+      _familySynced[e.key] = value;
+      if (e.value.text != value) e.value.text = value;
+    }
   }
 
   bool get _available => _data.hasNs(_ns) && !_data.loading && _data.error == null;
@@ -496,11 +536,11 @@ class _FontSettingsGroupState extends State<FontSettingsGroup> {
   /// 字体族行（\\`FontFamilyRow.tsx:35-65\\`）：标题 + 描述 + 逗号分隔的文本输入；
   /// 失焦提交，空串 = 回内置字体栈。
   ///
-  /// 原版 defaultValue={value} + key={value} 表示「外部值一变就重建输入」，
-  /// 这里用 controller + ValueKey 达到同一效果。
+  /// 原版 defaultValue={value} + key={value} 表示「外部值一变就重建输入」。这里
+  /// 改为 State 持有的长生命周期 controller（见 [_familyController]）：key 只按 role
+  /// 固定，外部值变化由 [_syncFamilyControllers] 同步文本 —— 光标/焦点不随重建丢失。
   Widget _familyRow(DshPalette pal, String role) {
-    final String value = _familyOf(role);
-    final TextEditingController ctl = TextEditingController(text: value);
+    final TextEditingController ctl = _familyController(role);
     return _rowFrame(
       pal,
       stacked: true,
@@ -526,7 +566,7 @@ class _FontSettingsGroupState extends State<FontSettingsGroup> {
               unawaited(_writeFamily(role, ctl.text));
             },
             child: TextField(
-              key: ValueKey<String>('$role:$value'),
+              key: ValueKey<String>('family-$role'),
               controller: ctl,
               readOnly: !widget.writable,
               autocorrect: false,

@@ -145,6 +145,44 @@ class StatsStep {
     final int d = e - s;
     return d < 0 ? 0 : d;
   }
+
+  /// 只替换工具计量相关列（审计 #115：跨步迟到的 tool/result 回填后重算）。
+  StatsStep copyWith({
+    List<StatsCall>? calls,
+    int? toolMs,
+    int? toolPending,
+    int? toolOutputChars,
+    int? toolErrors,
+  }) {
+    return StatsStep(
+      turn: turn,
+      step: step,
+      startTime: startTime,
+      endTime: endTime,
+      firstTokenTime: firstTokenTime,
+      messageTime: messageTime,
+      ttftMs: ttftMs,
+      modelMs: modelMs,
+      decodeMs: decodeMs,
+      tps: tps,
+      context: context,
+      output: output,
+      cacheRead: cacheRead,
+      cacheWrite: cacheWrite,
+      cacheHit: cacheHit,
+      toolMs: toolMs,
+      toolPending: toolPending ?? this.toolPending,
+      tools: tools,
+      calls: calls ?? this.calls,
+      toolOutputChars: toolOutputChars ?? this.toolOutputChars,
+      toolErrors: toolErrors ?? this.toolErrors,
+      retries: retries,
+      answer: answer,
+      running: running,
+      aborted: aborted,
+      closed: closed,
+    );
+  }
 }
 /// 折叠器把 [SessionEvent] 逐条折成「轮 → 步」。
 ///
@@ -193,6 +231,13 @@ class StatsFolder {
         if (cur == null) break;
         cur.endTime = e.time;
         cur.closed = true;
+        // 立即封存当前步（审计 #115）。
+        //
+        // 早先只打 closed 标记、等下一次 step/start/turn/end 才 `_flush()`：
+        // `step/end` 之后到 `step/start` 之前到达的 retry/tool/assistant 事件会继续
+        // 写进这个**已经结束**的步（污染 wallMs/answer/工具数）。现在就收走，让它
+        // 不可再变；迟到的 `tool/result` 走 `_callOwners` 的 owner 反向回写。
+        _flush();
         break;
       case 'assistant/message':
         _onAssistant(e);
@@ -212,6 +257,16 @@ class StatsFolder {
         break;
     }
   }
+
+  /// 轮级工具配对索引（审计 #115）：callId -> 最新已知的 [StatsCall]。
+  ///
+  /// 为什么必须挂在 Folder 而不是当前步：跨步/跨批重放时，`tool/result` 可能在
+  /// 下一步已经 `step/start`（甚至该轮已 `turn/end`）之后才到达。只查 `_cur.calls`
+  /// 会「配不上当前步、也补不回上一步」，那一步的 resultTime 永远停在 null。
+  final Map<String, StatsCall> _callIndex = <String, StatsCall>{};
+
+  /// callId -> 它所属的步（回写用；元素可能已被封存）。
+  final Map<String, _StepAccum> _callOwners = <String, _StepAccum>{};
 
   /// 当前全部轮（按轮号升序）。
   List<StatsTurn> turns() {
@@ -290,21 +345,38 @@ class StatsFolder {
     if (cur == null) return;
     final String id = e.data['callId'] as String? ?? 'call-${e.seq}';
     final String name = e.data['name'] as String? ?? '';
-    cur.calls[id] = StatsCall(id: id, name: name, time: e.time);
+    final StatsCall call = StatsCall(id: id, name: name, time: e.time);
+    cur.calls[id] = call;
+    // 轮级登记（审计 #115）：后续 result 哪怕落在下一步/已封存步也能找回它。
+    _callIndex[id] = call;
+    _callOwners[id] = cur;
   }
 
   void _onToolResult(SessionEvent e) {
-    final _StepAccum? cur = _cur;
-    if (cur == null) return;
-    final String id = e.data['callId'] as String? ?? '';
-    final StatsCall? call = cur.calls[id];
-    if (call == null) return;
     final Map<String, dynamic>? msg = eventMessage(e);
+    // ---- callId 位置（审计 #84，P1）----
+    //
+    // 内核的 `tool/result` 形状是
+    //   data: { turn, step, message: { toolCallId, isError, content, source: { callId } }, ... }
+    // （dsh-core-cpp/src/loop/agent_loop.cc 的 commit_tool_result），**顶层没有 callId**。
+    // 早先只读 `e.data['callId']` → 恒 ''，`calls['']` 恒 null 直接 return，于是
+    // 统计页的工具耗时/错误数/输出字符数全废、toolPending 永远等于发起的调用数。
+    // 取值顺序与 session_stats.dart 对齐：msg.toolCallId → msg.source.callId → data.callId。
+    final Object? src = msg?['source'];
+    final String id = (msg?['toolCallId'] as String?) ??
+        (src is Map ? (src['callId'] as String?) : null) ??
+        (e.data['callId'] as String?) ??
+        '';
+    // ---- 轮级索引（审计 #115）----
+    // 先查当前步，再查**本轮**已封存的步（跨步迟到的结果也要能补回上一步）。
+    final StatsCall? call = _callIndex[id];
+    if (call == null) return;
     final String resultText = messageText(msg);
     final bool failed = e.data['isError'] == true ||
+        (msg?['isError'] == true) ||
         (e.data['error'] is Map && (e.data['error'] as Map).isNotEmpty) ||
-        (msg?['isError'] == true);
-    cur.calls[id] = StatsCall(
+        (msg?['error'] is Map && (msg!['error'] as Map).isNotEmpty);
+    final StatsCall updated = StatsCall(
       id: call.id,
       name: call.name,
       time: call.time,
@@ -312,6 +384,50 @@ class StatsFolder {
       isError: failed,
       chars: resultText.length,
     );
+    // 回写它所属的那一步（可能已经不是当前步）。
+    final _StepAccum? owner = _callOwners[id];
+    if (owner != null) owner.calls[id] = updated;
+    _callIndex[id] = updated;
+    // 若该步早就被封存成不可变 StatsStep，按 callId 就地替换它。
+    if (owner != null) _patchSealedStep(owner.turn, owner.step, updated);
+  }
+
+  /// 把某步已封存（已 `_flush()` 过）的 `calls` 里那条调用替换成 [updated]。
+  ///
+  /// 封存后 `StatsStep` 是不可变的，所以这里是**整条重建**该步并替换进 `_turns`；
+  /// 每步的调用数极少（通常 0~3 个），重建成本可以忽略。
+  void _patchSealedStep(int turn, int step, StatsCall updated) {
+    final List<StatsStep>? steps = _turns[turn];
+    if (steps == null) return;
+    for (int i = 0; i < steps.length; i++) {
+      final StatsStep s = steps[i];
+      if (s.step != step) continue;
+      final List<StatsCall> calls = <StatsCall>[
+        for (final StatsCall c in s.calls) if (c.id == updated.id) updated else c,
+      ];
+      // 该步的聚合列（toolMs/chars/errors/pending）依赖 calls，一并重算。
+      int? toolMs;
+      int chars = 0;
+      int errors = 0;
+      int pending = 0;
+      for (final StatsCall c in calls) {
+        if (c.resultTime == null) {
+          pending += 1;
+        } else {
+          toolMs = (toolMs ?? 0) + (c.durationMs ?? 0);
+          chars += c.chars;
+          if (c.isError) errors += 1;
+        }
+      }
+      steps[i] = s.copyWith(
+            calls: calls,
+            toolMs: toolMs,
+            toolPending: pending,
+            toolOutputChars: chars,
+            toolErrors: errors,
+          );
+      return;
+    }
   }
 }
 /// 一步折叠中途的可变累加态。

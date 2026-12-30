@@ -11,6 +11,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -23,6 +24,26 @@ namespace dsh::schedule {
 
 /// 一条定时任务。字段与 wire 的 ScheduleCatalogEntry 一一对应，
 /// 一部分只在特定 kind 下有意义（见 ToJson 的分支）。
+/// 创建目标（原版 storage.ts 的 ScheduleStoredCreate / ScheduleDestination，域 v3）。
+///
+///   * workspace ：会话从该工作区环境的主目录开始，并归属该工作区；
+///   * directory ：会话从该目录开始，**不归属任何工作区**（不按目录反查工作区）；
+///   * none      ：一切取 Host 缺省（原版 kind:'default'）。
+/// 一个创建目标至多带 workspace / cwd 之一；二者皆无即 none。
+enum class CreateDestinationKind { none = 0, workspace, directory };
+
+/// 一条任务的创建目标。
+struct CreateTarget {
+  CreateDestinationKind kind = CreateDestinationKind::none;
+  std::string workspace_id;  ///< kind==workspace
+  std::string cwd;           ///< kind==directory
+  std::string agent_preset;  ///< 可空：缺省用 Host 默认预设
+
+  /// 是否为「旧版本用目录指定工作区」的形态（原版 legacyDirectoryOf）。
+  /// 只有从 v1/v2 文件读回的 directory 才是；v3 写入的 directory 不是。
+  bool legacy_directory = false;
+};
+
 struct Task {
   std::string id;        ///< 'schedule-<uuid>'
   std::string kind;      ///< after / at / every / daily / weekly
@@ -52,6 +73,9 @@ struct Task {
   ///              激活不到才用它作为新会话的 id 创建；
   ///   'new'      恒为空（每次触发新开一个，不预留）。
   std::string target_session_id;
+  /// 创建目标（域 v3）。session 档不读它；new_once / new 读它。
+  /// 旧版本只存 create.cwd（没有 destination），读回时 legacy_directory=true。
+  CreateTarget target_create;
   std::string status;           ///< 'active' | 'paused' | 'ended'
   std::int64_t scheduled_at_ms = 0;  ///< 下一次触发（UTC 毫秒）
   std::int64_t created_at_ms = 0;
@@ -70,6 +94,8 @@ struct Task {
 struct DeliveryPlan {
   /// 本次投递要用（必要时创建）的会话 id。
   std::string session_id;
+  /// 创建该会话时的目标（session 档为空）。装配层据此决定会话起始目录/归属。
+  CreateTarget create;
   /// true 表示这个 id 可能还没有会话：找不到就用它来创建（原版 :437-447 先
   /// activate 预留会话，激活不到才 createAgent(sessionId)）。false 表示必须已存在。
   bool create_if_missing = false;
@@ -203,17 +229,55 @@ class ScheduleStore final {
   /// @returns 落盘失败时回滚内存并返回错误；任务不存在返回 kNotFound。
   Status BindDeliveredSession(const std::string& id, const std::string& session_id);
 
+  /// 装配层注入「某 workspaceId 是否存在」。未注入时 create/edit 跳过该校验。
+  void SetWorkspaceExists(std::function<bool(const std::string&)> exists);
+
+  /// 旧目录型创建目标的迁移（原版 workspace-targets.ts:adoptWorkspaceTargets）。
+  ///
+  /// 对每条 legacy_directory 的 new_once/new 目标：若**恰好一个**工作区从该目录
+  /// 开始（按主目录），把它改写成 workspace 目标并落盘；零个/多个就保持目录形态，
+  /// 下次再试。v3 写入的 directory **不参与**。
+  /// @param sole_main_directory 给目录，返回唯一从该目录开始的工作区 id；
+  ///        没有或不止一个返回空串。为空表示注册表未就绪，本轮不迁移。
+  /// @returns 至少改写了一条时返回 true（调用方据此发 schedule/changed）。
+  bool AdoptLegacyDirectoryTargets(
+      const std::function<std::string(const std::string&)>& sole_main_directory);
+
  private:
   /// @returns "<home>/schedules.json"。
   std::string FilePath() const;
 
-  /// 落盘；调用方必须已持锁，避免与 public Save() 自锁。
+
+  /// 锁外入口：自己取一次快照（mutex_ 唯一的加锁点）后写盘。供 Save() 与迁移用。
   Status WriteLocked() const;
+
+  /// **调用方已持 mutex_** 时用这个：不再加锁（mutex_ 非递归，重入会崩）。
+  Status WriteLockedNoRelock() const;
+
+  /// 纯写盘：只序列化+落盘，不碰 mutex_。
+  Status WriteSnapshot(const std::vector<Task>& snapshot) const;
 
   mutable std::mutex mutex_;
   std::string home_dir_;
   std::vector<Task> tasks_;
+  /// 创建时校验 workspace 是否存在（原版 validateTarget：arming 拒 invalid_rule）。
+  /// 为空表示未装配（此时不做该校验，行为与改动前一致）。
+  std::function<bool(const std::string& workspace_id)> workspace_exists_;
 };
+
+/// 把调用方给的目录规范化成**可与工作区主目录比对**的规范值。
+///
+/// 与 `WorkspaceStore` 的路径口径逐条一致（workspace.cc 的 CanonicalizeStoredDirectory）：
+///   1. 用 u8string 做 UTF-8 桥（Windows 上 path::string() 会落回 ANSI 代码页）；
+///   2. `weakly_canonical`（解析符号链接、容忍末段缺失）；
+///   3. 失败退回 `lexically_normal`（纯词法：消 `.`/`..`/重复分隔符/尾斜杠）。
+///
+/// 为什么必须是同一口径：`WorkspaceStore::CountStartingIn` 按约定**不**规范化输入，
+/// 而 `ResolveByPath` 会先规范化；旧记录里的 cwd 带尾斜杠或 `..` 时，不先规范化就
+/// 会出现「数到 0 个工作区、却又能被 ResolveByPath 命中」的不一致。
+/// @param directory 原始目录文本（可带尾斜杠、`.`、`..`）。
+/// @returns 规范文本；空输入或无法得到规范值时返回空串。
+std::string CanonicalScheduleDirectory(const std::string& directory);
 
 /// @returns 严格晚于 after_now_ms 的下一次触发时刻（UTC 毫秒）。
 /// at 返回其本身；after 若原定时刻已过则从现在重新计时；数据非法时退回

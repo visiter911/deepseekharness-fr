@@ -10,11 +10,13 @@ import '../dsh/composer_draft.dart' show ComposerDraft, ComposerDraftStore;
 import '../dsh/composer_hint.dart'
     show ComposerClaim, composerPlaceholder, ghostHintFor;
 import '../dsh/composer_quote.dart' show QuoteInsertion, quoteInsertText;
+import '../dsh/inbox_queue.dart' show InboxActionKind, InboxItem, InboxPlacement;
 import '../dsh/icons.dart';
 import '../dsh/model_setup.dart';
 import '../dsh/models.dart';
 import '../dsh/reference_item.dart';
 import '../dsh/session_info.dart';
+import '../dsh/workspace_info.dart';
 import '../dsh/slash_command.dart';
 import '../dsh/paths.dart';
 import '../dsh/attachment_picker.dart'
@@ -33,7 +35,8 @@ import '../dsh/chat_process_seat.dart'
         scanProcessGroups,
         turnProcessSeat;
 import '../dsh/process_groups.dart'
-    show ProcessGroup, ProcessRoot, isProcessMember;
+    show ProcessGroup, ProcessRoot, isProcessMember,
+        processGroupSignatureAt, computeTurnProcessAnchors;
 import '../dsh/turn_process.dart' show TurnProcessInfo;
 import '../dsh/theme.dart';
 import 'agent_preset.dart';
@@ -42,6 +45,7 @@ import 'approval_panel.dart';
 import 'chat_metrics.dart';
 import 'chat_row.dart';
 import 'composer_controls.dart';
+import 'edit_workspace_dialog.dart';
 import 'context_meter.dart';
 import 'queue_dock.dart';
 import 'recovery_card_view.dart';
@@ -164,6 +168,7 @@ class ChatPage extends StatefulWidget {
     required this.token,
     this.sessionId,
     this.bridgeTransport,
+    this.testClient,
   });
 
   /// 内核地址，例如 http://127.0.0.1:18099
@@ -178,6 +183,12 @@ class ChatPage extends StatefulWidget {
 
   /// 可选的既有会话 id；为空则新建。
   final String? sessionId;
+
+  /// 测试入口：注入一个已装配好的客户端（跳过 `connect`，不连内核）。
+  ///
+  /// 生产路径恒为 null。存在的理由：轮末 UI、行缓存命中等断言需要**真实
+  /// ChatPage 的整页布局**，而 `initState` 会真连内核。
+  final DshClient? testClient;
 
   @override
   State<ChatPage> createState() => _ChatPageState();
@@ -509,13 +520,25 @@ class _ChatPageState extends State<ChatPage> {
   @override
   void initState() {
     super.initState();
-    _client = DshClient(
-      baseUrl: widget.baseUrl,
-      bridgeTransport: widget.bridgeTransport,
-    );
+    _client = widget.testClient ??
+        DshClient(
+          baseUrl: widget.baseUrl,
+          bridgeTransport: widget.bridgeTransport,
+        );
     _client.addListener(_onClientChanged);
     _scroll.addListener(_onScroll);
     _input.addListener(_onInputChanged);
+    if (widget.testClient != null) {
+      // 测试注入：不连内核（`_connect` 会真开 WebSocket / 做 cookie 交换）。
+      // 还要把注入客户端已折叠的行画出来：
+      //   * 同步草稿会话与目标（躲开「会话变了就重拉」那一支）；
+      //   * 用一次客户端通知驱动首帧重建。
+      _seenSessionId = _client.sessionId;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) setState(() {});
+      });
+      return;
+    }
     // 把「连接源」交给 client：原版 `ConnectionController` 自己持有 source，
     // `reconnect()`（`dsh-client-connection/src/client/connection.ts:112-121`）
     // 是自我驱动的——置 connecting、丢在途 generation、重新开连接。
@@ -964,9 +987,19 @@ class _ChatPageState extends State<ChatPage> {
       }
     }
     if (!mounted || sid == null || sid == _draftSessionId) return;
+    // 读盘前先记下「此刻输入框里是什么」：读的过程中用户可能已经在新会话里
+    // 开始打字（或输入法正在组词），读完直接覆盖会把新输入整段冲掉。
+    final String textBeforeRead = _input.text;
     final ComposerDraft saved = await _draftStore.read(sid);
     if (!mounted || _client.sessionId != sid) return;
     _draftSessionId = sid;
+    // 只有「输入框仍与读盘前完全一致」时才回灌存档：
+    //   * 用户已经动过 → 保留用户的新输入，不覆盖；
+    //   * 原版同理（草稿回灌只在切换那一瞬间做，之后输入归用户）。
+    if (_input.text != textBeforeRead) {
+      _skillCatalog.warm(sid);
+      return;
+    }
     // 回灌期间不重算触发词：文本是整体替换，不是用户敲的。
     _input.removeListener(_onInputChanged);
     _input.value = TextEditingValue(
@@ -1132,7 +1165,10 @@ class _ChatPageState extends State<ChatPage> {
   /// 编辑目标：弹一个输入框，提交走 `goals/edit`（没有目标时走 `goals/create`）。
   Future<void> _editGoal(DshPalette pal) async {
     final controller = TextEditingController(text: _client.goal?.objective ?? '');
-    final text = await showDialog<String>(
+    // 对话框关闭后必须释放（审计 #25：每次点「编辑目标」都新建一个 controller）。
+    final String? text;
+    try {
+      text = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('目标'),
@@ -1154,7 +1190,11 @@ class _ChatPageState extends State<ChatPage> {
           ),
         ],
       ),
-    );
+      );
+    } finally {
+      // 对话框已关闭：临时 controller 必须释放（审计 #25）。
+      controller.dispose();
+    }
     if (text == null || text.isEmpty) return;
     final op = _client.goal == null ? 'create' : 'edit';
     await _runGoalAction(
@@ -1395,19 +1435,18 @@ class _ChatPageState extends State<ChatPage> {
                               _toBottom(pal),
                               // 轮次导航轨道 —— 原版 TurnNavigator 是 transcript 的
                               // **兄弟节点**（ChatView.tsx:231-241），叠在列表右侧。
-                              // 原版要求 `items.length >= 2` 才画（:227），且轮次要
-                              // 从 turnOutline 投影来；本内核无该投影，用已折叠的行
-                              // 派生（client.turnRailItems），口径见那里的注释。
+                              // 原版要求 `items.length >= 2` 才画（:227）。
+                              //
+                              // 数据源照原版 `turn-rail-items.ts:63-89`：每一轮来自
+                              // Host 的 `turnOutline` 投影（标题/预览 + turn/start 的 seq
+                              // 锚点），已载入窗口的行再补充更丰富的预览与 loaded 锚点。
+                              // 本内核不推 projection，所以客户端按原版同一套 apply 规则
+                              // 折一份（lib/dsh/turn_outline.dart），两者在
+                              // `DshClient.turnRailItems` 里合并 —— 不再是「按 turnId 反推
+                              // 的占位刻度」。
                               if (_viewTab == 0 && rows.isNotEmpty)
                                 TurnNavigator(
-                                  items: [
-                                    for (final it in _client.turnRailItems)
-                                      TurnRailItem(
-                                        turn: it.turn,
-                                        prompt: it.prompt,
-                                        response: it.response,
-                                      ),
-                                  ],
+                                  items: _client.turnRailItems,
                                   activeTurn: _client.turnRailItems.isEmpty
                                       ? null
                                       : _client.turnRailItems.last.turn,
@@ -2172,6 +2211,25 @@ class _ChatPageState extends State<ChatPage> {
             selected: w.id == selected,
             onTap: () => _client.selectWorkspace(w.id),
           ),
+        // 已选工作区时给「编辑工作区…」（0.4：原版 `project.edit` 取代了
+        // 旧的 `workspace.rename` 菜单项，`ui-workspace/locales.ts` 的
+        // `project.edit` =「编辑工作区…」）。
+        if (current != null)
+          DshMenuEntry.action(
+            label: '编辑工作区…',
+            iconPath: DshIcons.folderOpen,
+            iconViewBox: DshIcons.folderOpenVb,
+            onTap: () => _editWorkspace(current),
+          ),
+        // 「删除工作区」（0.4：原版 `workspace.delete` 菜单项，id 是 `delete`、
+        // `danger: true`、`separatorBefore: true`；文案 `delete.workspace`）。
+        if (current != null)
+          DshMenuEntry.action(
+            label: DeleteWorkspaceLabels.title,
+            iconPath: DshIcons.close,
+            iconViewBox: DshIcons.closeVb,
+            onTap: () => _deleteWorkspace(current),
+          ),
         // 动作行：新建工作区 + 全访问。
         DshMenuEntry.action(
           label: '新建工作区…',
@@ -2190,6 +2248,37 @@ class _ChatPageState extends State<ChatPage> {
     );
   }
 
+  /// 编辑工作区（0.4：原版 `project.edit` / `UiWorkspace.editProject`）——
+  /// 改名 + 文件夹列表，走 `workspace/edit` 与 `workspace/updateEnvironment`。
+  /// 编辑后主目录可能变，`@` 引用与工具执行都跟着 `currentWorkspacePath` 走。
+  Future<void> _editWorkspace(WorkspaceInfo workspace) async {
+    final EditWorkspaceResult? result = await showEditWorkspaceDialog(
+      context,
+      client: _client,
+      workspace: workspace,
+    );
+    if (!mounted || result == null) return;
+    if (!result.foldersChanged && !result.titleChanged) return;
+    // 主目录变了：重新拉一次目录候选，避免 @ 菜单还挂着旧目录。
+    setState(() => _references = const <ReferenceItem>[]);
+  }
+
+  /// 删除工作区（0.4：原版 `workspace.delete` -> 确认对话框 -> `workspace/delete`）。
+  ///
+  /// 只删注册与环境，目录与会话记录保留（原版 `delete.desc` 的原话）；删除成功后
+  /// `client.deleteWorkspace` 已同步摘行并把选中回落到第一项，这里只给一句提示。
+  Future<void> _deleteWorkspace(WorkspaceInfo workspace) async {
+    final bool ok = await showDeleteWorkspaceDialog(
+      context,
+      client: _client,
+      workspace: workspace,
+    );
+    if (!mounted || !ok) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('已删除工作区：${workspace.label}')),
+    );
+  }
+
   /// 新建工作区：弹出输入框让用户给一个绝对路径。
   ///
   /// 为什么不用系统目录选择器：Android 的 SAF 返回的是 content:// URI，
@@ -2197,7 +2286,9 @@ class _ChatPageState extends State<ChatPage> {
   Future<void> _newWorkspace() async {
     final pal = DshPalette.of(context);
     final controller = TextEditingController();
-    final path = await showDialog<String>(
+    final String? path;
+    try {
+      path = await showDialog<String>(
       context: context,
       builder: (ctx) => Dialog(
         backgroundColor: pal.bgBase,
@@ -2287,7 +2378,11 @@ class _ChatPageState extends State<ChatPage> {
           ),
         ),
       ),
-    );
+      );
+    } finally {
+      // 对话框已关闭：临时 controller 必须释放（审计 #26）。
+      controller.dispose();
+    }
     if (path == null || path.isEmpty) return;
     final err = await _client.ensureWorkspace(path);
     if (!mounted) return;
@@ -2506,7 +2601,10 @@ class _ChatPageState extends State<ChatPage> {
   ///
   /// 第三位「是否轮末行」必须一起比对：同一条正文行在一轮中途还不是收尾行
   /// （后面还有 step），turn/end 之后才变成收尾行、要挂上动作行。
-  final Map<String, (ChatRow, Widget, bool)> _rowCache = {};
+  /// 行缓存：id -> (行对象, widget, 是否轮末行, 组键签名)。
+  /// 组键签名必须进缓存键：同一行可能从「非组锚点」变成「组锚点」，否则会复用
+  /// 旧的非组头 widget，那一行不画组头、组体又走零高度分支，整段过程内容消失。
+  final Map<String, (ChatRow, Widget, bool, String)> _rowCache = {};
 
   /// 缓存生效时的主题；主题一换整个缓存作废（ChatRowView 读 Theme.of）。
   bool? _cacheDark;
@@ -2597,7 +2695,11 @@ class _ChatPageState extends State<ChatPage> {
     final DshPalette pal = DshPalette.of(context);
     return RepaintBoundary(
       child: RowEntrance(
-        key: ValueKey('e-${row.id}'),
+        // 入场动画只在「新行」播一次：键是**值相等的稳定 key**（同一行 id → 同一个
+        // ValueKey），流式期间重建 widget 时 Element 照样复用、不重播淡入/上移。
+        // （不要用 ObjectKey 包一个每帧新建的字符串：ObjectKey 按 identical 比较，
+        // 每次都算新 key，反而会重建 Element 并重播动画。）
+        key: ValueKey<String>('entrance-${row.id}'),
         child: ChatRowView(
           key: ValueKey(row.id),
           row: row,
@@ -2642,6 +2744,32 @@ class _ChatPageState extends State<ChatPage> {
     );
   }
 
+  /// 行缓存命中/未命中的次数。
+  ///
+  /// 诊断用（闪屏排查）：每来一个流式 chunk 就该命中一次 —— 未命中意味着整块
+  /// widget 被重造、Element 也可能被替换。只在 `_testStatsKey` 记录时生效的
+  /// 写法会牵扯测试夹具，这里直接计数（两次自增的开销可忽略）。
+  int rowCacheHits = 0;
+  int rowCacheMisses = 0;
+
+  /// 过程组展示状态签名是否**变化**的计数（诊断：轮末/流式一次的失效是否真的发生）。
+  int rowCacheGroupSigChanges = 0;
+  /// 上一次整表扫描的组状态签名（
+  /// `K=closed|running|runningDetail|counts|turnInfo` 拼成的整表串）。
+  String _lastGroupStateSig = '';
+
+  /// 行**可变状态**签名（running/failed/文本长度）：流式/工具落定会**就地修改**
+  /// ChatRow（identity 不变），只比 identity 同样会把旧 widget 留下。
+  String _lastRowStateSig = '';
+
+  int get debugRowCacheGroupSigChanges => rowCacheGroupSigChanges;
+
+  /// 主 isolate 每接收一个持久事件/流式帧时自增（测试据此确认「处理了几个 chunk」）。
+  int get debugRowCacheHits => rowCacheHits;
+  /// 诊断：当前整轮开合选择。
+  Map<String, bool> get debugTurnChoices => Map<String, bool>.from(_turnProcessChoices);
+  int get debugRowCacheMisses => rowCacheMisses;
+
   Widget _list(List<ChatRow> rows, DshPalette pal, ChatMetrics metrics,
       {bool running = false}) {
     // 过程组的两路结果（原版 process-groups.ts:94-96 的 roots + snapshots）。
@@ -2671,12 +2799,48 @@ class _ChatPageState extends State<ChatPage> {
       final alive = {for (final r in rows) r.id};
       _rowCache.removeWhere((id, _) => !alive.contains(id));
     }
+    // 行对象的**可变态**变了（running 标志被就地改写、文本增长）也要重画：
+    // 流式期间内核/客户端会 `copyWith` 或就地改同一行实例，identity 相等本身
+    // 说明不了「内容没变」。签名只取轻量的可变字段。
+    final String rowStateSig = <String>[
+      for (final ChatRow r in rows)
+        '${r.id}|${r.running}|${r.failed}|${r.text.length}|${r.reasoning.length}',
+    ].join('\u0002');
+    if (rowStateSig != _lastRowStateSig) {
+      _lastRowStateSig = rowStateSig;
+      _rowCache.clear();
+    }
+    // 组**展示状态**整表签名。
+    //
+    // 为什么在 _list 层判：过程组容器与组头都是由 itemBuilder 现造 widget，
+    // 而行缓存只认「这一行的 row 对象/tail/组键」—— 组 closed/summary 变了、
+    // 但首成员行没变，缓存仍会把「正在运行命令 · pwsh」的旧 widget 原样复用
+    // （1.9.41 真机：轮结束之后该文案一直挂着）。组状态一变就整表作废，
+    // 层数最少、也不会漏掉「组头 StableText 的内部状态」。
+    final String groupStateSig = <String>[
+      for (final ProcessGroup g in scanGroups.groups.values)
+        '${g.key}:${g.closed}|${g.summary.running}|${g.summary.runningDetail}|'
+            '${g.summary.counts.length}|${g.members.length}',
+    ].join('\u0002');
+    if (groupStateSig != _lastGroupStateSig) {
+      _lastGroupStateSig = groupStateSig;
+      rowCacheGroupSigChanges++;
+      _rowCache.clear();
+      // 行对象可能在流式期间被**就地修改**（running 标志），identity 相等也说明
+      // 不了内容一样；组状态一变就整表重造，顺带把这类就地修改一并清掉。
+    }
     // 组键表：每个组只登记首成员（顺序与组体一致，原版 `GroupSnapshot.members`）。
     for (final ProcessGroup group in scanGroups.groups.values) {
       if (group.members.isEmpty) continue;
-      groupKeyAt[group.members.first] = group.key;
+      // 同一行可能既是上一段末行、又是这一组的首成员（「正文 → 工具 → 正文 →
+      // 工具」把一轮切成多组），这时本行要渲染成「上一组 + 本组」两段。
+      final String first = group.members.first;
+      final String? prev = groupKeyAt[first];
+      groupKeyAt[first] = prev == null ? group.key : '$prev\u0000${group.key}';
     }
     _groupKeyAt = groupKeyAt;
+    // 整轮过程控件的锚点：每轮一个（见 `_computeTurnProcessAnchors`）。
+    _turnProcessAnchorAt = _computeTurnProcessAnchors(rows);
     // 成员行按 id / 下标反查（组头构建时后序成员还没进 itemBuilder）。
     final Map<String, ChatRow> rowById = <String, ChatRow>{};
     final Map<String, int> rowIndexById = <String, int>{};
@@ -2738,12 +2902,17 @@ class _ChatPageState extends State<ChatPage> {
         final row = rows[i];
         final tail = _isTurnTail(rows, i);
         final cached = _rowCache[row.id];
-        // 缓存键同时看「是否轮末」：同一条正文行在一轮里可能先不是收尾行
-        // （后面还有 step），该轮结束后才变成收尾行。
+        // 缓存键同时看「是否轮末」与「本次组键」：同一行可能先不是收尾行、先不是
+        // 任何组的首成员，之后才变成其中之一。
+        final String groupSig =
+            '${processGroupSignatureAt(rows, row.id)}\u0001${_groupRenderSig(scanGroups, row.id)}';
+        // 诊断计数（流式闪屏排查用）：命中 = 直接复用上一帧 widget；未命中 = 重造。
         if (cached != null && identical(cached.$1, row) && cached.$3 == tail
-            && !_isProcessHeaderAnchor(rows, i)) {
+            && cached.$4 == groupSig) {
+          rowCacheHits++;
           return cached.$2;
         }
+        rowCacheMisses++;
         // RepaintBoundary：每行独立图层，滚动时复用已栅格化的位图。
         // RowEntrance：新行淡入 + 上移 8px，同一个 key 只播一次。
         final Widget body = _rowBody(row, tail: tail);
@@ -2764,8 +2933,8 @@ class _ChatPageState extends State<ChatPage> {
           );
         }
         final Widget result;
-        final String? groupKey = _processGroupKeyAt(rows, i);
-        if (groupKey != null) {
+        final List<String> groupKeys = _processGroupKeysAt(rows, i);
+        if (groupKeys.isNotEmpty) {
           // 过程组：组头把整轮控件（TurnProcessView）画在**组头位置**，组体是本组
           // 的成员行。原版 `ChatGroupSeat.tsx:133-208` 就是这个两段结构，
           // 组头组件是 `ProcessGroupHeader`（:93-130）。
@@ -2781,7 +2950,12 @@ class _ChatPageState extends State<ChatPage> {
           // + `TurnProcessNodeView.tsx:14` 的 `open = !foldable || foldOpen`）：
           // ProcessGroupView 自己不订阅整轮开合，所以这里先按 seat 算一次初值，
           // 之后读者点组头即翻转（`ChatGroupSeat.tsx:138` 的 useDisclosure）。
+          // 整轮控件只在该轮**首个过程成员**所在行画一次（`_turnProcessAnchorAt`）：
+          // 一轮只有一个整轮控件，而过程组一轮可以有多个，两者不同层级。
+          final List<Widget> blocks = <Widget>[];
+          for (final String groupKey in groupKeys) {
           final ProcessGroup group = scanGroups.groups[groupKey]!;
+          // **不要**在闭包里藏 diagnostics（见下）。
           final TurnProcessSeat seat = turnProcessSeat(
             memberCount: group.members.length,
             info: turnInfo,
@@ -2801,14 +2975,15 @@ class _ChatPageState extends State<ChatPage> {
             members.add(_rowBody(member,
                 tail: _isTurnTail(rows, memberIndex)));
           }
-          result = Column(
+          blocks.add(Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              TurnProcessView(
-                seat: seat,
-                info: turnInfo,
-                onToggle: () => _toggleTurnProcess(group.turn),
-              ),
+              if (_turnProcessAnchorAt[group.turn] == row.id)
+                TurnProcessView(
+                  seat: seat,
+                  info: turnInfo,
+                  onToggle: () => _toggleTurnProcess(group.turn),
+                ),
               ProcessGroupView(
                 key: ValueKey<String>('g-${group.key}'),
                 group: group,
@@ -2818,14 +2993,37 @@ class _ChatPageState extends State<ChatPage> {
                 // 而整轮控件是组头**之上**的一行（`TurnProcessNodeView.module.css:10`
                 // 自己的底部分隔线正好收住它），两行顺序与原版节点顺序一致。
                 header: ProcessGroupHeader(
+                  // 组状态（closed / running / 标题）一变就换 state：ProcessGroupHeader
+                  // 内部用 StableText 保留最短展示时间，而它的 wish 只在 state 存活
+                  // 期间有效；Element 被复用就永远停在旧文案（「正在运行命令 · pwsh」）。
+                  key: ValueKey<String>(
+                      'gh-${group.key}-$turnInfo-${group.closed}-${group.summary.running}-'
+                      '${group.summary.counts.length}-${seat.effectiveOpen}'),
                   group: group,
                   open: seat.effectiveOpen && seat.canCollapse,
                   onToggle: () => _toggleTurnProcess(group.turn),
                 ),
+                // 组体可见性的事实仍是 seat.effectiveOpen（live 轮的组默认展开 ——
+                // live 时 foldable=false / canCollapse=false，header.open 恒 false，
+                // 不能拿 header.open 当组体开合）。
+                // 修复点：ProcessGroupView 现在会在这个值**变化**时同步 _open
+                // （didUpdateWidget），于是「轮结束 → seat.effectiveOpen 变 false →
+                // 组体收起」与「读者点开 → 宿主翻转 storedOpen → effectiveOpen 变 true
+                // → 组体展开」走的是同一条事实，点击不再只改行距。
                 initiallyOpen: seat.effectiveOpen,
+                // 组状态（closed / running / 标题）变了就换一个组头 state：
+                // 否则 StableText 的最小展示时间会一直停在旧文案（见 ProcessGroupView）。
+                groupVersion: '$turnInfo|${group.closed}|${group.summary.running}|'
+                    '${group.summary.runningDetail}|${group.summary.counts.length}',
                 liveProcessDetail: policy.liveProcessDetail,
               ),
             ],
+          ));
+          }
+          result = Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: blocks,
           );
         } else if (memberRow) {
           // 组体还没填到这一行（越界保护）：组成员仍是零高度，不能画两遍。
@@ -2833,10 +3031,52 @@ class _ChatPageState extends State<ChatPage> {
         } else {
           result = inner;
         }
-        _rowCache[row.id] = (row, result, tail);
+        // 缓存键带上组键签名：同一行可能从「非组锚点」变成「组锚点」（流式正文
+        // 落定后又接了工具调用）。漏了它就会复用旧的非组头 widget，该行不画组头，
+        // 而组体仍走零高度分支 —— 整段过程内容消失。
+        _rowCache[row.id] = (
+          row,
+          result,
+          tail,
+          // 组容器缓存键必须带上「组的展示状态」：轮结束后 group.closed / summary
+          // 会变（running 清空、标题换成完成摘要），而首成员 ChatRow 身份不变、
+          // 组键签名也不变 —— 只比前两项就会把「正在运行命令 · pwsh」的旧组头
+          // 一直留在界面上（真机 1.9.41 实测）。
+          '${processGroupSignatureAt(rows, row.id)}\u0001${_groupRenderSig(scanGroups, row.id)}',
+        );
         return result;
       },
     );
+  }
+
+  /// 一行所挂组的**展示状态**签名（缓存键的一部分）。
+  ///
+  /// 组容器在首成员那一行一次性画出组头 + 组体；轮结束后 `closed` 从 false 变 true、
+  /// `summary.running/runningDetail` 被清空（标题从「正在运行命令 · pwsh」变
+  /// 「已运行命令」）—— 这些都不改变组键，也不改变首成员 ChatRow 的身份/文本，
+  /// 所以旧缓存键会让整页继续显示运行态。这里把「这一行挂的所有组」的
+  /// closed + 标题 + 成员数编进签名；另外把同一轮的整轮 seat 也算进去
+  /// （读者开合、canCollapse 会改变组体可见性）。
+  String _groupRenderSig(ProcessGroupsScan scan, String rowId) {
+    final parts = <String>[];
+    for (final String key in _processGroupKeysAtByRow(scan, rowId)) {
+      final ProcessGroup? g = scan.groups[key];
+      if (g == null) continue;
+      parts.add('$key|${g.closed}|${g.summary.running}|${g.summary.runningDetail}|'
+          '${g.members.length}|${_turnProcessChoices[g.turn]}');
+    }
+    return parts.join('\u0002');
+  }
+
+  /// 组键表查询（不依赖 itemBuilder 里算的 `_groupKeyAt` 是否已就绪）。
+  List<String> _processGroupKeysAtByRow(ProcessGroupsScan scan, String rowId) {
+    final out = <String>[];
+    for (final MapEntry<String, ProcessGroup> e in scan.groups.entries) {
+      if (e.value.members.isNotEmpty && e.value.members.first == rowId) {
+        out.add(e.key);
+      }
+    }
+    return out;
   }
 
   /// 本次构建的组键表：成员行 id -> 组键（只给每组**首条**成员登记）。
@@ -2846,8 +3086,20 @@ class _ChatPageState extends State<ChatPage> {
   /// 所以其余成员只进组体、不在列表里单独占一行。
   Map<String, String> _groupKeyAt = const <String, String>{};
 
-  String? _processGroupKeyAt(List<ChatRow> rows, int i) =>
-      _groupKeyAt[rows[i].id];
+
+  /// 本行要画出的组键（按组在轮内的顺序；空表 = 本行不是任何组的首成员）。
+  List<String> _processGroupKeysAt(List<ChatRow> rows, int i) {
+    final String? raw = _groupKeyAt[rows[i].id];
+    if (raw == null || raw.isEmpty) return const <String>[];
+    return raw.split('\u0000');
+  }
+
+  /// 本轮整轮过程控件的锚点行：`turnId -> 该轮首个过程成员的行 id`。
+  ///
+  /// 原版锚在 `controlAnchorSeq + processControl(-0.1)`（该轮首个过程证据之前），
+  /// 一个轮次只有一个；而过程组按「非过程行」切分，一轮可以有多个组。
+  /// 两者不是同一层级，所以整轮控件不能跟着「首个组」走。
+  Map<String, String> _turnProcessAnchorAt = const <String, String>{};
 
   /// 整轮开合（原版 `turnProcessOpen` / `setTurnProcessOpen`，`stores.ts:36-59`）。
   ///
@@ -2855,6 +3107,29 @@ class _ChatPageState extends State<ChatPage> {
   /// `(turn, answerStep)` 分组存，而本端一轮只有一个过程入口，
   /// 读者点过哪一轮就看哪一轮（`TurnProcessView` 的 `onToggle` 落在轮上）。
   final Map<String, bool> _turnProcessChoices = <String, bool>{};
+
+  /// 队列条上的操作（编辑 / 移除 / 引导）：转给它对应的 inbox 条目。
+  Future<void> _updateQueueItem(String itemId, QueueAction action) async {
+    final InboxItem? item = _client.inbox
+        .where((InboxItem i) => i.id == itemId)
+        .firstOrNull;
+    if (item == null) return;
+    final InboxActionKind kind;
+    switch (action.kind) {
+      case QueueActionKind.edit:
+        kind = InboxActionKind.edit;
+      case QueueActionKind.remove:
+        kind = InboxActionKind.remove;
+      case QueueActionKind.steer:
+        kind = InboxActionKind.steer;
+    }
+    await _client.updateQueue(item, kind: kind, text: action.text ?? '');
+  }
+
+  /// 队列操作失败的提示（原版 `notify`，`QueueDock.tsx:32`）。
+  void _notifyQueue({required bool error, required String text}) {
+    _client.noteNotice(text, error: error);
+  }
 
   void _toggleTurnProcess(String turn) {
     setState(() {
@@ -2870,27 +3145,16 @@ class _ChatPageState extends State<ChatPage> {
   /// 未设置时原版默认 detailed（`chat-settings.ts:56`）。
   final TranscriptViewMode _transcriptView = TranscriptViewMode.detailed;
 
-  /// 本行是否是「本轮过程组头的锚点」—— 即本轮**第一条过程行**。
+  /// 整轮过程控件的锚点表（实现与口径见 `process_groups.dart` 的
+  /// [computeTurnProcessAnchors]）。
   ///
-  /// 原版把整轮过程控件（`turn-process` 节点）锚在
-  /// `controlAnchorSeq + CHAT_SYNTHETIC_SEQ_OFFSETS.processControl`（-0.1），
-  /// 也就是**紧贴该轮首个过程证据之前**（`turn-process.ts:334-340`）。
-  /// 手机上不做虚拟节点，改为在渲染这一行时把组头画在它上面，等价且更简单：
-  /// 组头因此永远在过程内容上方，不会像早先那样钉在整段对话末尾。
-  ///
-  /// 过程行 = [isProcessMember] 为真的行（工具调用 / 思考 / 压缩 / 变更卡 …）。
-  /// 本轮没有过程行时（纯回复轮次）不画组头，与原版「仅含元数据的轮次不会
-  /// 产生空组」（README.zh.md:219）同口径。
-  bool _isProcessHeaderAnchor(List<ChatRow> rows, int i) {
-    if (i < 0 || i >= rows.length) return false;
-    if (!isProcessMember(rows[i].kind)) return false;
-    // 往前找同轮次的行：只要本行之前（同一轮内）已经出现过过程行，就不是首条。
-    for (var j = i - 1; j >= 0; j--) {
-      if (rows[j].turnId != rows[i].turnId) break;
-      if (isProcessMember(rows[j].kind)) return false;
-    }
-    return true;
-  }
+  /// 原版 `turn-process` 节点锚在 `controlAnchorSeq + processControl(-0.1)`，
+  /// 即该轮**首个过程证据之前**，**整轮只有一个**；而过程组按「非过程行」
+  /// 切分，一轮可以有多个组。两者不是同一层级 —— 早先把整轮控件画在「首个
+  /// 组」的组头位，轮内出现「正文 → 工具 → 正文 → 工具」时，「…，正在思考
+  /// 下一步」就被夹在了第一段正文与第二批工具之间。
+  Map<String, String> _computeTurnProcessAnchors(List<ChatRow> rows) =>
+      computeTurnProcessAnchors(rows);
 
   /// 这一行是否是本轮收尾的助手行（原版 turn-tail 的 closing 节点）。
   ///
@@ -3284,17 +3548,25 @@ class _ChatPageState extends State<ChatPage> {
           // 队列 dock —— 原版 `QueueDock.tsx:397-401` 挂在 `conversation.input.dock`，
           // order 20，位置在输入卡**上方**（GoalBar / ApprovalPanel / QuestionPanel 之后）。
           //
-          // 本内核没有 inbox / next-step 队列（证据：dsh-core-cpp/src/questions/
-          // include/dsh/questions/question_answer.h:62-63 明写「本内核没有
-          // inbox / next-step 队列」），所以 items 必须是空的 —— 传空即走原版
-          // `QueueDock.tsx:136` 的 `rowCount === 0 → return null` 整块不画。
-          // 不传假数据：队列一行都不会出现，与原版「队列空」的渲染结果一致。
+          // 数据来自 inbox 投影（`client.inbox`，解析口径见 `dsh/inbox_queue.dart`）；
+          // 内核不推该帧时列表为空，`QueueDock` 走 `QueueDock.tsx:136` 的
+          // `rowCount === 0 → return null` 整块不画 —— 与原版「队列空」一致。
           if (!trigger)
             QueueDock(
-              items: const <QueueItem>[],
+              items: <QueueItem>[
+                for (final InboxItem item in _client.inbox)
+                  if (item.placement == InboxPlacement.queued)
+                    QueueItem(
+                      id: item.id,
+                      textBlocks: <String>[item.text],
+                      nonTextBlocks: item.nonTextBlocks,
+                    ),
+              ],
               // 原版 composer_enter === 'queue' 才谈得上排队；本内核该设置默认 queue
               // （settings/endpoints.cc:374）。
               running: _client.streaming,
+              updateQueue: _updateQueueItem,
+              notify: _notifyQueue,
             ),
           // 输入框底部 dock 已移到卡片**外**（见 _composerDock 与其上方注释）：
           // 原版 `InputBar.tsx:602-607` 的 `<div className={css.dock}>` 是 `.card` 关闭

@@ -77,6 +77,7 @@ const Map<String, SubCallActivity> kToolActivities = <String, SubCallActivity>{
   'cua_run_code': SubCallActivity.commands,
   'web_search': SubCallActivity.web,
   'web_fetch': SubCallActivity.web,
+  'image_search': SubCallActivity.web,
   'subagent': SubCallActivity.agents,
   'list_subagent_models': SubCallActivity.agents,
   'list_agents': SubCallActivity.agents,

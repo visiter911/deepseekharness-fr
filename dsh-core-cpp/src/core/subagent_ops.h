@@ -41,6 +41,28 @@ bool IsListAgentsTool(const std::string& name);
 /// 树容量上限（原版 `maxActiveSubagents` 默认 8，manager.ts:791-798 的 rootPool 按树根分池）。
 constexpr int kMaxActiveSubagents = 8;
 
+// ---------------------------------------------------------------- fork 继承点（P3）
+//
+// 上游依据：dsh-v0.4.0-rc.1 的 0e637d5766「fork 时继承本轮已完成步骤的上下文 (#11034)」
+// 最终形态（该提交中途引入过 FORK_REQUIRES_ACTIVE_STEP，**随后在同一个提交里被移除**，
+// 改为「插件在 step 外 fork 也允许」），所以本内核**不实现**那个错误码。
+//   manager.ts 的 forkPoint：
+//     const { openTurnStartSeq, lastStepBoundary: step } = turnBoundaryOf(session)
+//     const inStep = openTurnStartSeq !== null && step?.kind === 'start' && step.seq > openTurnStartSeq
+//     const end = inStep ? step.seq : session.seq
+//     return end === 0 ? null : SessionSeq(end - 1)
+// 语义：
+//   * **父在某个 step 内**（已有 step/start 且它开在当前的 turn/start 之后）：
+//     子级继承到该 step/start **之前**的一切 —— 即「本轮已完成的步骤」，把当前这步
+//     的整个工具批（与它之后的事件）留给父级独占；
+//   * **父不在 step 内**（空闲/轮间/首轮尚未开始）：继承到**最新事件**为止 ——
+//     包括本轮已结束的步骤、以及轮间发生的压缩等。
+//   * 一个事件都没有（end == 0）：不继承（新子级）。
+/// 实现住在 src/subagent 的独立小库（dsh_subagentfork，头文件
+/// dsh/subagentfork/fork_cut.h）：core 目标在 MSVC 下编不了，抽成独立库才能被
+/// dsh_tests 链接到。engine 侧调用时直接 include 那个头文件（见 engine.cc），
+/// 本头文件**不再依赖它**（core 的部分消费方没有那条 include 路径）。
+
 /// 名字序号的分配结果：序号（从 1 起单调递增）与「分配后活跃数」。
 ///
 /// 拆成纯函数是为了能直接测到 1.9.21 审计 #13 的行为（序号不复用），

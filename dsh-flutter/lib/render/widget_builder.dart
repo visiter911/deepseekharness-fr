@@ -250,7 +250,7 @@ class RenderStyle {
 
   /// animation 声明：交给 [_KeyframeAnimatedBox] 每帧重算（见 _applyKeyframePatch）。
   ///
-  /// 关键帧本体从 [AnimationRuntime.keyframeSheet] 按名字查。
+  /// 关键帧本体从 [buildTree] 传入的 `keyframeSheet` 按名字查。
   final List<CssAnimation> animations;
 
   /// 是否允许播放动画（系统设置了 prefers-reduced-motion: reduce 时为 false，
@@ -272,11 +272,16 @@ double radiansFromDegrees(double degrees) => degrees * math.pi / 180;
 
 /// 把一棵绝对坐标节点树渲染成 Widget；根的尺寸由 [RenderNode.width] /
 /// [RenderNode.height] 固定（即 CSS 视口大小）。
-Widget buildTree(RenderNode root) {
+/// [keyframeSheet] 是这棵树**自己的**样式表：`@keyframes` 只存在于样式表里，
+/// 而 lib/render 不认识 CssStyleSheet，所以由调用方（插件宿主）显式传入，
+/// 再沿节点树传到每个动画节点。**不能用全局静态**：页面上同时有多个宿主视图
+/// （多个 slot / 多个插件）时，后 build 的会把前一个的动画表覆盖掉，
+/// 已经起跑的节点读到的表与它的来源也不一致。
+Widget buildTree(RenderNode root, {CssStyleSheet? keyframeSheet}) {
   return SizedBox(
     width: root.width,
     height: root.height,
-    child: _buildNode(root, isRoot: true),
+    child: _buildNode(root, isRoot: true, keyframeSheet: keyframeSheet),
   );
 }
 
@@ -284,7 +289,11 @@ Widget buildTree(RenderNode root) {
 ///
 /// 有 transition / animation 的节点在这里分叉：静态节点直接构建，动效节点包一层
 /// [_AnimatedNodeBox]（用宿主自己的 Ticker 逐帧重算样式），见文件末尾的动效小节。
-Widget _buildNode(RenderNode node, {bool isRoot = false}) {
+Widget _buildNode(
+  RenderNode node, {
+  bool isRoot = false,
+  CssStyleSheet? keyframeSheet,
+}) {
   final RenderStyle style = node.style;
   // 动效判定以声明表为准（引擎按 transition / animation 长属性求值），
   // 解析后的 transitions / animations 只作为辅助（直接构造 RenderStyle 的测试用）。
@@ -293,13 +302,14 @@ Widget _buildNode(RenderNode node, {bool isRoot = false}) {
           style.animations.isNotEmpty ||
           _declaresMotion(style.declarations));
   if (!hasMotion || AnimationRuntime.staticOnly) {
-    return _buildNodeBox(node, style, isRoot: isRoot);
+    return _buildNodeBox(node, style, isRoot: isRoot, keyframeSheet: keyframeSheet);
   }
   return _AnimatedNodeBox(
     key: ValueKey<String>('render-anim-${node.id}'),
     node: node,
     isRoot: isRoot,
     style: style,
+    keyframeSheet: keyframeSheet,
   );
 }
 
@@ -316,7 +326,12 @@ bool _declaresMotion(Map<String, String> declarations) {
 /// 用给定样式构建一个节点的盒子（背景/边框/文本/子树 + transform/opacity）。
 ///
 /// [style] 一般就是 [RenderNode.style]；动效节点传的是逐帧算出来的插值样式。
-Widget _buildNodeBox(RenderNode node, RenderStyle style, {bool isRoot = false}) {
+Widget _buildNodeBox(
+  RenderNode node,
+  RenderStyle style, {
+  bool isRoot = false,
+  CssStyleSheet? keyframeSheet,
+}) {
   final size = Size(node.width, node.height);
 
   // 绘制顺序：paintOrder 升序。paintOrder 已由 layout 层把 z-index 与 DOM 顺序合成好，
@@ -324,7 +339,10 @@ Widget _buildNodeBox(RenderNode node, RenderStyle style, {bool isRoot = false}) 
   final orderedChildren = List<RenderNode>.of(node.children)
     ..sort((a, b) => a.paintOrder.compareTo(b.paintOrder));
 
-  final pseudoLayers = buildPseudoLayers(node, _buildNode);
+  final pseudoLayers = buildPseudoLayers(
+    node,
+    (RenderNode box) => _buildNode(box, keyframeSheet: keyframeSheet),
+  );
 
   final layers = <Widget>[
     // 各边宽度不同的边框没法用 BoxDecoration 的 Border 表达，用自绘层补在背景之上。
@@ -340,7 +358,7 @@ Widget _buildNodeBox(RenderNode node, RenderStyle style, {bool isRoot = false}) 
         top: child.y - node.y,
         width: child.width,
         height: child.height,
-        child: _buildNode(child),
+        child: _buildNode(child, keyframeSheet: keyframeSheet),
       ),
     // ::after 在内容之上。
     ...pseudoLayers.after,
@@ -410,17 +428,14 @@ Matrix4? _transformMatrix(RenderStyle style) {
 // @keyframes animation，两者的进度来源不同（过渡按属性、动画按关键帧），交给
 // 同一个纯 Dart 引擎算才不会互相覆盖；Ticker 只是「时间源」。
 
-/// 渲染层的动画运行时：全局 @keyframes 表与降级开关。
+/// 渲染层的动画降级开关。
 ///
-/// [keyframeSheet] 由宿主（plugin_host_view）在装载样式表时写入；为 null 时
-/// animation 声明不生效（transition 仍然工作）。
+/// @keyframes 表**不在这里**：它随 `buildTree(keyframeSheet: …)` 按节点树传入，
+/// 每个动画节点只认自己那棵树的表（多个插件视图同时渲染互不覆盖）。
 /// [staticOnly] 是给截图/回归测试用的总开关：置 true 后所有节点都不播放动画，
 /// 直接渲染终态，避免截出中间帧。
 class AnimationRuntime {
   AnimationRuntime._();
-
-  /// 全局 @keyframes 表。
-  static CssStyleSheet? keyframeSheet;
 
   /// true = 完全不播放动画（测试与 prefers-reduced-motion 的兜底）。
   static bool staticOnly = false;
@@ -434,6 +449,7 @@ class _AnimatedNodeBox extends StatefulWidget {
     required this.node,
     required this.isRoot,
     required this.style,
+    required this.keyframeSheet,
   });
 
   /// 渲染节点（提供 id 与几何）。
@@ -444,6 +460,9 @@ class _AnimatedNodeBox extends StatefulWidget {
 
   /// 目标样式。
   final RenderStyle style;
+
+  /// 本节点所属插件视图的样式表（只用来查 @keyframes）。
+  final CssStyleSheet? keyframeSheet;
 
   @override
   State<_AnimatedNodeBox> createState() => _AnimatedNodeBoxState();
@@ -460,7 +479,7 @@ class _AnimatedNodeBoxState extends State<_AnimatedNodeBox>
   @override
   void initState() {
     super.initState();
-    _engine = StyleAnimationEngine(sheet: AnimationRuntime.keyframeSheet);
+    _engine = StyleAnimationEngine(sheet: widget.keyframeSheet);
     _ticker = createTicker(_onTick);
     if (widget.style.animationsEnabled) {
       _ticker.start();
@@ -486,6 +505,10 @@ class _AnimatedNodeBoxState extends State<_AnimatedNodeBox>
   @override
   void didUpdateWidget(_AnimatedNodeBox oldWidget) {
     super.didUpdateWidget(oldWidget);
+    // 换样式表（同 id 的节点跨重建存活）：引擎的 @keyframes 来源跟着换。
+    if (!identical(oldWidget.keyframeSheet, widget.keyframeSheet)) {
+      _engine.sheet = widget.keyframeSheet;
+    }
     // 新的目标样式可能重新带来动画/过渡：确保 ticker 在跑。
     if (widget.style.animationsEnabled && !_ticker.isActive) {
       _lastTick = Duration.zero;
@@ -514,7 +537,12 @@ class _AnimatedNodeBoxState extends State<_AnimatedNodeBox>
       _lastTick = Duration.zero;
       _ticker.start();
     }
-    return _buildNodeBox(widget.node, effective, isRoot: widget.isRoot);
+    return _buildNodeBox(
+      widget.node,
+      effective,
+      isRoot: widget.isRoot,
+      keyframeSheet: widget.keyframeSheet,
+    );
   }
 }
 

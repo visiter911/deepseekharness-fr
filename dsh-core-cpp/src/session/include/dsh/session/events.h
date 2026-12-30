@@ -15,6 +15,7 @@
 #include "dsh/core/json.h"
 #include "dsh/session/goal_fold.h"
 #include "dsh/session/header.h"
+#include "dsh/session/inbox.h"
 #include "dsh/session/projections.h"
 
 namespace dsh {
@@ -137,6 +138,23 @@ class EventFolder final {
   /// @returns 是否有 turn 正在跑（turn/start 置真，turn/end 置假）。
   bool running() const { return running_; }
 
+  /// turnOutline 的 wire 视图（原版 session-turn-outline 的 wire.view）。
+  ///
+  /// **summary:false 的投影**：不进 session/list 的摘要键集，只走 session/follow 的
+  /// baseline 与增量通道（engine.cc 的 baseline 与这里的版本号一起用）。
+  Json TurnOutline() const { return projections_.TurnOutline(); }
+
+  /// turnOutline 的版本号：只在 turns 真正变化时递增（draft-only 变化不算）。
+  std::int64_t TurnOutlineVersion() const { return projections_.TurnOutlineVersion(); }
+
+  /// inbox 折叠状态（0.4 rc.1 agent/inbox/spliced 等事件）：两个待发队列 + claim 账本。
+  /// 原版 inbox 投影的 state；wire 只暴露 queues（见 Inbox()）。
+  const InboxState& inbox() const { return inbox_; }
+
+  /// inbox 的 wire 视图（原版 wire.view = queues）：{"next-turn":[...],"next-step":[...]}。
+  /// **summary:false** 的投影：不进 session/list 的摘要键集，只走 session/follow 的 baseline。
+  Json Inbox() const { return InboxWireView(inbox_); }
+
   /// @returns 会话是否仍未开始对话（首个 turn/start 或消息之前为真）。
   /// 这是「空会话」的唯一判定依据：session/list 用它过滤，存储层用它决定
   /// 是否真的落盘，避免出现只有标题/归档事件的空会话文件。
@@ -257,6 +275,9 @@ class EventFolder final {
   GoalFoldState goal_;
   /// 首个严格校验失败的原因；空串表示折叠一直合法。
   std::string goal_failure_;
+
+  /// inbox 折叠状态（原版 agent-loop/src/inbox.ts 的 inboxProjectionDefinition）。
+  InboxState inbox_;
 
   /// 会话投影折叠器（contextPressure / contextBreakdown / sessionStats / tokenUsage）。
   ///

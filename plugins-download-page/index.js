@@ -321,7 +321,16 @@ function mountStandaloneListener(ctx, options) {
       }),
       // 下载路径是运行期才知道的文件名，只能由 fallback 覆盖这个独立实例
       // 的全部剩余请求；处理器内部按登记表精确匹配，不匹配即 404。
-      server.registerFallback((req, res) => { void handler(req, res) }),
+      //
+      // ⚠ auth 必须显式写 'anonymous'。registerFallback 的 authPolicy 在缺省时回落到
+      // 'required'，而本站点就是给**局域网里没有 DSH cookie 的手机**用的：不声明就会
+      // 被 authorize 判成 503（正文 'authentication unavailable'，26 字节），表现为
+      // 「GET / 和 /api/items 都是 200，只有下载 404/非原文」——两条 exact 路由显式写了
+      // anonymous 所以没事，fallback 漏了（审计实测：s3 的 4 个下载断言全红）。
+      server.registerFallback({
+        handler: (req, res) => { void handler(req, res) },
+        auth: 'anonymous',
+      }),
     ]
     if (typeof scoped.effect === 'function') {
       scoped.effect(() => () => { for (const dispose of disposers) dispose() }, 'download-page: 8899 路由')

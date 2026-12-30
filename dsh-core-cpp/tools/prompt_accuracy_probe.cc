@@ -127,14 +127,18 @@ Outcome RunOnce(const std::vector<Json>& decls, const char* user_text) {
   Outcome out;
   LoopCallbacks cb;
   cb.list_tools = [decls]() -> std::vector<Json> { return decls; };
-  cb.emit = [&out](const Json& e) {
-    if (e.get_string("type") != "system/message") return;
+  // 0.4：cb.emit 返回落盘 seq（std::int64_t(const Json&)）；探针只观察 system/message，
+  // 不关心回填 —— 原样回传信封里的 seq。
+  cb.emit = [&out](const Json& e) -> std::int64_t {
+    const std::int64_t seq = e.get_int64("seq", 0);
+    if (e.get_string("type") != "system/message") return seq;
     const Json* data = e.find("data");
-    if (data == nullptr) return;
+    if (data == nullptr) return seq;
     const Json* message = data->find("message");
-    if (message == nullptr) return;
+    if (message == nullptr) return seq;
     out.system_text = TextOf(*message);
     out.had_system = true;
+    return seq;
   };
   cb.call_model = [&out](const Json& request,
                          std::function<Status(const Json&)> on_chunk) -> Status {

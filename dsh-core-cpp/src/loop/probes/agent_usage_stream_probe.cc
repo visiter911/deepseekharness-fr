@@ -316,7 +316,13 @@ Outcome Drive(const std::function<void(const Json& request,
     decls.push_back(Json(JsonObject(std::move(entry))));
     return decls;
   };
-  cb.emit = [&out](const Json& e) { out.events.push_back(e); };
+  // 0.4：cb.emit 的签名是 std::int64_t(const Json&) —— 返回值是「落盘后的 seq」，
+  // attempt end 帧的 outcome.seq 用它。探针不关心回填（EmitEvent 遇 0 会回落到
+  // loop 自己分配的 seq），所以这里原样返回信封里的 seq 即可。
+  cb.emit = [&out](const Json& e) -> std::int64_t {
+    out.events.push_back(e);
+    return e.get_int64("seq", 0);
+  };
   cb.call_tool = [](const std::string&, const Json&, Json* result) -> Status {
     *result = Json(std::string("ok"));
     return Status();
@@ -706,7 +712,11 @@ int main() {
     int cancelled_calls = 0;
     LoopCallbacks cb;
     std::vector<Json> events;
-    cb.emit = [&events](const Json& e) { events.push_back(e); };
+    // 0.4：emit 返回落盘 seq（探针不关心回填，原样回传信封里的 seq）。
+    cb.emit = [&events](const Json& e) -> std::int64_t {
+      events.push_back(e);
+      return e.get_int64("seq", 0);
+    };
     cb.call_tool = [](const std::string&, const Json&, Json* result) -> Status {
       *result = Json(std::string("ok"));
       return Status();
@@ -750,7 +760,11 @@ int main() {
   {
     LoopCallbacks cb;
     std::vector<Json> events;
-    cb.emit = [&events](const Json& e) { events.push_back(e); };
+    // 0.4：emit 返回落盘 seq（探针不关心回填，原样回传信封里的 seq）。
+    cb.emit = [&events](const Json& e) -> std::int64_t {
+      events.push_back(e);
+      return e.get_int64("seq", 0);
+    };
     cb.call_tool = [](const std::string&, const Json&, Json* result) -> Status {
       *result = Json(std::string("ok"));
       return Status();

@@ -140,6 +140,21 @@ void main() {
       expect(placement.left, closeTo(100, eps));
     });
 
+    test('审计 #114：clamp(MIN, anchor(left)+…, MAX) 在 MIN > MAX 时取 MIN', () {
+      final ComputedStyle style = styleOf('''
+        .a { position: fixed; position-anchor: --menu;
+             left: clamp(200px, anchor(left), 20px); }
+      ''', 'a');
+      final AnchorPlacement placement = resolveAnchor(
+        style: style,
+        floaterSize: const AnchorSize(120, 60),
+        viewportSize: const AnchorSize(400, 300),
+        anchors: anchors,
+      )!;
+      // anchor(left) = 100px，落在 [200, 20] 这个写反的区间里 → MIN(200) 优先。
+      expect(placement.left, closeTo(200, eps));
+    });
+
     test('max(12px, anchor(left)) 在锚点靠边时取窗口边距', () {
       final ComputedStyle style = styleOf('''
         .a { position: fixed; position-anchor: --edge;

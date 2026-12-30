@@ -447,6 +447,75 @@ void RegisterDefaultNamespaces(SettingsStore* store) {
     defaults.emplace_back("providers", Json(JsonArray{}));
     store->Register("models", ObjectSchema(std::move(dict)), Json(std::move(defaults)));
   }
+  // auxiliary-model：辅助模型（原版 @deepseek-ai/dsh-auxiliary-model 的 Config，
+  // dsh-v0.4.0-alpha.1 packages/llm/auxiliary-model/src/index.ts:60-70）。
+  // 字段名逐字照抄原版 camelCase：model / reasoningEffort / candidates。
+  //
+  // 形状取舍：SettingsStore 的 schema 不支持「可选对象」与 object-union，本内核
+  // 既有做法是 StringField + 空串 = 未设置 / 特殊值。所以固定路由拆成
+  // provider + model_id 两个字符串字段，candidates 用 "provider/model" 文本数组
+  // （现成表单即可渲染，不引入新的 schema 能力）。
+  {
+    JsonObject dict;
+    dict.emplace_back("model",
+                      UnionField("辅助模型选择方式（automatic = 按候选顺序自动选；"
+                                 "fixed = 用下面的 provider 与 model_id）",
+                                 "automatic", {"automatic", "fixed"}));
+    dict.emplace_back("provider",
+                      StringField("固定辅助模型的 provider id（model=fixed 时使用）", ""));
+    dict.emplace_back("model_id",
+                      StringField("固定辅助模型的模型 id（model=fixed 时使用）", ""));
+    {
+      JsonObject item;
+      item.emplace_back("type", Str("string"));
+      dict.emplace_back("candidates",
+                        ArrayField("自动选择时的候选，按顺序尝试（每项 'provider/model'）",
+                                   Json(std::move(item))));
+    }
+    dict.emplace_back("reasoningEffort",
+                      StringField("共用的推理等级（空 = 未指定；none/low/medium/high）", ""));
+    JsonObject defaults;
+    defaults.emplace_back("model", Str("automatic"));
+    defaults.emplace_back("provider", Str(""));
+    defaults.emplace_back("model_id", Str(""));
+    {
+      JsonArray list;
+      list.push_back(Str("deepseek-account/deepseek-flash"));
+      list.push_back(Str("deepseek-official/deepseek-flash"));
+      defaults.emplace_back("candidates", Json(std::move(list)));
+    }
+    defaults.emplace_back("reasoningEffort", Str(""));
+    store->Register("auxiliary-model", ObjectSchema(std::move(dict)), Json(std::move(defaults)));
+  }
+
+  // auxiliary-model-session-title：**唯一已消费**的任务偏好行（会话标题 LLM）。
+  // 原版行 id 是 auxiliary-model-<task>（preference.ts 的 SLOT_PREFIX）。其余三个
+  // 实验任务（translation / timeline-report / auto-review）本内核没有消费方，
+  // **不注册**（注册空行就是空壳）。
+  //
+  // 语义（上游 slot.ts：缺省 'auxiliary' = 跟随共用；'primary' = 跟随主模型；
+  // 固定路由 = {provider,model}）。同样拆成三字符串表达。
+  {
+    JsonObject dict;
+    dict.emplace_back("model",
+                      UnionField("本任务的模型来源（auxiliary = 跟随辅助模型；"
+                                 "primary = 跟随当前主模型；fixed = 用下面的 provider 与 model_id）",
+                                 "auxiliary", {"auxiliary", "primary", "fixed"}));
+    dict.emplace_back("provider",
+                      StringField("固定 provider id（model=fixed 时使用）", ""));
+    dict.emplace_back("model_id",
+                      StringField("固定模型 id（model=fixed 时使用）", ""));
+    dict.emplace_back("reasoningEffort",
+                      StringField("本任务推理等级（空 = 未指定，用模型支持的最低档；"
+                                   "none/low/medium/high）", ""));
+    JsonObject defaults;
+    defaults.emplace_back("model", Str("auxiliary"));
+    defaults.emplace_back("provider", Str(""));
+    defaults.emplace_back("model_id", Str(""));
+    defaults.emplace_back("reasoningEffort", Str(""));
+    store->Register("auxiliary-model-session-title", ObjectSchema(std::move(dict)),
+                    Json(std::move(defaults)));
+  }
 
   // goal：目标自动续跑的安全阀。
   //
@@ -474,19 +543,35 @@ void RegisterDefaultNamespaces(SettingsStore* store) {
   }
 
   // compaction：上下文压缩策略。原版独立插件 dsh-compaction-basic 的 Config
-  // （K dsh-compaction-basic/src/index.ts:115-127 的 Config = config.ts:9-43 的
+  // （dsh-v0.4.0-alpha.1 packages/compaction/compaction-basic/src/index.ts:105-151
+  // 的 policySchemas / BasicCompactionConfig = config.ts:44-77 的 POLICY_CONFIG_KEYS /
   // BASIC_COMPACT_CONFIG_KEYS）。**字段名逐字照抄原版 camelCase**，不按内核自创
   // namespace 的 snake_case 口径（task-81 决策 3：有原版对应物的必须跟原版）。
   //
-  // 字段类型与「空 = 未设置」的口径（D5，设计取舍，写进 COMPACTION.md）：
-  //   * thresholdRatio / retainRatio：原版有默认值，NumberField。
-  //   * headroomTokens / compactionRetries / maxOverflowRetries / auto：同上。
-  //   * retainTokens / maxTokens：原版语义是「未设置 = 继承」（config.ts:76/:195-197），
+  // 0.4.0-alpha.1：compactionRetries 已删除（旧值留在 user 层会被解析侧按 unknown key
+  // 报错），新增 retainTail / quoteRatio / quoteTokens / quoteBeforeSummary /
+  // includeFailedToolCalls / minSummaryTokens / maxSummaryOmissions /
+  // summaryToolResultLimits / maxPressureFailures。
+  //
+  // 字段类型与「空 = 未设置」的口径（D5）：
+  //   * thresholdRatio / headroomTokens / quoteRatio / quoteTokens / maxSummaryOmissions /
+  //     maxPressureFailures / maxOverflowRetries / auto：原版有静态默认值，NumberField /
+  //     BoolField。
+  //   * retainTokens / maxTokens：原版语义是「未设置 = 继承」（config.ts:76/:291-298），
   //     而 SettingsStore 的 schema 没有「可选 number」；本内核既有做法是 StringField
   //     + 空串 = 未设置（bridge.port、image.timeout_ms、web-deepseek-api.count 同款）。
   //     所以这两个用 StringField，空串由解析侧当「未设置」。
+  //   * retainRatio / minSummaryTokens：原版默认值依赖同组另一个字段或 maxTokens
+  //     （config.ts:291-298 的 resolveRetention、config.ts:329-337 的 resolveMinSummaryTokens）。
+  //     这两个**不进 defaults**：value 里缺席时解析侧回落到 0.16 / min(16384, maxTokens)。
+  //     若进 defaults，value 里会永远带着 retainRatio=0.16，用户再设 retainTokens 会被
+  //     互斥校验拒掉；minSummaryTokens=16384 也会在 maxTokens<16384 时误报超限。
+  //     schema 字段仍带 default（0.16 / 16384）供 UI 显示默认值。
   //   * summarizationProvider / summarizationModel：原版是空串对（config.ts:102-103），
   //     空串即「回落到最新路由目标」，直接 StringField。
+  //   * summaryToolResultLimits：嵌套对象（config.ts:121-125 的 thresholdChars /
+  //     headChars / tailChars），三个子字段都是整数，默认 2048 / 1536 / 448；
+  //     约束 headChars + 39 + tailChars <= thresholdChars 由解析侧校验。
   //
   // modelPolicies（按 provider/model 精确覆盖）**不暴露**：本内核只有一条路由，
   // 没有可对照的 target 集合；解析侧遇到该键会显式报错而不是静默忽略。
@@ -496,36 +581,87 @@ void RegisterDefaultNamespaces(SettingsStore* store) {
                       NumberField("请求压力阈值比例（窗口比例，默认 0.8）", 0.8));
     dict.emplace_back("headroomTokens",
                       NumberField("压力预算的安全余量 tokens（默认 65536）", 65536));
-    dict.emplace_back("retainRatio",
-                      NumberField("逐字保留尾部的比例（默认 0.16，必须小于 thresholdRatio）",
-                                  0.16));
+    dict.emplace_back(
+        "retainTail",
+        BoolField("保留原始尾部（默认关闭 = 引用态：不保留原始尾部，改在检查点里引用近期对话）",
+                  false));
+    dict.emplace_back(
+        "retainRatio",
+        NumberField("保留尾部的比例（默认 0.16；仅 retainTail=true 时生效，必须小于 thresholdRatio；与 retainTokens 互斥）",
+                    0.16));
     dict.emplace_back(
         "retainTokens",
-        StringField("逐字保留尾部的固定 tokens（空 = 用 retainRatio；与 retainRatio 互斥）",
+        StringField("保留尾部的固定 tokens（空 = 用 retainRatio；与 retainRatio 互斥；仅 retainTail=true 时生效）",
                     ""));
+    dict.emplace_back("quoteRatio",
+                      NumberField("检查点引用近期对话的窗口比例上限（默认 0.16）", 0.16));
+    dict.emplace_back("quoteTokens",
+                      NumberField("检查点引用近期对话的固定 tokens 上限（默认 32768）", 32768));
+    dict.emplace_back(
+        "quoteBeforeSummary",
+        BoolField("引用块放在摘要之前（默认关闭 = 放在摘要之后）", false));
+    dict.emplace_back(
+        "includeFailedToolCalls",
+        BoolField("引用块包含失败的工具调用（默认关闭）", false));
+    dict.emplace_back("summarizationProvider",
+                      StringField("摘要调用使用的 provider（空 = 最新路由目标；与 summarizationModel 同空或同非空）", ""));
+    dict.emplace_back("summarizationModel",
+                      StringField("摘要调用使用的模型（空 = 最新路由目标；与 summarizationProvider 同空或同非空）", ""));
     dict.emplace_back("maxTokens",
                       StringField("摘要调用的输出上限（空 = 跟随 headroomTokens，即 65536）",
                                   ""));
-    dict.emplace_back("compactionRetries",
-                      NumberField("一次触发最多重试几次压缩（默认 1）", 1));
+    dict.emplace_back(
+        "minSummaryTokens",
+        NumberField("摘要请求的输出下限（默认 min(16384, maxTokens)，即 16384；不得大于 maxTokens）",
+                    16384));
+    dict.emplace_back("maxSummaryOmissions",
+                      NumberField("摘要放不下时最多省略多少条最旧消息（默认 3；0 = 从不省略，直接失败）", 3));
+    {
+      JsonObject limits;
+      limits.emplace_back(
+          "thresholdChars",
+          NumberField("工具结果超过多少字符才裁剪（正整数，默认 2048）", 2048));
+      limits.emplace_back(
+          "headChars",
+          NumberField("保留头部字符数（非负整数，默认 1536）", 1536));
+      limits.emplace_back(
+          "tailChars",
+          NumberField("保留尾部字符数（非负整数，默认 448）", 448));
+      dict.emplace_back(
+          "summaryToolResultLimits",
+          ObjectField("摘要工具结果裁剪限制（headChars + 39 + tailChars 必须 <= thresholdChars）",
+                      std::move(limits)));
+    }
+    dict.emplace_back("maxPressureFailures",
+                      NumberField("连续失败多少次后暂停压力摘要（默认 3）", 3));
     dict.emplace_back("maxOverflowRetries",
                       NumberField("上下文超窗后最多恢复几次（0 = 关闭，默认 1）", 1));
     dict.emplace_back("auto", BoolField("自动触发压缩（默认开启）", true));
-    dict.emplace_back("summarizationProvider",
-                      StringField("摘要调用使用的 provider（空 = 最新路由目标）", ""));
-    dict.emplace_back("summarizationModel",
-                      StringField("摘要调用使用的模型（空 = 最新路由目标）", ""));
     JsonObject defaults;
     defaults.emplace_back("thresholdRatio", Json(0.8));
     defaults.emplace_back("headroomTokens", Json(static_cast<std::int64_t>(65536)));
-    defaults.emplace_back("retainRatio", Json(0.16));
+    defaults.emplace_back("retainTail", Json(false));
+    // retainRatio 不进 defaults（见上：默认 0.16 由解析侧继承，写进 value 会挡住 retainTokens）。
     defaults.emplace_back("retainTokens", Str(""));
-    defaults.emplace_back("maxTokens", Str(""));
-    defaults.emplace_back("compactionRetries", Json(static_cast<std::int64_t>(1)));
-    defaults.emplace_back("maxOverflowRetries", Json(static_cast<std::int64_t>(1)));
-    defaults.emplace_back("auto", Json(true));
+    defaults.emplace_back("quoteRatio", Json(0.16));
+    defaults.emplace_back("quoteTokens", Json(static_cast<std::int64_t>(32768)));
+    defaults.emplace_back("quoteBeforeSummary", Json(false));
+    defaults.emplace_back("includeFailedToolCalls", Json(false));
     defaults.emplace_back("summarizationProvider", Str(""));
     defaults.emplace_back("summarizationModel", Str(""));
+    defaults.emplace_back("maxTokens", Str(""));
+    // minSummaryTokens 不进 defaults（默认 min(16384, maxTokens) 由解析侧算）。
+    defaults.emplace_back("maxSummaryOmissions", Json(static_cast<std::int64_t>(3)));
+    {
+      JsonObject limits;
+      limits.emplace_back("thresholdChars", Json(static_cast<std::int64_t>(2048)));
+      limits.emplace_back("headChars", Json(static_cast<std::int64_t>(1536)));
+      limits.emplace_back("tailChars", Json(static_cast<std::int64_t>(448)));
+      defaults.emplace_back("summaryToolResultLimits", Json(std::move(limits)));
+    }
+    defaults.emplace_back("maxPressureFailures", Json(static_cast<std::int64_t>(3)));
+    defaults.emplace_back("maxOverflowRetries", Json(static_cast<std::int64_t>(1)));
+    defaults.emplace_back("auto", Json(true));
     store->Register("compaction", ObjectSchema(std::move(dict)), Json(std::move(defaults)));
   }
 

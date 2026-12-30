@@ -143,11 +143,17 @@ class CssRule {
     required List<CssSelector> selectors,
     required Map<String, String> declarations,
     this.atRule,
+    List<CssAtRule>? atRules,
+    List<String> layerPath = const <String>[],
     this.line = 0,
     Set<String> importantProperties = const <String>{},
   })  : selectors = List<CssSelector>.unmodifiable(selectors),
         declarations = Map<String, String>.unmodifiable(declarations),
-        importantProperties = Set<String>.unmodifiable(importantProperties);
+        importantProperties = Set<String>.unmodifiable(importantProperties),
+        atRules = List<CssAtRule>.unmodifiable(
+          atRules ?? (atRule == null ? const <CssAtRule>[] : <CssAtRule>[atRule]),
+        ),
+        layerPath = List<String>.unmodifiable(layerPath);
 
   /// 逗号列表中解析出的全部选择器。
   final List<CssSelector> selectors;
@@ -163,6 +169,18 @@ class CssRule {
 
   /// 带 !important 的属性名集合。
   final Set<String> importantProperties;
+
+  /// 该规则所属的**层叠层路径**（`@layer` 的名字，从外到内），审计 #99。
+  ///
+  /// 空列表 = **未分层**（unlayered）。CSS Cascade 5：未分层的 normal 规则
+  /// 赢过所有分层 normal 规则；important 的层序整体反转。
+  final List<String> layerPath;
+
+  /// 从外到内的**完整** at-rule 链（审计 #95）。
+  ///
+  /// 嵌套分组规则（`@media { @supports { ... } }`）里的规则必须同时满足每一层条件；
+  /// 旧实现只存 `atRule`（最内层），外层 `@media` 条件被静默丢弃。
+  final List<CssAtRule> atRules;
 
   /// 首选选择器（列表第一项）；列表为空时为 null。
   CssSelector? get selector => selectors.isEmpty ? null : selectors.first;
@@ -448,8 +466,8 @@ class CssParser {
   }
 
   void _parseRuleBlock(List<String> selectorTexts, List<CssAtRule> atRules, int line) {
-    final declarations = <String, String>{};
-    final important = <String>{};
+    final normalDeclarations = <String, String>{};
+    final importantDeclarations = <String, String>{};
     final nested = <_NestedBlock>[];
     var done = false;
     while (!_atEnd && !done) {
@@ -461,7 +479,7 @@ class CssParser {
       final scan = _scan(_index);
       switch (scan.terminator) {
         case _Terminator.semicolon:
-          _readDeclaration(start, scan.index, declarations, important);
+          _readDeclaration(start, scan.index, normalDeclarations, importantDeclarations);
           _index = scan.index + 1;
         case _Terminator.block:
           final childText = source
@@ -485,7 +503,7 @@ class CssParser {
           );
         case _Terminator.blockEnd:
           if (scan.index > start) {
-            _readDeclaration(start, scan.index, declarations, important);
+            _readDeclaration(start, scan.index, normalDeclarations, importantDeclarations);
           }
           _index = scan.index + 1;
           done = true;
@@ -494,7 +512,7 @@ class CssParser {
           done = true;
       }
     }
-    _emitRule(selectorTexts, declarations, important, atRules, line);
+    _emitRule(selectorTexts, normalDeclarations, importantDeclarations, atRules, line);
     for (final block in nested) {
       _parseRuleBlockAt(block.selectors, block.atRules, block.line, block.bodyStart);
     }
@@ -517,8 +535,8 @@ class CssParser {
   void _readDeclaration(
     int start,
     int end,
-    Map<String, String> declarations,
-    Set<String> important,
+    Map<String, String> normalDeclarations,
+    Map<String, String> importantDeclarations,
   ) {
     if (end <= start) {
       return;
@@ -558,20 +576,29 @@ class CssParser {
     if (value.isEmpty) {
       return;
     }
+    // 审计 #110：CSS 允许 `!` 与 `important` 之间有空白或注释（`red ! important`）。
+    // 旧实现只认紧凑写法 `!important`，带空白的被当成普通值原样存下（失去优先级）。
+    // 注释已在上面 _stripComments 去掉，所以这里只需允许空白。
     var isImportant = false;
-    final lowered = value.toLowerCase();
-    final importantIndex = lowered.lastIndexOf('!important');
-    if (importantIndex >= 0) {
+    final RegExpMatch? importantMatch =
+        RegExp(r'!\s*important\s*$', caseSensitive: false).firstMatch(value);
+    if (importantMatch != null) {
       isImportant = true;
-      value = value.substring(0, importantIndex).trim();
+      value = value.substring(0, importantMatch.start).trim();
     }
     if (value.isEmpty) {
       return;
     }
+    // 审计 #96：`declarations` 是 Map（后写覆盖），`important` 是 Set（只加不减）。
+    // 两者分开维护会让「先 !important 后普通」和「先普通后 !important」都得到
+    // 带印章的普通值 —— 规范里 !important 在独立层，普通声明根本覆盖不掉它。
+    // 这里按出现顺序分别维护 normal 胜者与 important 胜者，emit 时以 important 为先。
     final property = name.toLowerCase();
-    declarations[property] = value;
+    normalDeclarations[property] = value;
     if (isImportant) {
-      important.add(property);
+      importantDeclarations[property] = value;
+    } else {
+      // 同一属性后来出现普通声明：它只覆盖 normal 槽，important 槽保持先前胜者。
     }
   }
 
@@ -608,11 +635,15 @@ class CssParser {
 
   void _emitRule(
     List<String> selectorTexts,
-    Map<String, String> declarations,
-    Set<String> important,
+    Map<String, String> normalDeclarations,
+    Map<String, String> importantDeclarations,
     List<CssAtRule> atRules,
     int line,
   ) {
+    // 审计 #96：最终值与 important 印章**同源** —— 印章只标在「确实由 important
+    // 胜者提供的属性」上，普通槽里被覆盖的值不会拿到印章。
+    final Map<String, String> declarations =
+        _mergedDeclarations(normalDeclarations, importantDeclarations);
     if (declarations.isEmpty) {
       return;
     }
@@ -632,20 +663,35 @@ class CssParser {
         selectors: selectors,
         declarations: declarations,
         atRule: atRules.isEmpty ? null : atRules.last,
+        // 完整链（审计 #95）：外层条件不能丢，见 _ruleActive。
+        atRules: atRules,
+        // 层叠层路径（审计 #99）：从 at-rule 链里抽出所有 @layer 的 prelude。
+        layerPath: _layerPathOf(atRules),
         line: line,
-        importantProperties: important,
+        importantProperties: importantDeclarations.keys.toSet(),
       ),
     );
   }
 
+  /// 审计 #104：只认**精确指向根元素本身**的选择器。
+  ///
+  /// 旧实现用子串 `contains(':root')` / `startsWith('html')`，于是
+  /// `:root .dark-panel { --bg: #000 }`、`:not(:root)`、`html .btn` 这类
+  /// **非根**规则的局部变量也被塞进全局 `variables` 表，污染整张表的初值。
+  ///
+  /// 判据：选择器文本去掉尾部的伪元素 / `[attr]` / `:pseudo` 之后，主体只剩
+  /// 单个根标签（`:root` / `html` / `body` / `:host`）才算根。
   void _collectVariables(List<String> selectorTexts, Map<String, String> declarations) {
     var rootish = false;
     for (final text in selectorTexts) {
-      final lowered = text.toLowerCase();
-      if (lowered.contains(':root') ||
-          lowered.startsWith('html') ||
-          lowered.startsWith('body') ||
-          lowered.contains(':host')) {
+      if (_isBareRootSelector(text)) {
+        rootish = true;
+        break;
+      }
+      // 审计 #104 的必须保留项：`html[data-platform='darwin'] body` /
+      // `body[data-ds-dark-theme]` 这类**主体仍是 html/body 本身**的规则，在令牌表里
+      // 承担「平台 / 主题变量覆盖」，必须继续收进根变量表。
+      if (_isRootScopedOverride(text)) {
         rootish = true;
         break;
       }
@@ -658,6 +704,135 @@ class CssParser {
         _variables[key] = value;
       }
     });
+  }
+
+  /// 从 at-rule 链里抽出 `@layer` 的层名路径（审计 #99）。
+  ///
+  /// 匿名层（`@layer { ... }`，prelude 为空）用一个稳定但可区分的占位名 ——
+  /// 每个匿名层在规范里是**独立**的一层，且按出现顺序编号。
+  /// 嵌套层用 `.` 分隔（`@layer a { @layer b { ... } }` -> `['a','b']`）。
+  static List<String> _layerPathOf(List<CssAtRule> atRules) {
+    final List<String> path = <String>[];
+    int anonymousIndex = 0;
+    for (final CssAtRule atRule in atRules) {
+      if (atRule.name != 'layer') continue;
+      final String prelude = atRule.prelude.trim();
+      if (prelude.isEmpty) {
+        path.add('\u0000anonymous${anonymousIndex++}');
+        continue;
+      }
+      path.add(prelude);
+    }
+    return path;
+  }
+
+  /// 选择器是否**只**指向根元素本身（审计 #104 的判据，见 _collectVariables）。
+  ///
+  /// 允许的形态：`:root`、`html`、`body`、`:host` 单独出现，或紧跟
+  /// 伪类/伪元素/属性选择器（`:root[data-theme="dark"]`、`html:has(...)` 这类
+  /// 仍然作用于根元素本身，属于「根」）。
+  ///
+  /// 拒绝：含后代/子代/兄弟组合符（` `、`>`、`+`、`~`）的选择器 —— 它们的主体
+  /// 是右侧那个元素，不是根；以及 `:not(:root)`、`:root .x` 这种。
+  /// 审计 #104：`html[...] body[...]` / `body[...]` 这类**主体仍是 root/body 本身**的
+  /// 覆盖规则，在令牌表里用于平台/主题变量覆盖，必须继续收进根变量表。
+  ///
+  /// 判据（比 [_isBareRootSelector] 宽松一档，但仍比旧的子串匹配严格）：
+  ///   * 选择器取最后一个顶层组合符右侧的**主体**，必须以 `html` / `body` / `:root` 开头，
+  ///     且其后只能是 `:` / `[` / 结尾；
+  ///   * 允许 `:not(` 出现在主体之外的任何位置 —— 比如 `html[data-x] body` 完全是根覆盖；
+  ///     但主体里含 `:not(` 时视为「非根」。
+  static bool _isRootScopedOverride(String text) {
+    final String t = text.trim().toLowerCase();
+    if (t.isEmpty || t.contains(',') || t.contains(':not(:root)')) return false;
+    if (!t.startsWith('html') && !t.startsWith(':root') && !t.startsWith('body')) {
+      return false;
+    }
+    // 取最后一个顶层空白/`>` 之后的部分作为主体（跳过括号/引号内的）。
+    int depth = 0;
+    bool inString = false;
+    int quote = 0;
+    int lastCombinator = -1;
+    for (int i = 0; i < t.length; i++) {
+      final int c = t.codeUnitAt(i);
+      if (inString) {
+        if (c == 0x5C) {
+          i++;
+        } else if (c == quote) {
+          inString = false;
+        }
+        continue;
+      }
+      if (c == 0x22 || c == 0x27) {
+        inString = true;
+        quote = c;
+        continue;
+      }
+      if (c == 0x28 || c == 0x5B) {
+        depth++;
+      } else if (c == 0x29 || c == 0x5D) {
+        if (depth > 0) depth--;
+      } else if (depth == 0 && (c == 0x20 || c == 0x09 || c == 0x3E || c == 0x2B || c == 0x7E)) {
+        lastCombinator = i;
+      }
+    }
+    final String subject = lastCombinator < 0 ? t : t.substring(lastCombinator + 1);
+    if (subject.isEmpty) return false;
+    const List<String> heads = <String>['body', 'html', ':root'];
+    for (final String head in heads) {
+      if (!subject.startsWith(head)) continue;
+      final String rest = subject.substring(head.length);
+      if (rest.isEmpty) return true;
+      final int c0 = rest.codeUnitAt(0);
+      return c0 == 0x3A || c0 == 0x5B;
+    }
+    return false;
+  }
+  static bool _isBareRootSelector(String text) {
+    final String t = text.trim();
+    if (t.isEmpty) return false;
+    final String lowered = t.toLowerCase();
+    // 组合符一旦出现在顶层（不在引号/括号里）就说明主体不是根。
+    int depth = 0;
+    bool inString = false;
+    int quote = 0;
+    for (int i = 0; i < t.length; i++) {
+      final int c = t.codeUnitAt(i);
+      if (inString) {
+        if (c == 0x5C) {
+          i++;
+        } else if (c == quote) {
+          inString = false;
+        }
+        continue;
+      }
+      if (c == 0x22 || c == 0x27) {
+        inString = true;
+        quote = c;
+        continue;
+      }
+      if (c == 0x28 || c == 0x5B) {
+        depth++;
+      } else if (c == 0x29 || c == 0x5D) {
+        if (depth > 0) depth--;
+      } else if (depth == 0) {
+        // 空白、>、+、~ 都是组合符：出现即说明有右侧主体。
+        if (c == 0x20 || c == 0x09 || c == 0x3E || c == 0x2B || c == 0x7E) return false;
+        if (c == 0x2C) return false;
+      }
+    }
+    // 主体必须是四种根形态之一开头，且其后只能跟伪类/伪元素/属性选择器。
+    for (final String head in <String>[':root', 'html', 'body', ':host']) {
+      if (!lowered.startsWith(head)) continue;
+      final String rest = lowered.substring(head.length);
+      if (rest.isEmpty) return true;
+      // 紧跟的必须是 : / :: / [ （伪类、伪元素、属性选择器）；
+      // 若紧跟的是字母（`htmlbody`、`:hostcontext`）则不是根。
+      final int c = rest.codeUnitAt(0);
+      if (c == 0x3A || c == 0x5B) return true;
+      return false;
+    }
+    return false;
   }
 
   void _parseAtRule(List<CssAtRule> atRules, List<String>? parentSelectors) {
@@ -772,30 +947,43 @@ class CssParser {
   /// @position-try 的块与普通规则块不同：里面只有声明，没有选择器与嵌套块。
   /// 嵌套块（值里出现 { 的非法写法）整块跳过，保证后续声明还能读到。
   Map<String, String> _parseDeclarationBlock() {
-    final declarations = <String, String>{};
-    final important = <String>{};
+    final normalDeclarations = <String, String>{};
+    final importantDeclarations = <String, String>{};
     while (!_atEnd) {
       final start = _index;
       final scan = _scan(_index);
       switch (scan.terminator) {
         case _Terminator.semicolon:
-          _readDeclaration(start, scan.index, declarations, important);
+          _readDeclaration(start, scan.index, normalDeclarations, importantDeclarations);
           _index = scan.index + 1;
         case _Terminator.block:
           _index = scan.index + 1;
           _skipBlock();
         case _Terminator.blockEnd:
           if (scan.index > start) {
-            _readDeclaration(start, scan.index, declarations, important);
+            _readDeclaration(start, scan.index, normalDeclarations, importantDeclarations);
           }
           _index = scan.index + 1;
-          return declarations;
+          return _mergedDeclarations(normalDeclarations, importantDeclarations);
         case _Terminator.eof:
           _index = _tokens.length;
-          return declarations;
+          return _mergedDeclarations(normalDeclarations, importantDeclarations);
       }
     }
-    return declarations;
+    return _mergedDeclarations(normalDeclarations, importantDeclarations);
+  }
+
+  /// 合并 normal 与 important 两槽（审计 #96）：important 胜者一律压过 normal。
+  ///
+  /// 规范里 !important 与普通声明属于不同的层叠层，普通声明永远覆盖不掉
+  /// important 声明 —— 哪怕它出现在后面。所以只要某属性出现过一次 important，
+  /// 最终值就是**最后一条 important 声明**的值。
+  static Map<String, String> _mergedDeclarations(
+      Map<String, String> normalDeclarations, Map<String, String> importantDeclarations) {
+    final Map<String, String> out = <String, String>{};
+    out.addAll(normalDeclarations);
+    out.addAll(importantDeclarations);
+    return out;
   }
 
   List<CssKeyframeFrame> _parseKeyframeFrames() {
@@ -818,19 +1006,19 @@ class CssParser {
       final selectorText =
           source.substring(_tokens[start].start, _tokens[scan.index].start).trim();
       _index = scan.index + 1;
-      final declarations = <String, String>{};
-      final important = <String>{};
+      final normalDeclarations = <String, String>{};
+      final importantDeclarations = <String, String>{};
       while (!_atEnd) {
         final frameStart = _index;
         final frameScan = _scan(_index);
         if (frameScan.terminator == _Terminator.semicolon) {
-          _readDeclaration(frameStart, frameScan.index, declarations, important);
+          _readDeclaration(frameStart, frameScan.index, normalDeclarations, importantDeclarations);
           _index = frameScan.index + 1;
           continue;
         }
         if (frameScan.terminator == _Terminator.blockEnd) {
           if (frameScan.index > frameStart) {
-            _readDeclaration(frameStart, frameScan.index, declarations, important);
+            _readDeclaration(frameStart, frameScan.index, normalDeclarations, importantDeclarations);
           }
           _index = frameScan.index + 1;
           break;
@@ -843,7 +1031,9 @@ class CssParser {
         _index = _tokens.length;
         break;
       }
-      frames.add(CssKeyframeFrame(selector: selectorText, declarations: declarations));
+      frames.add(CssKeyframeFrame(
+          selector: selectorText,
+          declarations: _mergedDeclarations(normalDeclarations, importantDeclarations)));
     }
     return frames;
   }

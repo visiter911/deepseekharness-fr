@@ -22,9 +22,14 @@ library;
 
 import 'dart:math' as math;
 
+import 'package:flutter/services.dart' show HapticFeedback;
 import 'package:material_ui/material_ui.dart';
 
 import '../dsh/theme.dart';
+// turnOutline 投影条目的唯一类型定义在数据层（原版 `session-turn-outline`
+// 的 `types.ts`），这里只借用，不在 UI 层另造一个同名类。
+export '../dsh/turn_outline.dart' show TurnOutlineEntry;
+import '../dsh/turn_outline.dart' show TurnOutlineEntry;
 import 'chat_metrics.dart';
 import 'motion.dart';
 
@@ -57,6 +62,18 @@ const double kTurnRailWidth = 28;
 
 /// 轨道离滚动区右缘的距离（.frame right: 12px，:34）。
 const double kTurnRailRight = 12;
+
+/// 手机上轨道离**屏幕**右缘的距离（逻辑 px）。
+///
+/// 早先用的是「原版网页口径」`sideClearance + 16 + kTurnRailRight`
+/// （手机 16+16+12 = 44），在手机上离手够不着、也浪费横向空间。用户要求贴近
+/// 屏幕边缘：12dp。由于滚轮交互需要手指按住轨道（见 [TurnNavigator] 的
+/// 长按滚轮），12dp 也顺带让触控目标更靠边、更不容易盖住正文。
+const double kTurnRailScreenRight = 12;
+
+/// 轨道右缘距离：手机直接用屏幕边距，**不再叠加** sideClearance + 16。
+double turnRailRightOffset(double sideClearance) =>
+    sideClearance > 0 ? kTurnRailScreenRight : kTurnRailRight;
 
 /// 轨道最大高度（.frame max-height: min(max(0, band - 64px), 420px)，:38-41）。
 const double kTurnRailMaxHeight = 420;
@@ -108,6 +125,20 @@ String turnPreview(Iterable<String> parts, int limit) {
   return unread ? '$normalized…' : normalized;
 }
 
+/// 长按多久进入滚轮模式（到点即进入，仍可当作「按住预览」的延长）。
+const Duration kWheelHoldDelay = Duration(milliseconds: 350);
+
+/// 滚轮模式下中心刻度相对原尺寸的缩放（宽/高），以及两侧逐级缩回。
+///
+/// 三级缩放在视觉上构成「滚轮」，中心 1.8 × 3.0 明显大于相邻两档。
+const List<double> kWheelWidthScale = <double>[1.8, 1.45, 1.15, 0.9];
+const List<double> kWheelHeightScale = <double>[3.0, 2.2, 1.6, 1.15];
+
+/// 距中心 >= 4 的刻度回落到原尺寸（与静止态默认 scaleX 0.6 / scaleY 1 的比例不同：
+/// 这里统一回到「未缩放的原始 20×2」，避免滚轮结束后视觉跳动）。
+double wheelScaleAt(int distance, List<double> table) =>
+    distance >= 0 && distance < table.length ? table[distance] : 1.0;
+
 /// 一轮在轨道上的刻度。
 ///
 /// 字段照 turn-rail-items.ts:14-24 的 TurnRailItem：轮号、两段有界预览，
@@ -138,24 +169,6 @@ class TurnRailItem {
 
   @override
   int get hashCode => Object.hash(turn, prompt, response, loaded);
-}
-
-/// turnOutline 投影视角下的一条（dsh-session-turn-outline/src/types.ts:16-25）。
-@immutable
-class TurnOutlineEntry {
-  const TurnOutlineEntry({
-    required this.turn,
-    required this.seq,
-    this.prompt = '',
-    this.response = '',
-  });
-
-  final int turn;
-
-  /// 该轮 turn/start 事件的 seq（分页到它的窗口含整轮）。
-  final int seq;
-  final String prompt;
-  final String response;
 }
 
 /// 原版 mergeTurnRailItems 的逐行移植（turn-rail-items.ts:63-89）。
@@ -254,6 +267,18 @@ class _TurnNavigatorState extends State<TurnNavigator>
   final ScrollController _scroll = ScrollController();
   int? _previewTurn;
   int? _focusedTurn;
+
+  /// 长按滚轮交互的中心刻度下标；null = 不在滚轮模式。
+  ///
+  /// 手指按住轨道不动 [kWheelHoldDelay] 后进入：中心刻度放大，两侧按距离
+  /// 逐级缩回；上下拖动切换中心，松手跳到中心那轮
+  /// （原版只有 hover 出预览 + 单击跳转，滚轮是手机端的等价增强）。
+  int? _wheelIndex;
+
+  /// 长按开始时的中心下标（未变化时松手不跳转，避免「按住看一眼也跳」）。
+  int? _wheelStartIndex;
+
+  /// 进入滚轮前是否已按住预览：滚轮期间预览一直给中心轮（由 _setPreview 维护）。
 
   /// 指针在轨道上：跟随时不能把它从手指底下挪走（原版 pointerInsideRef，:95）。
   bool _pointerInside = false;
@@ -380,7 +405,7 @@ class _TurnNavigatorState extends State<TurnNavigator>
         final double content = turnRailContentHeight(widget.items.length);
         // 原版 .slot 的 padding-inline: calc(sideClearance + 16px)（:12）
         // 是相对**滚动区**再缩进；.frame 的 right: 12px（:34）在缩进之后。
-        final double railRight = metrics.sideClearance + 16 + kTurnRailRight;
+        final double railRight = turnRailRightOffset(metrics.sideClearance);
         // .frame 的 top: calc(band / 2)（:32）+ transform: translateY(-50%)（:45）。
         final double frameTop = band / 2 - frameHeight / 2;
 
@@ -431,7 +456,18 @@ class _TurnNavigatorState extends State<TurnNavigator>
                             physics: const ClampingScrollPhysics(),
                             child: SizedBox(
                               height: content,
-                              child: _marks(pal),
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                // 长按滚轮（手机等价增强）：按住不动 350ms 进入，
+                                // 中心刻度放大、两侧逐级缩回；上下拖动换中心，
+                                // 松手跳中心（移动过才跳）。普通点按仍走刻度的
+                                // onTap，短按（未达长按时限）照旧只出预览。
+                                onLongPressStart: _wheelStart,
+                                onLongPressMoveUpdate: _wheelMove,
+                                onLongPressEnd: _wheelEnd,
+                                onLongPressCancel: _wheelCancel,
+                                child: _marks(pal),
+                              ),
                             ),
                           ),
                         ),
@@ -447,6 +483,72 @@ class _TurnNavigatorState extends State<TurnNavigator>
         );
       },
     );
+  }
+
+
+  /// 长按开始：进入滚轮并锚定手指下的刻度。
+  void _wheelStart(LongPressStartDetails details) {
+    final int? index = _indexAtLocalY(details.localPosition.dy);
+    if (index == null) return;
+    HapticFeedback.selectionClick();
+    setState(() {
+      _wheelIndex = index;
+      _wheelStartIndex = index;
+    });
+    _setPreview(widget.items[index].turn);
+  }
+
+  /// 拖动：按手指的局部 y 换中心（contentY = localY + scrollOffset）。
+  void _wheelMove(LongPressMoveUpdateDetails details) {
+    if (_wheelIndex == null) return;
+    final int? index = _indexAtLocalY(details.localPosition.dy);
+    if (index == null || index == _wheelIndex) return;
+    HapticFeedback.selectionClick();
+    setState(() => _wheelIndex = index);
+    _setPreview(widget.items[index].turn);
+  }
+
+  /// 松手：中心轮移动过才跳转（只按住看预览不算跳转）。
+  void _wheelEnd(LongPressEndDetails details) {
+    final int? index = _wheelIndex;
+    final int? start = _wheelStartIndex;
+    setState(() {
+      _wheelIndex = null;
+      _wheelStartIndex = null;
+    });
+    _setPreview(null);
+    if (index == null) return;
+    if (index != start && index >= 0 && index < widget.items.length) {
+      widget.onNavigate?.call(widget.items[index]);
+    }
+  }
+
+  /// 取消（指针被系统抢走）：不跳转，恢复静止态。
+  void _wheelCancel() {
+    if (_wheelIndex == null) return;
+    setState(() {
+      _wheelIndex = null;
+      _wheelStartIndex = null;
+    });
+    _setPreview(null);
+  }
+
+  /// 轨道局部 y → 刻度下标（取最近中心并夹到 [0, count-1]）。
+  ///
+  /// 刻度 i 的中心在 content 坐标 `pad + i * kTurnSpacing + kTurnSpacing/2`
+  /// （pad = kTurnRailInset - kTurnSpacing/2，见 [_marks]）。
+  int? _indexAtLocalY(double localY) {
+    final int count = widget.items.length;
+    if (count == 0) return null;
+    final double scrollOffset =
+        _scroll.hasClients ? _scroll.position.pixels : 0;
+    final double pad = kTurnRailInset - kTurnSpacing / 2;
+    final double contentY = localY + scrollOffset;
+    // ignore: avoid_print
+
+    final int index =
+        ((contentY - pad - kTurnSpacing / 2) / kTurnSpacing).round();
+    return index < 0 ? 0 : (index >= count ? count - 1 : index);
   }
 
   /// 原版三种 mask-image（.fadeTop / .fadeBottom / .fadeTop.fadeBottom，:62-78）：
@@ -500,7 +602,12 @@ class _TurnNavigatorState extends State<TurnNavigator>
       marks.add(_mark(pal, item));
     }
     marks.add(SizedBox(height: pad));
-    return Column(children: marks);
+    // 固定宽度到轨道宽：命中区域因此覆盖整条竖带（长按进入滚轮时手指落在
+    // 刻度左右的空白也算在轨道上）。渲染不变 —— Column 本来就吃满宽度。
+    return SizedBox(
+      width: kTurnRailWidth,
+      child: Column(children: marks),
+    );
   }
 
   /// 一条刻度（TurnNavigator.tsx:52-79 的 TurnMark + .mark 规则 :84-152）。
@@ -516,20 +623,39 @@ class _TurnNavigatorState extends State<TurnNavigator>
     final bool focused = item.turn == _focusedTurn;
 
     double scaleX = 0.6;
+    double scaleY = 1;
     double opacity = 1;
     Color color = pal.borderL4;
+    // 滚轮模式：中心刻度明显放大、两侧各三级逐级缩回（见 [kWheelWidthScale]）。
+    // 静态缩放（原版 .mark 的 scaleX 规则）在这里被滚轮缩放覆盖，但颜色优先级
+    // 仍按原版书写顺序，中心额外压到 labelPrimary 以便一眼认出。
+    int wheelDistance = -1;
+    if (_wheelIndex != null) {
+      wheelDistance = (widget.items.indexOf(item) - _wheelIndex!).abs();
+      scaleX = wheelScaleAt(wheelDistance, kWheelWidthScale);
+      scaleY = wheelScaleAt(wheelDistance, kWheelHeightScale);
+    }
+    // 滚轮期间**缩放**完全由 wheelDistance 决定（中心 1.8/3.0、两侧三级递减），
+    // 静态的 scaleX 规则只接管颜色，否则 active/previewed 的 scaleX=1/0.9 会把
+    // 滚轮的宽度层级抹平。
+    final bool wheel = _wheelIndex != null;
     if (focused) {
-      scaleX = 1;
+      if (!wheel) scaleX = 1;
       color = pal.businessPrimary;
     } else if (active) {
-      scaleX = 1;
+      if (!wheel) scaleX = 1;
       color = pal.labelPrimary;
     } else if (previewed) {
-      scaleX = 0.9;
+      // 滚轮期间中心轮单独走 labelPrimary；非中心仍按原版预览态 0.9。
+      if (!wheel) scaleX = 0.9;
       color = pal.labelTertiary;
     } else if (!item.loaded) {
-      scaleX = 0.4;
+      if (!wheel) scaleX = 0.4;
       opacity = 0.6;
+    }
+    if (wheelDistance == 0) {
+      // 中心刻度永远是滚轮的「当前项」：最亮、最粗。
+      color = pal.labelPrimary;
     }
     if (busy) {
       final double t = _busy.isAnimating ? _busy.value : 0;
@@ -572,6 +698,7 @@ class _TurnNavigatorState extends State<TurnNavigator>
                 opacity: opacity,
                 child: Transform.scale(
                   scaleX: scaleX,
+                  scaleY: scaleY,
                   // .mark::before 的 transform-origin: right center（:107）。
                   alignment: Alignment.centerRight,
                   child: Container(

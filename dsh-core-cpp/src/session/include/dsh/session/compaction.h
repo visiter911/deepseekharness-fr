@@ -124,14 +124,28 @@ Status MeasureSurface(const std::vector<Json>& events, const SurfaceFoldResult& 
 
 /// 压缩策略（原版 CompactionPolicyConfig 的默认层）。
 struct CompactPolicy {
-  double threshold_ratio = 0.8;              ///< config.ts:20
+  double threshold_ratio = 0.8;              ///< config.ts DEFAULT_THRESHOLD_RATIO
   std::int64_t headroom_tokens = 65536;      ///< config.ts:75
+  /// 0.4：缺省 false = **引用态**（不保留原始尾部，改在检查点里引用近期对话）。
+  /// retainRatio/retainTokens 只在 retain_tail=true 时校验并生效。
+  bool retain_tail = false;
   /// retainRatio 与 retainTokens 互斥（config.ts:292-294）；两个 optional 都空表示
-  /// 「继承上一层」，顶层解析时落成 retain_ratio=0.16（config.ts:23）。
+  /// 「继承上一层」，顶层解析时落成 retain_ratio=0.16（DEFAULT_RETAIN_RATIO）。
   std::optional<double> retain_ratio = 0.16;
   std::optional<std::int64_t> retain_tokens;
+  /// 0.4 引用块预算：min(quoteRatio * contextWindow, quoteTokens)，quoteTokens=0 不引用。
+  double quote_ratio = 0.16;
+  std::int64_t quote_tokens = 32768;
+  bool quote_before_summary = false;         ///< 引用块放 <compacted-summary> 前后
+  bool include_failed_tool_calls = false;    ///< 引用块是否带上失败工具调用
   std::int64_t max_tokens = 65536;           ///< 缺省 = headroomTokens（config.ts:76）
-  std::int64_t compaction_retries = 1;       ///< config.ts:105
+  std::int64_t min_summary_tokens = 16384;   ///< 摘要请求输出下限
+  std::int64_t max_summary_omissions = 3;    ///< 放不下时最多省略多少条最旧消息
+  std::int64_t summary_tool_threshold_chars = 2048;
+  std::int64_t summary_tool_head_chars = 1536;
+  std::int64_t summary_tool_tail_chars = 448;
+  std::int64_t max_pressure_failures = 3;    ///< 连续失败多少次后暂停压力摘要
+  /// compactionRetries **已删除**（0.4.0-alpha.1）：保留字段会让人以为它还生效。
   std::int64_t max_overflow_retries = 1;     ///< config.ts:106
   bool auto_compaction = true;               ///< config.ts:108
   std::string summarization_provider;        ///< config.ts:102
@@ -143,9 +157,21 @@ struct CompactSpec {
   std::int64_t context_window = 0;
   double threshold_ratio = 0.8;
   std::int64_t threshold_tokens = 0;
+  /// 仅 retainTail=true 时参与选择（引用态下不使用）。
   std::int64_t retain_tokens = 0;
+  bool retain_tail = false;
+  /// 引用块预算 = min(quoteRatio * contextWindow, quoteTokens)（原版 without retainTail 时
+  /// 按**整个窗口**缩放，不是按 messageBudget）。
+  std::int64_t quote_tokens = 0;
+  bool quote_before_summary = false;
+  bool include_failed_tool_calls = false;
   std::int64_t max_tokens = 0;
-  std::int64_t compaction_retries = 0;
+  std::int64_t min_summary_tokens = 0;
+  std::int64_t max_summary_omissions = 0;
+  std::int64_t summary_tool_threshold_chars = 0;
+  std::int64_t summary_tool_head_chars = 0;
+  std::int64_t summary_tool_tail_chars = 0;
+  std::int64_t max_pressure_failures = 0;
   std::int64_t max_overflow_retries = 0;
   std::string summarization_provider;
   std::string summarization_model;
@@ -155,6 +181,32 @@ struct CompactSpec {
 ///
 /// 只接受原版的键名（camelCase，task-81 决策 3），未知键报错而不是静默忽略
 /// （config.ts:329-334 validateKeys）。错误文本逐字照抄原版（含字段名与非法值）。
+/// 摘要请求该带什么 reasoningEffort（原版 compaction-basic/src/summarizer.ts:214-234）。
+///
+/// 上游语义（dsh-v0.4.0-rc.1，commit ebd9fad9f4）：摘要请求会复用对话前缀以命中
+/// provider 的暖缓存；**当摘要的目标路由与「最新一次路由请求」的 route 相同**时，
+/// 它沿用那次请求的 reasoningEffort，让参数与缓存里的请求一致。两个条件都要满足：
+///   1. 最新路由请求的 provider+model 与摘要目标 provider+model **完全相同**；
+///   2. 该模型确实支持这个档位（上游 `info.reasoning?.efforts.some(id === routedEffort)`）。
+/// 任一不满足就**不带**该参数（返回值空串 = 请求里不写 reasoningEffort）。
+///
+/// 本内核的等价物（与 CurrentLlm 的能力上限口径一致）：`cap` 是当前模型声明的
+/// reasoning 上限（none/low/medium/high），等价于上游 efforts 列表的上界：
+///   cap=none  -> 只有 none 受支持；
+///   cap=low   -> {none, low}；cap=medium -> {none, low, medium}；cap=high -> 全部。
+/// @param routed_provider 最新路由请求的 provider（未知时传空串）。
+/// @param routed_model    最新路由请求的 model（未知时传空串）。
+/// @param routed_effort   最新路由请求实际下发的 reasoningEffort（未指定时传空串）。
+/// @param target_provider 摘要目标 provider。
+/// @param target_model    摘要目标 model。
+/// @param cap 该摘要目标模型的能力上限（none/low/medium/high）。
+/// @returns 要写进摘要请求的 reasoningEffort；空串表示不写该字段。
+std::string SummaryReasoningEffort(const std::string& routed_provider,
+                                   const std::string& routed_model,
+                                   const std::string& routed_effort,
+                                   const std::string& target_provider,
+                                   const std::string& target_model,
+                                   const std::string& cap);
 /// @param config compaction namespace 的生效值（settings store 的 value/user 合成）。
 /// @param out    成功时写入。
 Status ResolveCompactPolicy(const Json& config, CompactPolicy* out);
@@ -249,21 +301,24 @@ Status ValidateSurfaceRegion(const std::vector<Json>& events,
                              const std::vector<std::int64_t>& nodes, std::int64_t start,
                              std::int64_t end, SurfaceSelection* out);
 
-/// 选出下一个可压缩区间（region.ts:117-155）。
+/// 选出下一个可压缩区间（region.ts selectCompactableRange，0.4.0-alpha.1）。
 ///
-/// 五步：节点表必须与 surface 逐个相等 -> firstIdx 跳过节点 0 的系统提示 ->
-/// 从尾往前累加到 retainTokens 得到 keepFromIdx -> 回退到工具配对平衡的切点 ->
-/// 返回 [firstIdx, keepFromIdx-1]；无安全区间返回 *out = nullopt（**一个字节都不写**）。
+/// 语义：区间 = [第一个非 system 节点, 切点)；切点从尾部往前：
+///   1. 保留预算：keepFrom 越过「未读步骤起点」或累计到 retainTokens 的较大者；
+///      **引用态**（retainTail=false）传 retain_tokens=0 —— 那时保留的只有未读步骤；
+///   2. 再回退到「已应答且工具配对平衡」的切点（answered 判定见 region.ts）；
+///   3. keepFrom <= firstIdx 表示没有可压区间 -> nullopt（一个字节都不写）。
 /// @param events        日志事件（配对表要按事件内容算 delta）。
 /// @param nodes         当前 surface 节点 seq（FoldSurface 的 nodes）。
 /// @param measurement   同一 surface 的计价结果（长度与 seq 必须严格对齐）。
-/// @param retain_tokens 保留下来的尾部预算。
+/// @param retain_tokens 保留下来的尾部预算（引用态传 0）。
+/// @param keep_unread   是否保住未应答的输入步骤（**自动路径必须 true**；手动/compact 传 false）。
 /// @param out           成功时写入；无可压区间为 nullopt。
 Status SelectCompactableRange(const std::vector<Json>& events,
                               const std::vector<std::int64_t>& nodes,
                               const TokenMeasurement& measurement,
                               std::int64_t retain_tokens,
-                              std::optional<SurfaceSelection>* out);
+                              std::optional<SurfaceSelection>* out, bool keep_unread = true);
 
 // ---------------------------------------------------------------- 事务状态（region.ts）
 
@@ -278,6 +333,70 @@ struct CompactionEntryState {
 /// 尾部倒扫出入口状态（region.ts:566-600，提前终止条件同原版）。
 Status InspectCompactionEntryState(const std::vector<Json>& events,
                                    CompactionEntryState* out);
+
+// ------------------------------------------- 检查点引用块（recent-messages.ts，0.4）
+
+/// 工具参数/结果的截断预算（原版 ToolResultLimits）。
+struct ToolResultLimits {
+  std::int64_t threshold_chars = 2048;
+  std::int64_t head_chars = 1536;
+  std::int64_t tail_chars = 448;
+};
+
+/// 承载真人或外部任务输入的 user source 类型（DIALOGUE_SOURCE_KINDS，8 个）。
+bool IsDialogueSourceKind(const std::string& kind);
+
+/// 码点数（原版 Array.from(text).length 的等价物，**不是**字节数也不是 UTF-16 长度）。
+std::int64_t CountCodePoints(const std::string& text);
+
+/// 中段截断（recent-messages.ts cutMiddle，逐字）：
+///   "<head>\n[... <N> characters omitted ...]\n<tail>"
+/// 只有码点数 > threshold 才截；否则原样返回。
+std::string CutMiddle(const std::string& text, const ToolResultLimits& limits);
+
+/// 把一段派生消息记录成检查点里的引用文本（recent-messages.ts recentMessages，逐字语义）：
+///   * 从**最新**往前逐条累加，超过预算即停（整条消息整体取舍）；
+///   * assistant 的工具调用与其结果同进同出（结果错误则整对省略，除非 failed_tool_calls）；
+///   * user 只收 DIALOGUE_SOURCE_KINDS 的 8 类，image 只留名字、file 走句柄文本；
+///   * 记录行首标记 `[User]` / `[Assistant]` / `[Tool call]` / `[Tool result]` / `[Tool error]`；
+///   * 成品按对话顺序以空行连接（原版 kept.reverse().join('\n\n')）。
+/// @param messages      派生消息数组（原版 Message[]，按对话顺序）。
+/// @param budget_tokens 引用预算（min(quoteRatio*W, quoteTokens)）。
+/// @param limits        工具参数/结果截断预算。
+/// @param failed_tool_calls includeFailedToolCalls。
+/// @param charge        单条消息计价回调（原版 price；测试可注入）。
+/// @returns 非空时写入引用文本；没有可记录的消息时为空（函数返回 false）。
+/// 摘要请求能容纳的最大输入（原版 output-cap.ts inputBudget，逐字）：
+///   room = minSummaryTokens <= MARGIN*(SHARE-1) ? ceil(minSummaryTokens*SHARE/(SHARE-1))
+///                                              : minSummaryTokens + MARGIN
+///   预算 = contextWindow - room
+inline constexpr std::int64_t kOutputCapMarginTokens = 32768;
+inline constexpr std::int64_t kOutputCapMarginShare = 4;
+std::int64_t SummaryInputBudget(std::int64_t min_summary_tokens, std::int64_t context_window);
+
+/// 摘要请求收缩结果（0.4 shrink-and-retry）。
+struct SummaryShrink {
+  JsonArray messages;           ///< 收缩后的请求消息（必要时以 OmissionNote 开头）
+  std::vector<std::int64_t> omitted_seqs;  ///< 被省略的最旧 shadowedSeqs
+};
+
+/// 把摘要请求缩到 inputBudget 之内（原版：先截长工具结果中段，再从**最旧**处丢弃消息）。
+///
+/// 语义：
+///   * 每条消息按 EstimateMessageTokens 计价；被丢弃消息的 seq 记进 omitted_seqs；
+///   * 丢弃上限 max_summary_omissions（**0 合法且表示「从不丢弃」** —— 直接失败）；
+///   * 丢弃后若剩下部分不以 user 开头，前面加 OMISSION_NOTE（原版 OMISSION_NOTE）；
+///   * 只丢 shadowed 区间内的消息，系统头（节点 0）永不丢。
+/// @returns 成功时写入 shrink；放不下返回 kArgumentsInvalid + 上游 SummaryTooLargeError 文案。
+Status ShrinkSummaryRequest(const JsonArray& messages, const std::vector<std::int64_t>& shadowed_seqs,
+                            const std::vector<std::int64_t>& node_seqs,
+                            std::int64_t min_summary_tokens, std::int64_t context_window,
+                            std::int64_t max_summary_omissions, SummaryShrink* out);
+
+bool BuildRecentMessagesText(const JsonArray& messages, std::int64_t budget_tokens,
+                             const ToolResultLimits& limits, bool failed_tool_calls,
+                             const std::function<double(const Json&)>& charge,
+                             std::string* out);
 
 /// 未闭合 start 视为占用（region.ts:308-320，错误文本逐字照抄）。
 /// @param state 入口状态。
@@ -309,6 +428,19 @@ extern const char* const kCompactionInstruction;
 /// 把安全摘要块包进 checkpoint 框架（summarizer.ts:188-194 frameSummary）：
 ///   [{text: preamble + "\n\n" + <compacted-summary>}, ...summary, {text: </compacted-summary>}]
 JsonArray FrameSummary(const JsonArray& summary);
+
+/// 0.4 检查点框架：在 FrameSummary 基础上，
+///   * 前言后追加 `<recent-messages>` 说明句（recentMessagesNote，failed 两态）；
+///   * 按 `quote_before_summary` 把引用块放在 `<compacted-summary>` 之前或之后。
+/// @param quote 引用文本（空串 = 不引用，等价于 FrameSummary）。
+JsonArray FrameSummaryWithQuote(const JsonArray& summary, const std::string& quote,
+                                bool failed_tool_calls, bool quote_before_summary);
+
+/// <recent-messages> 开/闭标签。
+extern const char* const kRecentOpenTag;
+extern const char* const kRecentCloseTag;
+/// OMISSION_NOTE 文本（省略最旧消息后请求开头的 user 消息）。
+extern std::string kOmissionNote;
 
 /// 组装摘要调用的回放输入（region.ts:532-563 buildSummarizationInput）：
 /// 节点 0 的 system message（若存在）+ 被遮蔽区间的派生消息，按表面顺序。
@@ -368,11 +500,21 @@ struct SummaryRecord {
 /// 键集与顺序照抄原版：compactionId, sourceCommandId?, summary, rawOutput,
 /// llmStreamCall, shadowedRange, shadowedSeqs, shadowedTokenCount, provider,
 /// model, maxTokens?, usage?。
+/// 摘要请求的裁剪/省略记录（0.4 事件的可选字段）。
+struct SummaryRequestFacts {
+  /// 因放不下而被**省略**的最旧 shadowedSeqs（空 = 全部进了请求）。
+  std::vector<std::int64_t> omitted_seqs;
+  /// 长工具结果被截中段时用的预算（空 = 全部原样）。
+  bool tool_result_trimmed = false;
+  ToolResultLimits tool_result_limits;
+};
+
 Json BuildCompactionSummaryData(const std::string& compaction_id,
                                 const std::string& source_command_id,
                                 const SummaryRecord& record,
                                 const SurfaceSelection& selection,
-                                std::int64_t shadowed_token_count);
+                                std::int64_t shadowed_token_count,
+                                const SummaryRequestFacts& facts = {});
 
 /// 替换体 user/message 的 data（types.ts:369-381）：data 本体就是 message
 /// （surface.ts:132-134），带 source{kind:'compact-checkpoint', compactionId}。
@@ -394,6 +536,45 @@ PendingSessionEvent BuildCompactionReplaceEvent(const Json& checkpoint_message_d
 /// @param shadowed_route_tokens 被遮蔽区间的请求价（D1 下等于启发式价）。
 /// @returns 通过时 ok；否则 kArgumentsInvalid，message 逐字照抄原版。
 Status AssertSummarySmaller(const JsonArray& framed_summary, double shadowed_route_tokens);
+
+// ------------------------------------------- 失败暂停门控（0.4 maxPressureFailures）
+
+/// 摘要失败暂停的门控（原版 compaction-basic 的 noteFailure / noteSuccess 策略）。
+///
+/// 语义（逐条对齐原版）：
+///   * 连续失败达到 `max_failures` 即暂停压力摘要；
+///   * **一次「放不下」立即暂停**（不等计数）—— 原版 summarize 预算失败即 `pause()`；
+///   * 摘要成功清零并恢复；
+///   * 模型路由变化清零并恢复；
+///   * `max_failures<=0` 视为不启用（永不暂停）。
+///
+/// 抽成独立类是为了可测：engine 的三个钩子（note_failure / note_success / is_paused）
+/// 直接委托给它，测试用同一份实现验证策略，而不是另抄一份计数逻辑。
+class CompactionPauseGate final {
+ public:
+  /// @param max_failures 达到多少次连续失败即暂停（<=0 = 不启用）。
+  explicit CompactionPauseGate(std::int64_t max_failures = 3) : max_failures_(max_failures) {}
+
+  /// 记一次失败；达到阈值暂停。
+  void NoteFailure(const std::string& route);
+  /// 「放不下」：**立即**暂停（原版 SummaryTooLargeError 分支）。
+  void NoteBudgetFailure(const std::string& route);
+  /// 成功：清零并恢复。
+  void NoteSuccess();
+  /// 当前是否暂停；路由变化（与上次记录不同）时自动清零并返回 false。
+  bool IsPaused(const std::string& route);
+  /// 连续失败计数（诊断/测试用）。
+  std::int64_t failure_count() const { return failures_; }
+  bool paused() const { return paused_; }
+
+ private:
+  void ObserveRoute(const std::string& route);
+
+  std::int64_t max_failures_ = 3;
+  std::string route_;
+  std::int64_t failures_ = 0;
+  bool paused_ = false;
+};
 
 // ---------------------------------------------------------------- 事务驱动（region.ts:173-276）
 
@@ -427,6 +608,16 @@ struct CompactionDeps {
   std::int64_t reserved_completion_tokens = 8192;
   /// 摘要调用的输出上限（原版 maxTokens 缺省 = headroomTokens = 65536）。
   std::int64_t summary_max_tokens = 65536;
+  /// 摘要失败暂停：连续 maxPressureFailures 次后暂停压力摘要；成功或模型路由变化即恢复。
+  /// 空 = 不启用（0.3 口径），保证旧调用点语义不变。
+  std::function<bool()> is_paused;        ///< 当前是否处于暂停
+  std::function<void()> note_failure;     ///< 记一次失败（达到阈值后自身置暂停）
+  std::function<void()> note_success;     ///< 成功则清零并恢复
+  std::function<std::string()> route_key;  ///< 当前模型路由（变化则恢复）
+  std::function<std::int64_t()> summary_context_window;  ///< 摘要模型窗口（0 = 未知，不做收缩）
+  /// 0.4 检查点引用块的解析预算（retainTail=false 时由 quoteRatio/quoteTokens 展开）。
+  /// 空 = 沿用 0.3 口径（不引用），保证旧调用点行为不变。
+  std::optional<CompactSpec> spec;
 };
 
 /// 事务入参。

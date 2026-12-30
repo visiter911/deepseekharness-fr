@@ -21,6 +21,58 @@ Widget _host(Widget child) => MaterialApp(
       ),
     );
 
+/// 从 Transform.scale 读刻度缩放（宽/高两轴）。
+///
+/// Transform.scale 的矩阵里 [0][0]=scaleX、[1][1]=scaleY（其余是单位阵分量）。
+({double x, double y}) _scaleOf(WidgetTester tester, Finder mark) {
+  final Iterable<Transform> all =
+      tester.widgetList<Transform>(
+        find.descendant(of: mark, matching: find.byType(Transform)),
+      );
+  // 桶里可能还有别的 Transform（Material/文本层），但刻度本体的 scaleX/scaleY
+  // 是从 kWheelWidthScale/kWheelHeightScale 来的值：这里取与「纯缩放」最接近的
+  // 那个（getRow(0)[0] 与 getRow(1)[1] 都 > 0），并优先同一个。
+  for (final Transform t in all) {
+    final Matrix4 m = t.transform;
+    final double sx = m.getRow(0)[0];
+    final double sy = m.getRow(1)[1];
+    if (sx > 0 && sy > 0 && m.getRow(0)[1] == 0 && m.getRow(1)[0] == 0) {
+      return (x: sx, y: sy);
+    }
+  }
+  return (x: -1, y: -1);
+}
+
+/// 断言滚轮状态的缩放层级：中心 1.8/3.0、d1 1.45/2.2、d2 1.15/1.6、d3 0.9/1.15、
+/// d>=4 原尺寸（宽容 1e-3）。
+void _expectScales(WidgetTester tester, {required int center}) {
+  final List<int> turns = <int>[1, 2, 3, 4, 5];
+  for (final int turn in turns) {
+    final int d = (turn - 1 - center).abs();
+    // 刻度本体是一个「带着 Transform.scale 的桶」：标题文本和轨道 Semantics
+    // 都不含那一层。直接按 ROW0[0]==scaleX 去找，而不是猜是哪层 Semantics。
+    final ({double x, double y}) s = _scaleOf(tester,
+        find.bySemanticsLabel(TurnNavStrings.jump(turn)).first);
+    expect(s.x, closeTo(wheelScaleAt(d, kWheelWidthScale), 1e-3),
+        reason: '第 $turn 轮宽缩放（距中心 $d）');
+    expect(s.y, closeTo(wheelScaleAt(d, kWheelHeightScale), 1e-3),
+        reason: '第 $turn 轮高缩放（距中心 $d）');
+  }
+}
+
+/// 滚轮是否处于激活态：中心刻度的高缩放 > 1.5（静止态从不超过 1）。
+bool _wheelActive(WidgetTester tester, int count) {
+  for (final int turn in List<int>.generate(count, (int i) => i + 1)) {
+    final Finder mark = find.ancestor(
+      of: find.bySemanticsLabel(TurnNavStrings.jump(turn)),
+      matching: find.byType(Semantics),
+    );
+    if (mark.first.evaluate().isEmpty) continue;
+    if (_scaleOf(tester, mark.first).y > 1.5) return true;
+  }
+  return false;
+}
+
 void main() {
   group('原版 preview() 口径（turn-navigation.ts:19-41）', () {
     test('空格连接多块并折叠内部空白', () {
@@ -69,6 +121,27 @@ void main() {
       // (6 - 5) * 2 + 3 * 10 = 32
       expect(turnRailContentHeight(3), 32);
       expect(turnRailContentHeight(0), 0);
+    });
+
+    test('手机上轨道贴屏幕右缘 12dp，不再叠加 sideClearance + 16', () {
+      // 手机 sideClearance > 0（旧的 16+16+12=44 太靠内）；平板/桌面用原版 12。
+      expect(turnRailRightOffset(16), kTurnRailScreenRight);
+      expect(kTurnRailScreenRight, 12);
+      expect(turnRailRightOffset(0), kTurnRailRight);
+    });
+
+    testWidgets('渲染时轨道离容器右缘就是 12（手机边距）', (WidgetTester tester) async {
+      await tester.pumpWidget(_host(const TurnNavigator(
+        items: <TurnRailItem>[
+          TurnRailItem(turn: 1),
+          TurnRailItem(turn: 2),
+        ],
+      )));
+      await tester.pump();
+      final Finder frame = find.bySemanticsLabel(TurnNavStrings.label);
+      final Rect rect = tester.getRect(frame);
+      // 宿主宽 360，轨道宽 28、右缘 12 → 左 320。
+      expect(360 - rect.right, closeTo(12, 0.01));
     });
   });
 
@@ -215,6 +288,91 @@ void main() {
       await tester.pump();
       // band = 40，frame = max(0, 40-64) = 0 → 不画。
       expect(find.bySemanticsLabel(TurnNavStrings.jump(1)), findsNothing);
+    });
+  });
+  group('长按滚轮（手机等价增强）', () {
+
+    test('缩放表：中心 1.8/3.0，两侧三级递减，>=4 回到原尺寸', () {
+      expect(wheelScaleAt(0, kWheelWidthScale), 1.8);
+      expect(wheelScaleAt(0, kWheelHeightScale), 3.0);
+      expect(wheelScaleAt(1, kWheelWidthScale), 1.45);
+      expect(wheelScaleAt(2, kWheelWidthScale), 1.15);
+      expect(wheelScaleAt(3, kWheelWidthScale), 0.9);
+      expect(wheelScaleAt(4, kWheelWidthScale), 1.0);
+      expect(wheelScaleAt(9, kWheelHeightScale), 1.0);
+      expect(kWheelWidthScale[0], greaterThan(kWheelWidthScale[1]));
+      expect(kWheelWidthScale[1], greaterThan(kWheelWidthScale[2]));
+      expect(kWheelWidthScale[2], greaterThan(kWheelWidthScale[3]));
+    });
+
+    testWidgets('长按进入滚轮：中心放大、两侧逐级缩回，拖动换中心，松手跳中心',
+        (WidgetTester tester) async {
+      final List<int> jumps = <int>[];
+      await tester.pumpWidget(_host(TurnNavigator(
+        items: const <TurnRailItem>[
+          TurnRailItem(turn: 1),
+          TurnRailItem(turn: 2),
+          TurnRailItem(turn: 3),
+          TurnRailItem(turn: 4),
+          TurnRailItem(turn: 5),
+        ],
+        onNavigate: (TurnRailItem item) => jumps.add(item.turn),
+      )));
+      await tester.pump();
+      // 按住第 3 轮的刻度（手势层在 SingleChildScrollView 之内，先滚到底再按；
+      // 5 条 * 10px 内容高 60，小于框高，无需滚动）。
+      final TestGesture g = await tester.startGesture(
+          tester.getCenter(find.bySemanticsLabel(TurnNavStrings.jump(3))));
+
+      // 分多帧推进：长按计时器从按下那一刻起算（kPressTimeout/kLongPressTimeout
+      // 都是 500ms），一次跳也会成立。
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump();
+      expect(_wheelActive(tester, 5), isTrue, reason: '长按进入滚轮');
+      _expectScales(tester, center: 2);
+      await g.moveTo(tester.getCenter(find.bySemanticsLabel(TurnNavStrings.jump(5))));
+      await tester.pump();
+      // 拖动到第 5 轮。长按移动的计时器按 500ms 节流，测试时间不推进就收不到
+      // onLongPressMoveUpdate —— 这里显式推一拍再重建。
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump();
+      _expectScales(tester, center: 4);
+      await g.up();
+      await tester.pump();
+      expect(jumps, <int>[5], reason: '松手跳中心那轮');
+    });
+
+    testWidgets('长按不移动：松手不跳转，预览给中心轮', (WidgetTester tester) async {
+      final List<int> jumps = <int>[];
+      final List<int?> previews = <int?>[];
+      await tester.pumpWidget(_host(TurnNavigator(
+        items: const <TurnRailItem>[TurnRailItem(turn: 1), TurnRailItem(turn: 2)],
+        onNavigate: (TurnRailItem item) => jumps.add(item.turn),
+        onPreview: (TurnRailItem? item) => previews.add(item?.turn),
+      )));
+      await tester.pump();
+      final TestGesture g = await tester.startGesture(
+          tester.getCenter(find.bySemanticsLabel(TurnNavStrings.jump(2))));
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump();
+      expect(_wheelActive(tester, 2), isTrue);
+      await g.up();
+      await tester.pump();
+      expect(jumps, isEmpty);
+      expect(previews, contains(2), reason: '长按期间预览给中心轮 2');
+      expect(previews.last, isNull, reason: '松手收起预览');
+    });
+
+    testWidgets('普通点按仍跳转', (WidgetTester tester) async {
+      final List<int> jumps = <int>[];
+      await tester.pumpWidget(_host(TurnNavigator(
+        items: const <TurnRailItem>[TurnRailItem(turn: 1), TurnRailItem(turn: 2)],
+        onNavigate: (TurnRailItem item) => jumps.add(item.turn),
+      )));
+      await tester.pump();
+      await tester.tap(find.bySemanticsLabel(TurnNavStrings.jump(1)));
+      await tester.pump();
+      expect(jumps, <int>[1]);
     });
   });
 }

@@ -10,6 +10,7 @@ import 'model_capabilities_page.dart';
 import 'model_catalog_editor.dart';
 import 'model_protocols.dart';
 import 'provider_catalog.dart';
+import 'auxiliary_model_section.dart';
 import 'settings_data.dart';
 import 'settings_rows.dart';
 
@@ -235,10 +236,15 @@ class _ModelsSectionState extends State<ModelsSection> {
     String? message,
   }) async {
     setState(() => _saving = true);
-    String? err = await _data.save('models', 'providers', next);
-    if (err == null && def != null) {
-      err = await _data.save('models', 'default_provider', def);
-    }
+    // 审计 #49：providers 与 default_provider 必须在**同一条** settings/update patch 里
+    // 一次写入（同一个 expectedRevision）。内核 SettingsStore::Update 对整份 patch 做一次
+    // 浅合并 + 一次 Commit —— 不再出现「providers 已落库、default_provider 失败」的半提交
+    // （旧实现拆成两次 save，第二次失败就停在一半，重试还会先撞 CAS）。
+    final Map<String, Object?> patch = <String, Object?>{
+      'providers': next,
+      'default_provider': ?def,
+    };
+    final String? err = await _data.savePatch('models', patch);
     if (!mounted) return;
     setState(() {
       _saving = false;
@@ -740,6 +746,21 @@ class _ModelsSectionState extends State<ModelsSection> {
           const SizedBox(height: 8),
         ] else
           _addButton(pal),
+        // 辅助模型（0.4）：共用默认 + 「会话标题」任务。
+        //
+        // **移动端布局差异**：原版把辅助模型放在模型页的一张卡里、任务行由各自
+        // 插件注册（`ui-settings-models/AuxiliaryModels.tsx` +
+        // `ui-session-panel` 的 `conversation.session.panel.environment.row`）；
+        // 手机没有插件设置页，所以把共用默认与唯一已消费的任务「会话标题」都放在
+        // 这一页。三个未实现的实验任务（翻译/时间线报告/自动审查）内核不注册
+        // 对应 namespace，本 section 也不会画空行（`hasNs` 为假时整段不出现）。
+        const SizedBox(height: 16),
+        AuxiliaryModelSection(
+          pal: pal,
+          data: _data,
+          models: widget.client.modelOptions,
+          onChanged: () => setState(() {}),
+        ),
       ],
     );
   }

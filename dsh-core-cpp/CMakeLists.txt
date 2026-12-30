@@ -79,6 +79,13 @@ set(DSH_MODULES
   # 只依赖 foundation + tools（ToolResult 信封）。
   team
   pluginhost
+  # auxiliary：0.4 辅助模型 + 会话标题 LLM 的**纯逻辑层**（路线解析/推理等级/
+  # 提示词/输出解析）。单独成库是因为 dsh_core_engine 依赖 quickjs，MSVC 下编不了，
+  # 而 dsh_tests 要能单测这部分。必须排在 core 之前（core 链接它）。
+  auxiliary
+  # subagent：P3 fork 继承切点的纯函数（目录名必须与模块名一致；理由同上：
+  # core 编不了，测试要能链接到 dsh_subagentfork）。
+  subagent
   core
 )
 

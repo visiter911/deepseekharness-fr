@@ -678,7 +678,16 @@ const String kTurnProcessSeparator = ' · ';
 ///
 /// [turnClosed] 给出「该轮是否已结束」的判据（本端 = 该行属于当前轮且
 /// `client.turnOpen == false`，或该行属于更早的轮）。
-List<ProcessRoot> buildProcessGroups(
+///
+/// 返回**两路**结果（原版 `process-groups.ts:94-96` 的 `roots` +
+/// `snapshots()`）：[ProcessGroupsScan.roots] 是根引用（组或独立行），
+/// [ProcessGroupsScan.groups] 是组快照表（`summary` / `closed` / `members`）。
+///
+/// 审计 round3 #92：早先只回 `List<ProcessRoot>`，局部算好的 `groups` 表随函数
+/// 返回被丢弃，组头文案（`processGroupTitle`）就拿不到快照；于是
+/// `chat_process_seat.dart` 整段复刻了一份 `scanProcessGroups`（连组键都复制）。
+/// 现在只有这一个实现，`scanProcessGroups` 只是它的旧名别名。
+ProcessGroupsScan buildProcessGroups(
   List<ChatRow> rows, {
   required bool Function(String turnId) turnClosed,
 }) {
@@ -720,7 +729,21 @@ List<ProcessRoot> buildProcessGroups(
     pending.add(row);
   }
   flush();
-  return roots;
+  return ProcessGroupsScan(roots: roots, groups: groups);
+}
+
+/// [buildProcessGroups] 的两路结果（原版 `rebuild` 的 `upserts` + `roots`）。
+///
+/// 审计 round3 #92：这个类原本定义在 `chat_process_seat.dart`，与那边的复刻版
+/// `scanProcessGroups` 配套；现在唯一实现是 [buildProcessGroups]，类跟着迁到这里。
+class ProcessGroupsScan {
+  const ProcessGroupsScan({required this.roots, required this.groups});
+
+  /// 渲染根：组或独立行（原版 `RenderEntry[]`）。
+  final List<ProcessRoot> roots;
+
+  /// 组快照表，键是组键（原版 `GroupSnapshot<ProcessGroupData>`）。
+  final Map<String, ProcessGroup> groups;
 }
 
 /// 组键：原版 `JSON.stringify(['process', first.key, first.groupPart ?? null])`
@@ -729,4 +752,67 @@ List<ProcessRoot> buildProcessGroups(
 String _groupKey(ChatRow first) {
   final escaped = first.id.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
   return '["process","$escaped",null]';
+}
+
+/// 一行在渲染时需要画出的**组键签名**（按组在轮内的顺序，NUL 分隔）。
+///
+/// 渲染层用它做行缓存的键：同一行在不同帧可能从「不是任何组的首成员」变成
+/// 「某一组的首成员」（流式正文落定后又来了工具调用）。只按行对象判缓存命中
+/// 会把旧的非组头 widget 原样复用，那一行就**不画组头**，而后续成员仍走
+/// 「组体还没填到」的零高度分支 —— 整段过程内容消失。
+String processGroupSignatureAt(List<ChatRow> rows, String rowId) {
+  // 组边界只有两条判据，必须与 `buildProcessGroups` 逐条同口径：
+  //   1. 遇到**非过程行**就 flush；
+  //   2. 遇到**换了轮次**的行也 flush —— 相邻两轮之间完全可能没有任何非过程行
+  //      （goal 续跑 / schedule 唤醒直接接着上一轮的过程行），漏掉这条会把两轮
+  //      的过程行并成一组，后一轮的首成员拿不到签名，缓存键无法区分。
+  final parts = <String>[];
+  var pendingFirst = '';
+  var pendingTurn = rows.isEmpty ? '' : rows.first.turnId;
+  void flush() {
+    if (pendingFirst.isEmpty) return;
+    if (pendingFirst == rowId) parts.add(_groupKeyById(pendingFirst));
+    pendingFirst = '';
+  }
+
+  for (final row in rows) {
+    if (pendingFirst.isNotEmpty && row.turnId != pendingTurn) flush();
+    if (pendingFirst.isEmpty) pendingTurn = row.turnId;
+    if (!isProcessMember(row.kind)) {
+      flush();
+      continue;
+    }
+    if (pendingFirst.isEmpty) pendingFirst = row.id;
+  }
+  flush();
+  return parts.join('\u0000');
+}
+
+/// 按首成员 id 造组键（与 `_groupKey` 的转义口径一致；这里只用到 id）。
+String _groupKeyById(String id) {
+  final escaped = id.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
+  return '["process","$escaped",null]';
+}
+
+/// 每轮**整轮过程控件**（`TurnProcessView`）的锚点：`turnId -> 首个过程行的 id`。
+///
+/// 原版把 `turn-process` 节点锚在
+/// `controlAnchorSeq + CHAT_SYNTHETIC_SEQ_OFFSETS.processControl`（-0.1），
+/// 即**紧贴该轮首个过程证据之前**（`turn-process.ts:334-340`）。手机上不做
+/// 虚拟节点，改为渲染该行时把整轮控件画在它上面。
+///
+/// 关键：一个轮次只有一个整轮控件，而过程组按「非过程行」切分，一轮可以有
+/// **多个组**（例如「正文 → 工具 → 正文 → 工具」）。早先把整轮控件画在
+/// 「首个组」的组头位，第二段工具前的那个组头就会把「…，正在思考下一步」
+/// 夹在第一段正文与第二批工具之间 —— 看起来就像「正在思考」跑到了别处。
+///
+/// 本轮没有过程行时（纯回复轮次）没有锚点，也就不画整轮控件。
+Map<String, String> computeTurnProcessAnchors(List<ChatRow> rows) {
+  // 行序即时间序：首个过程成员就是该轮最早的证据。
+  final out = <String, String>{};
+  for (final row in rows) {
+    if (!isProcessMember(row.kind)) continue;
+    out.putIfAbsent(row.turnId, () => row.id);
+  }
+  return out;
 }

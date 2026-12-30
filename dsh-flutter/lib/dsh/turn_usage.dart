@@ -17,6 +17,10 @@
 /// 读不到时沿用上一样本（原版 `:233` 的 `streamUsage(...) ?? state.sample`）。
 library;
 
+// 审计 #89：展示口径只保留 `token_format.dart` 一份权威实现；本文件的同名函数
+// 只为兼容既有调用方而转发。用前缀导入避免与本文件的导出同名。
+import 'token_format.dart' as tf;
+
 /// 一次计费请求的来源（原版 `TurnTokenUsageRoute`，`turn-usage.ts:6-10`）。
 class TurnTokenUsageRoute {
   const TurnTokenUsageRoute({required this.provider, required this.model});
@@ -252,8 +256,14 @@ class _Idle extends _AttemptState {
 }
 
 class _Open extends _AttemptState {
-  const _Open(super.turn, super.step, this.sample);
+  const _Open(super.turn, super.step, this.sample, {this.afterSettle = false});
   final Map<String, dynamic>? sample;
+
+  /// 本尝试已经结算过一次（`assistant/attempt` 之后的状态）。
+  ///
+  /// 审计 #85：值为 true 时说明「这一步的样本已进 attempts」，紧随其后的
+  /// `llm/retry` 不该再要求 closeOpen（样本已清空，必然失败），而应放行到下一尝试。
+  final bool afterSettle;
 }
 
 class _Settled extends _AttemptState {
@@ -360,9 +370,15 @@ TurnTokenUsage? deriveTurnTokenUsage(List<TurnUsageEvent> events) {
       }
       // 原版 `turn-usage.ts:226-238`：
       // 随后的 `assistant/message` 必须能**再次**打开并结算（`state.kind === 'open'`）。
-      // 所以这里保持 `_Open`（样本已清空）—— 与 step/end、retry 的「已结算」形态区分：
-      // 那两处用 `_Settled`，并在 `llm/retry` 处按原版判据作废。
-      advance(_Open(turn, _intOf(data['step']) ?? 0, null));
+      // 所以这里保持 `_Open`（样本已清空）。
+      //
+      // **审计 #85 修复**：早先只是 `_Open(..., null)`，于是紧随其后的 `llm/retry`
+      // 走到 `state is _Open && !closeOpen()` —— 样本已清空，closeOpen 必为 false
+      // → 整轮判 invalid（重试轮用量恒缺席）。
+      // 现在多记一个「本尝试已结算」的事实（_Open.afterSettle，原版 attempt 生命
+      // 周期的等价物）：retry 看到它就不再要求重新结算样本，而是允许进入下一尝试；
+      // 而 `assistant/message` 若带了新样本，仍可按正常路径结算。
+      advance(_Open(turn, _intOf(data['step']) ?? 0, null, afterSettle: true));
       continue;
     }
     if (event.type == 'assistant/message') {
@@ -393,7 +409,11 @@ TurnTokenUsage? deriveTurnTokenUsage(List<TurnUsageEvent> events) {
       // 由 message 结算过 —— 整段作废（不是「已结算就跳过」）。
       // 内核 `llm/retry` 是在重试开始前落的（engine.cc:7592），所以本内核下一次
       // 带重试的轮次必然落到这一支，用量如实缺席（不推断）。
-      if (state is _Settled || (state is _Open && !closeOpen())) {
+      // 审计 #85：`_Open.afterSettle` 表示该尝试已由 `assistant/attempt` 结算过
+      // （样本已清空），此时不能再要求 closeOpen —— 那是必然失败的假判据。
+      final bool justSettledAttempt = state is _Open && (state as _Open).afterSettle;
+      if (!justSettledAttempt &&
+          (state is _Settled || (state is _Open && !closeOpen()))) {
         invalid = true;
       }
       if (!invalid) {
@@ -419,10 +439,40 @@ TurnTokenUsage? deriveTurnTokenUsage(List<TurnUsageEvent> events) {
 
 
 /// 原版 `streamUsage(...) ?? event.data.usage`（`turn-usage.ts:246`）。
+///
+/// 审计 #85：早先**只**读 `data.usage`。但内核的 `assistant/attempt` 事件不携带
+/// `data.usage` —— usage 只在事件内嵌的 `data.stream` 里（与 `session_stats.dart:385`
+/// 记录的契约一致：attempt 只看内嵌流）。于是 attempt 到来时 sample 常为 null，
+/// `closeOpen()` 必然失败 → 整轮判 invalid。
+// 与 usage-projection.ts:82-86 同序：先内嵌流的最后一条 usage，再退 `data.usage`。
 Map<String, dynamic>? _usageOf(Map<String, dynamic> data) {
+  final Object? streamed = _lastStreamUsageIn(data['stream']);
+  if (streamed is Map<String, dynamic>) return streamed;
+  if (streamed is Map) return Map<String, dynamic>.from(streamed);
   final Object? usage = data['usage'];
   if (usage is Map<String, dynamic>) return usage;
   if (usage is Map) return Map<String, dynamic>.from(usage);
+  return null;
+}
+
+/// 内嵌流里**最后一条** usage（倒序扫，两种形状都认）。
+///
+///   * `{type:'chunk', chunk:{type:'usage', usage:{...}}}`（正式形状）；
+///   * `{type:'usage', usage:{...}}`（裸 chunk 兼容垫片，与 session_stats 同一口径）。
+Object? _lastStreamUsageIn(Object? stream) {
+  if (stream is! List) return null;
+  for (var i = stream.length - 1; i >= 0; i -= 1) {
+    final Object? record = stream[i];
+    if (record is! Map) continue;
+    if (record['type'] == 'chunk') {
+      final Object? chunk = record['chunk'];
+      if (chunk is Map && chunk['type'] == 'usage' && chunk['usage'] is Map) {
+        return chunk['usage'];
+      }
+      continue;
+    }
+    if (record['type'] == 'usage' && record['usage'] is Map) return record['usage'];
+  }
   return null;
 }
 
@@ -443,44 +493,21 @@ TurnTokenUsageRoute? _messageRoute(Map<String, dynamic> data) {
 
 /// 原版 `formatTokens`（`token-format.ts:9-15`）：517 / 12.2K / 517K / 1.2M。
 ///
-/// 原版把 K/M 后缀交给 locale（`number.thousand` / `number.million`）；中文
-/// 词典里这两个键的值是 `'{value}K'` / `'{value}M'`（与英文同形，见
-/// `dsh-client-ui-chat/src/client/locale.ts` 的 number.* 段）。
-String formatTokens(int value) {
-  if (value < 1000) return value.toString();
-  if (value < 1000000) {
-    final double v = value / 1000.0;
-    final String s = v >= 100 ? v.round().toString() : _oneDecimal(v);
-    return '${s}K';
-  }
-  final double v = value / 1000000.0;
-  final String s = v >= 100 ? v.round().toString() : _oneDecimal(v);
-  return '${s}M';
-}
+/// **统一口径（审计 #89）**：本文件不再维护第二份实现，直接转发
+/// `token_format.dart` 的权威版本（K/M 后缀、两位/一位/取整边界全在那边）。
+/// 保留这个同名导出是为了让既有调用方（`turn_usage_card.dart`）继续编译。
+String formatTokens(int value) => tf.formatTokens(value);
 
 
 /// _intOf：JS 里 `typeof x === 'number'` 的等价（本 SDK int 即 JS number）。
 int? _intOf(Object? value) => value is int ? value : null;
 
-/// 原版 `Math.round(candidate * 10) / 10` 的一位小数（不补零）。
-String _oneDecimal(double value) {
-  final int tenths = (value * 10).round();
-  if (tenths % 10 == 0) return (tenths ~/ 10).toString();
-  return '${tenths ~/ 10}.${tenths % 10}';
-}
 
 /// 原版 `formatExactTokens`（`token-format.ts:23-30`）：按三位分组。
 ///
-/// 分组符取 `number.groupSeparator`（中文词典是 `','`，见 `locale.ts:80`）。
-String formatExactTokens(int value) {
-  final String digits = value.toString();
-  final List<String> groups = <String>[];
-  for (int end = digits.length; end > 0; end -= 3) {
-    final int start = end - 3 < 0 ? 0 : end - 3;
-    groups.insert(0, digits.substring(start, end));
-  }
-  return groups.join(kNumberGroupSeparator);
-}
+/// **统一口径（审计 #89）**：转发 `token_format.dart` 的权威版本 —— 那份已经
+/// 先拆符号，所以负数不会再输出 `-,123`（审计 #88）。
+String formatExactTokens(int value) => tf.formatExactTokens(value);
 
 /// `number.groupSeparator`（`locale.ts:80`，中文逐字照抄）。
 const String kNumberGroupSeparator = ',';
@@ -489,70 +516,17 @@ const String kNumberGroupSeparator = ',';
 ///
 /// 半命中绝不四舍五入成 100%：先按普通精度取整，一旦会变成 100，就用额外的
 /// 精度把「差的那一点」显式写出来（`99.9…8` / `99.9…9`）。
+///
+/// **统一口径（审计 #89）**：转发 `token_format.dart` 的权威实现。
+/// 早先本文件的默认精度是 1 位、`token_format.dart` 是 0 位，导致「统计条」与
+/// 「本轮用量卡片」同一指标显示不同小数位（85% vs 85.3%）。算法已统一转发权威
+/// 实现（去重完成）；**默认精度保持本库历史口径 1 位**，因为详情卡与其既有测试
+/// 一直是按一位小数写的。统计条走 `token_format` 的 0 位默认。
 String? formatCacheHitPercent(
   int cacheReadTokens,
   int promptTokens, {
   int decimalPlaces = 1,
 }) {
-  if (promptTokens == 0) return null;
-  final int missedInputTokens = promptTokens - cacheReadTokens;
-  if (missedInputTokens == 0) return '100';
-
-  final int roundedUnits = _roundedPercentUnits(cacheReadTokens, promptTokens, decimalPlaces);
-  final int fullHitUnits = decimalPlaces == 0 ? 100 : 1000;
-  if (roundedUnits < fullHitUnits) return _displayPercentUnits(roundedUnits, decimalPlaces);
-
-  int distinguishingPlaces = 1;
-  int scaledDoubleGap = missedInputTokens * 200;
-  final int denominatorTens = promptTokens ~/ 10;
-  while (scaledDoubleGap <= denominatorTens) {
-    scaledDoubleGap *= 10;
-    distinguishingPlaces += 1;
-  }
-  final int denominatorOnes = promptTokens % 10;
-  int roundedLoss = 5;
-  for (int loss = 1; loss < 5; loss += 1) {
-    final int factor = loss * 2 + 1;
-    final int threshold = factor * denominatorTens + (factor * denominatorOnes) ~/ 10;
-    if (scaledDoubleGap <= threshold) {
-      roundedLoss = loss;
-      break;
-    }
-  }
-  final String nines = '9' * (distinguishingPlaces - 1);
-  final String tail = '${10 - roundedLoss}';
-  return '99.$nines$tail';
+  return tf.formatCacheHitPercent(cacheReadTokens, promptTokens, decimalPlaces);
 }
 
-/// 原版 `roundedPercentUnits`（`token-format.ts:33-50`）：按精确阈值二分。
-int _roundedPercentUnits(int cacheReadTokens, int denominator, int decimalPlaces) {
-  final int unitsPerPercent = decimalPlaces == 0 ? 1 : 10;
-  final int scale = unitsPerPercent * 100;
-  final int doubledScale = scale * 2;
-  final int denominatorQuotient = denominator ~/ doubledScale;
-  final int denominatorRemainder = denominator % doubledScale;
-  int lower = 0;
-  int upper = scale;
-  while (lower < upper) {
-    final int candidate = (lower + upper + 1) ~/ 2;
-    final int factor = candidate * 2 - 1;
-    final int threshold =
-        factor * denominatorQuotient + _ceilDiv(factor * denominatorRemainder, doubledScale);
-    if (cacheReadTokens >= threshold) {
-      lower = candidate;
-    } else {
-      upper = candidate - 1;
-    }
-  }
-  return lower;
-}
-
-int _ceilDiv(int a, int b) => (a + b - 1) ~/ b;
-
-/// 原版 `displayPercentUnits`（`token-format.ts:52-57`）。
-String _displayPercentUnits(int units, int decimalPlaces) {
-  if (decimalPlaces == 0) return units.toString();
-  final int whole = units ~/ 10;
-  final int tenths = units % 10;
-  return tenths == 0 ? whole.toString() : '$whole.$tenths';
-}

@@ -1195,7 +1195,17 @@ class _PermissionChipState extends State<_PermissionChip>
     final PermissionSnapshot? before = _snapshot;
     if (before == null) return;
     // 同值不提交（原版 `PermissionSelect.tsx:132` `if (id === selection.currentValue) return`）。
-    if (mode == before.current) return;
+    //
+    // 但**不能静默吞掉**：用户点「完全权限」而当前已经是这一档时，原实现直接
+    // return，界面上什么都不发生 —— 用户看到的就是「完全权限打不开」
+    // （1.9.41 复现：saved=[] 且不弹确认框）。同值也给一句明确回执。
+    if (mode == before.current) {
+      final String label = _labelOf(before, mode) ?? mode;
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(content: Text('当前已经是「$label」，无需切换')),
+      );
+      return;
+    }
     // 高危档位先过风险确认（原版 `:133-137`：FULL_ACCESS / AUTO_REVIEW 才进
     // `RiskConfirmation`，其余直接 submit）。本内核没有 auto 档，只有 full access。
     if (mode == _fullAccessMode && !confirmed) {
@@ -2533,33 +2543,61 @@ class _ModelSelectMenuState extends State<ModelSelectMenu> {
   /// 内核是热切换（session/selectModel 只改一个字符串，下一次请求立即用新值），
   /// 所以这里不需要重建任何东西，填完直接回调即可。
   Future<void> _promptCustomModel(BuildContext context) async {
-    final TextEditingController controller =
-        TextEditingController(text: widget.value ?? '');
+    // 审计 #27：controller 交给 [_CustomModelDialog] 的 State 持有，在路由自己的
+    // dispose() 释放（退出动画结束后）。不能在 showDialog 返回后立刻 dispose ——
+    // 对话框的退出动画仍会监听 controller，会触发 used-after-disposed。
     final String? result = await showDialog<String>(
       context: context,
-      builder: (BuildContext ctx) => AlertDialog(
-        title: const Text('输入模型 id'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          decoration: const InputDecoration(hintText: '例如 deepseek-v4.1-flash'),
-          onSubmitted: (String v) => Navigator.of(ctx).pop(v.trim()),
-        ),
-        actions: <Widget>[
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(controller.text.trim()),
-            child: const Text('切换'),
-          ),
-        ],
-      ),
+      builder: (BuildContext ctx) => _CustomModelDialog(initialValue: widget.value ?? ''),
     );
     if (result == null || result.isEmpty) return;
     // 手输模型没有 provider：沿用当前 provider（空 provider 让内核自己决定）。
     _select(ModelOption(id: result, name: result));
+  }
+}
+
+/// 「输入模型 id」对话框：State 持有 TextEditingController 并在 dispose() 释放
+/// （审计 #27：此前 `_promptCustomModel` 每次弹窗 new 一个 controller 且从不释放）。
+class _CustomModelDialog extends StatefulWidget {
+  const _CustomModelDialog({required this.initialValue});
+
+  final String initialValue;
+
+  @override
+  State<_CustomModelDialog> createState() => _CustomModelDialogState();
+}
+
+class _CustomModelDialogState extends State<_CustomModelDialog> {
+  late final TextEditingController _controller =
+      TextEditingController(text: widget.initialValue);
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('输入模型 id'),
+      content: TextField(
+        controller: _controller,
+        autofocus: true,
+        decoration: const InputDecoration(hintText: '例如 deepseek-v4.1-flash'),
+        onSubmitted: (String v) => Navigator.of(context).pop(v.trim()),
+      ),
+      actions: <Widget>[
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(_controller.text.trim()),
+          child: const Text('切换'),
+        ),
+      ],
+    );
   }
 }
 

@@ -6,11 +6,41 @@
 library;
 
 import 'dart:async';
+import 'dart:io' show InternetAddress, InternetAddressType, NetworkInterface;
 import 'dart:typed_data';
 
 import 'p2p/index.dart';
 import 'p2p_bridge_transport.dart';
 
+/// 本机可用的 **IPv4 host 候选地址**（#77）。
+///
+/// 早先候选表里写死了 127.0.0.1 与 10.0.2.2：前者只有同机/模拟器可达，后者是
+/// Android 模拟器里的特殊别名，都不是真机在局域网里的地址 —— 于是两台同一网段的
+/// 真机在拿不到 srflx（无 STUN / 对称 NAT / STUN 超时）时永远打不通。
+///
+/// 这里枚举全部网络接口，取每个接口的 IPv4 地址（含回环，供模拟器/同机调试），
+/// 去重后返回。枚举本身失败（平台/权限）时返回空表，由调用方回落到 loopback。
+Future<List<String>> localHostAddresses() async {
+  final List<String> out = <String>[];
+  try {
+    for (final NetworkInterface nic in await NetworkInterface.list(
+      type: InternetAddressType.IPv4,
+      includeLoopback: true,
+      includeLinkLocal: false,
+    )) {
+      for (final InternetAddress addr in nic.addresses) {
+        if (addr.type != InternetAddressType.IPv4) continue;
+        final String ip = addr.address;
+        if (ip.isEmpty || out.contains(ip)) continue;
+        out.add(ip);
+      }
+    }
+  } catch (_) {
+    // 枚举失败不致命：调用方回退 loopback。
+    return const <String>[];
+  }
+  return out;
+}
 /// P2P 连接配置（字段全为字符串，便于直接落在设置层 `bridge` 命名空间）。
 class P2pConfig {
   const P2pConfig({
@@ -125,11 +155,20 @@ class P2pConnector {
         }
       }
 
-      // 2) 候选：host（多网卡）+ srflx。
-      final List<IceCandidate> mine = <IceCandidate>[
-        IceCandidate(type: 'host', addr: '127.0.0.1', port: session.port),
-        IceCandidate(type: 'host', addr: '10.0.2.2', port: session.port),
-      ];
+      // 2) 候选：host（**枚举本机真实 IPv4**）+ srflx。
+      //
+      // #77：早先写死 127.0.0.1 / 10.0.2.2（后者是 Android 模拟器的特殊别名），
+      // 于是同一局域网的两台真机在拿不到 srflx 时永远打不通 —— 文档里说的
+      // 「同网段用 host 候选」实际只在模拟器成立。现在用 NetworkInterface.list
+      // 枚举所有非回环 IPv4；loopback 仍然保留（供模拟器/同机调试）。
+      final List<IceCandidate> mine = <IceCandidate>[];
+      for (final String addr in await localHostAddresses()) {
+        mine.add(IceCandidate(type: 'host', addr: addr, port: session.port));
+      }
+      if (mine.isEmpty) {
+        // 实在枚举不到（权限/平台限制）时退回 loopback，至少同机/模拟器可用。
+        mine.add(IceCandidate(type: 'host', addr: '127.0.0.1', port: session.port));
+      }
       if (srflx != null) {
         final int c = srflx.lastIndexOf(':');
         mine.add(IceCandidate(
@@ -180,17 +219,16 @@ class P2pConnector {
 
       // 4) §7 握手 → ready。
       await session.startHandshake(timeout: config.handshakeTimeout);
-      session.reliable = ReliableChannel(
-        send: session.send,
-        onMessage: (_) {}, // 由 transport 接管：见下面 transport.onMessage 的桥接
-      );
-
+      // #79：原先这里先建一个 `onMessage: (_) {}` 的 ReliableChannel，紧接着又被下面
+      // 带 transport.onMessage 的那个覆盖 —— 第一个纯粹是垃圾（还要再开一次 tick 定时器）。
+      // 现在只建一个，直接接 transport。
       final P2pBridgeTransport transport =
           P2pBridgeTransport(SessionAdapter(session));
-      // 可靠层收到的消息交给 transport（RPC 应答 / mux 帧）。
       session.reliable = ReliableChannel(
         send: session.send,
         onMessage: transport.onMessage,
+        // #16：可靠层放弃重传的瞬间就让等待方失败（否则要干等 60s timeout）。
+        onFailed: transport.onReliableFailed,
       );
       return P2pConnection(
         transport: transport,
@@ -202,6 +240,11 @@ class P2pConnector {
       if (e is P2pConnectException) rethrow;
       if (e is HandshakeFailure) {
         throw P2pConnectException(e.code, e.detail);
+      }
+      // #78：信令侧的读超时（以及打洞/握手的超时）统一报成 ICE_TIMEOUT，
+      // UI 才不会把它当成「未知错误」；真实原因留在 message 里。
+      if (e is TimeoutException) {
+        throw P2pConnectException('ICE_TIMEOUT', '信令或打洞超时（${e.duration ?? config.iceTimeout}）：$e');
       }
       throw P2pConnectException('P2P_FAILED', e.toString());
     }

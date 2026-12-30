@@ -4,7 +4,11 @@ import 'dart:convert';
 import 'package:material_ui/material_ui.dart';
 
 import '../../dsh/client.dart';
+import '../../dsh/attachment_picker.dart'
+    show AttachmentPicker, PickOutcome, PickedAttachment;
+import '../../dsh/bridge_transport.dart' show DshBridgeTransport;
 import '../../dsh/p2p_connect.dart';
+import '../../dsh/p2p_file_transfer.dart';
 import '../../dsh/models.dart';
 import '../../dsh/theme.dart';
 import '../chat_page.dart';
@@ -159,6 +163,47 @@ class _BridgeSectionState extends State<BridgeSection> {
   bool _p2pConnecting = false;
   P2pConnection? _p2p;
 
+  // ---- P2P 传文件的状态 ----
+
+  final TextEditingController _p2pRemotePath = TextEditingController();
+  bool _p2pTransferring = false;
+  String? _p2pProgressText;
+  String? _p2pTransferResult;
+  bool _p2pTransferFailed = false;
+
+  /// 正在处理取消（按钮显示「正在取消…」并禁用）。
+  bool _p2pCancelling = false;
+
+  /// 当前在途传输的取消入口（L5）。null = 没有东西可取消。
+  ///
+  /// 存的是**这一次**的句柄而不是整页共用一个：`_transporter` 每次调用都新建
+  /// `P2pFileTransfer`（连接对象里的 transport 才是共享的），所以只有发起时
+  /// 拿到的那一个实例才持有这次传输的取消闸门。
+  Future<bool> Function()? _p2pCancelHandle;
+
+  /// 测试注入的传输实现；生产为 null（此时直接用 `P2pFileTransfer`）。
+  P2pFileTransporter? p2pTransporterForTest;
+
+  /// 测试钩子：让面板以为「P2P 已连接」（面板只在连接存在时渲染）。
+  ///
+  /// 为什么不用假的 `P2pConnection`：它的 `session` 字段是真 `P2PSession` 且
+  /// 必填，测试造不出来（`P2PSession.forTesting` 要一个真 socket）。所以这一页
+  /// **只**关心「连上没连上」，把判定本身做成可注入的。生产路径不会碰它。
+  @visibleForTesting
+  bool Function()? p2pConnectedForTest;
+
+  bool get _p2pConnected =>
+      p2pConnectedForTest?.call() ?? _p2p != null;
+
+  /// 测试钩子：注入状态后强制重建（字段赋值本身不会触发 build）。
+  @visibleForTesting
+  void debugRebuild() {
+    if (mounted) setState(() {});
+  }
+
+  /// 文件选择器（测试可替换）。
+  AttachmentPicker p2pPicker = const AttachmentPicker();
+
   /// 电脑侧展示的一次性 6 位配对码（原版 1.9.21 审计要求「配对必须带一次性码」）。
   ///
   /// 电脑打开配对窗口时会打印「code XXXXXX（一次性、单次使用、N 秒后失效）」；
@@ -193,6 +238,15 @@ class _BridgeSectionState extends State<BridgeSection> {
 
   @override
   void dispose() {
+    // L5：离开页面必须停掉后台传输。早先只释放控制器，正在传的文件会继续跑
+    // （对端失联时最久拖到 2 分钟），用户既看不到进度也没法取消。
+    // 这里只「点火」不 await：dispose 不能异步，取消主体在传输对象内部自己
+    // 收尾（抛 P2pFileCancelled → 清 .part → 发 cancel）。
+    final Future<bool> Function()? cancelHandle = _p2pCancelHandle;
+    _p2pCancelHandle = null;
+    if (cancelHandle != null) {
+      unawaited(cancelHandle().catchError((Object _) => false));
+    }
     for (final c in _ctl.values) {
       c.dispose();
     }
@@ -801,16 +855,30 @@ class _BridgeSectionState extends State<BridgeSection> {
             busy: _p2pConnecting,
             onTap: () => unawaited(_connectViaP2p()),
           ),
-          if (conn != null) ...[
+          if (_p2pConnected) ...[
             const SizedBox(height: 8),
             Text(
-              '已连接：${conn.transport.host}',
+              '已连接：${conn?.transport.host ?? '测试注入'}',
               key: const ValueKey<String>('p2p-connected-line'),
               style: TextStyle(
                 fontSize: 12,
                 height: 18 / 12,
                 color: pal.labelTertiary,
               ),
+            ),
+            const SizedBox(height: 6),
+            P2pTransferPanel(
+              pal: pal,
+              remotePath: _p2pRemotePath,
+              busy: _p2pTransferring,
+      // L5：传输中才给取消入口；没有在途传输就不显示。
+      onCancel: _p2pTransferring ? _p2pCancelTransfer : null,
+      cancelling: _p2pCancelling,
+              progressText: _p2pProgressText,
+              resultText: _p2pTransferResult,
+              resultFailed: _p2pTransferFailed,
+              onSend: () => unawaited(_p2pSendFile()),
+              onReceive: () => unawaited(_p2pReceiveFile()),
             ),
             const SizedBox(height: 6),
             _actionButton(
@@ -820,9 +888,9 @@ class _BridgeSectionState extends State<BridgeSection> {
               busyLabel: '正在断开…',
               busy: false,
               onTap: () {
-                final P2pConnection c = conn;
+                final P2pConnection? c = _p2p;
                 setState(() => _p2p = null);
-                unawaited(c.close());
+                if (c != null) unawaited(c.close());
               },
             ),
           ],
@@ -1240,5 +1308,331 @@ class _BridgeSectionState extends State<BridgeSection> {
     } catch (_) {
       return v.toString();
     }
+  }
+
+  // ------------------------------------------------------------ P2P 传文件
+
+  /// 取当前连接上的传输实现（没有连接时返回 null）。
+  ///
+  /// 生产直接用 w10 的 `P2pFileTransfer(conn.transport)`；`p2pTransporterForTest`
+  /// 只在测试里替身化整条传输。
+  P2pFileTransporter? get _transporter {
+    final P2pFileTransporter? injected = p2pTransporterForTest;
+    if (injected != null) return injected;
+    final P2pConnection? conn = _p2p;
+    if (conn == null) return null;
+    return P2pFileTransfer(conn.transport);
+  }
+
+  /// 发送：选一个本机文件 -> 传给电脑；进度与结果落到状态行。
+  Future<void> _p2pSendFile() async {
+    if (_p2pTransferring) return;
+    final P2pFileTransporter? tx = _transporter;
+    if (tx == null) {
+      _p2pSetResult('传输暂不可用：请先连接电脑', failed: true);
+      return;
+    }
+    final PickOutcome picked = await p2pPicker.pickFiles();
+    if (!mounted) return;
+    if (picked.error != null) {
+      _p2pSetResult('选择文件失败：${picked.error}', failed: true);
+      return;
+    }
+    if (picked.items.isEmpty) return;
+    final PickedAttachment file = picked.items.first;
+    final String? bad = p2pSendPathError(file.path);
+    if (bad != null) {
+      _p2pSetResult(bad, failed: true);
+      return;
+    }
+    setState(() {
+      _p2pTransferring = true;
+      _p2pCancelling = false;
+      _p2pCancelHandle = tx.cancel;
+      _p2pProgressText = null;
+      _p2pTransferResult = '正在发送 ${file.name}…';
+      _p2pTransferFailed = false;
+    });
+    try {
+      await tx.sendFile(
+        path: file.path,
+        name: file.name,
+        onProgress: (P2pTransferProgress p) {
+          if (mounted) setState(() => _p2pProgressText = p.label);
+        },
+      );
+      if (!mounted) return;
+      _p2pSetResult('已发送：${file.name}');
+    } catch (e) {
+      if (!mounted) return;
+      _p2pSetResult(_p2pTransferErrorText(e, '发送失败'), failed: true);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _p2pTransferring = false;
+          _p2pCancelling = false;
+          _p2pCancelHandle = null;
+        });
+      } else {
+        _p2pCancelHandle = null;
+      }
+    }
+  }
+
+  /// 传输失败的用户文案：取消单独说一句，不要把异常对象糊在脸上。
+  String _p2pTransferErrorText(Object e, String prefix) {
+    if (e is P2pFileException && e.code == 'cancelled') return '已取消传输';
+    return '$prefix：$e';
+  }
+
+  /// 用户点「取消传输」（L5）：关掉在途 RPC + 给对端发 cancel。
+  Future<void> _p2pCancelTransfer() async {
+    final Future<bool> Function()? handle = _p2pCancelHandle;
+    if (handle == null || _p2pCancelling) return;
+    setState(() {
+      _p2pCancelling = true;
+      _p2pTransferResult = '正在取消…';
+      _p2pTransferFailed = false;
+    });
+    bool cancelled = false;
+    try {
+      cancelled = await handle();
+    } catch (_) {
+      cancelled = false;
+    }
+    if (!mounted) return;
+    if (!cancelled) {
+      // 例如此刻传输刚好自己结束了：如实告知，不假装取消成功。
+      setState(() {
+        _p2pCancelling = false;
+        _p2pTransferResult = '没有可取消的传输';
+        _p2pTransferFailed = true;
+      });
+    }
+    // 传输主体的 finally 会把 _p2pTransferring 收掉并写结果行。
+  }
+
+  /// 接收：从电脑按绝对路径取回，落盘到「下载/DSH」。
+  Future<void> _p2pReceiveFile() async {
+    if (_p2pTransferring) return;
+    final String remotePath = _p2pRemotePath.text.trim();
+    final String? bad = p2pReceivePathError(remotePath);
+    if (bad != null) {
+      _p2pSetResult(bad, failed: true);
+      return;
+    }
+    final P2pFileTransporter? tx = _transporter;
+    if (tx == null) {
+      _p2pSetResult('传输暂不可用：请先连接电脑', failed: true);
+      return;
+    }
+    setState(() {
+      _p2pTransferring = true;
+      _p2pCancelling = false;
+      _p2pCancelHandle = tx.cancel;
+      _p2pProgressText = null;
+      _p2pTransferResult = '正在从电脑接收…';
+      _p2pTransferFailed = false;
+    });
+    try {
+      final String saved = await tx.receiveFile(
+        remotePath: remotePath,
+        onProgress: (P2pTransferProgress p) {
+          if (mounted) setState(() => _p2pProgressText = p.label);
+        },
+      );
+      if (!mounted) return;
+      _p2pSetResult('已保存到：$saved');
+    } catch (e) {
+      if (!mounted) return;
+      _p2pSetResult(_p2pTransferErrorText(e, '接收失败'), failed: true);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _p2pTransferring = false;
+          _p2pCancelling = false;
+          _p2pCancelHandle = null;
+        });
+      } else {
+        _p2pCancelHandle = null;
+      }
+    }
+  }
+
+  void _p2pSetResult(String text, {bool failed = false}) {
+    setState(() {
+      _p2pTransferResult = text;
+      _p2pTransferFailed = failed;
+      _p2pProgressText = null;
+    });
+  }
+}
+/// P2P 传文件面板（发送 / 接收 / 进度 / 结果）。
+///
+/// 抽成公开组件是为了可测：它只有入参与回调，不碰连接对象；[BridgeSection]
+/// 负责把传输状态与动作接进来。
+class P2pTransferPanel extends StatelessWidget {
+  const P2pTransferPanel({
+    super.key,
+    required this.pal,
+    required this.remotePath,
+    required this.busy,
+    required this.onSend,
+    required this.onReceive,
+    this.progressText,
+    this.resultText,
+    this.resultFailed = false,
+    this.onCancel,
+    this.cancelling = false,
+  });
+
+  final DshPalette pal;
+  final TextEditingController remotePath;
+  final bool busy;
+  final VoidCallback onSend;
+  final VoidCallback onReceive;
+  final String? progressText;
+  final String? resultText;
+  final bool resultFailed;
+
+  /// 取消正在进行的传输（L5）。为 null 时不显示取消按钮（例如还没连接）。
+  final VoidCallback? onCancel;
+
+  /// 已经点了取消、正在等收尾（按钮改成「正在取消…」并禁用，防连点）。
+  final bool cancelling;
+
+  Widget _button({
+    required String buttonKey,
+    required String label,
+    required String busyLabel,
+    required bool busy,
+    required VoidCallback? onTap,
+  }) {
+    final bool enabled = !busy && onTap != null;
+    return GestureDetector(
+      key: ValueKey<String>(buttonKey),
+      onTap: enabled ? onTap : null,
+      behavior: HitTestBehavior.opaque,
+      child: Container(
+        height: 36,
+        padding: const EdgeInsets.symmetric(horizontal: 14),
+        decoration: BoxDecoration(
+          color: busy ? pal.modulePlatform : pal.buttonInfoFill,
+          borderRadius: BorderRadius.circular(DshRadius.md),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            if (busy) ...[
+              SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(
+                  strokeWidth: 1.6,
+                  color: pal.labelSecondary,
+                ),
+              ),
+              const SizedBox(width: 8),
+            ],
+            Text(
+              busy ? busyLabel : label,
+              style: TextStyle(
+                fontSize: 14,
+                height: 22 / 14,
+                color: busy ? pal.labelSecondary : pal.labelOnColor,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        Text(
+          'P2P 传文件',
+          style: TextStyle(
+            fontSize: 13,
+            height: 20 / 13,
+            fontWeight: FontWeight.w500,
+            color: pal.labelPrimary,
+          ),
+        ),
+        const SizedBox(height: 4),
+        _button(
+          buttonKey: 'p2p-send-file-button',
+          label: '发送文件到电脑',
+          busyLabel: '正在发送…',
+          busy: busy,
+          onTap: onSend,
+        ),
+        const SizedBox(height: 8),
+        Text(
+          '电脑文件绝对路径',
+          style: TextStyle(
+            fontSize: 12,
+            height: 18 / 12,
+            color: pal.labelTertiary,
+          ),
+        ),
+        const SizedBox(height: 4),
+        SettingsTextField(
+          key: const ValueKey<String>('p2p-remote-path-field'),
+          pal: pal,
+          controller: remotePath,
+          hint: '例如 D:/work/report.pdf',
+          enabled: !busy,
+        ),
+        const SizedBox(height: 6),
+        _button(
+          buttonKey: 'p2p-receive-file-button',
+          label: '从电脑接收',
+          busyLabel: '正在接收…',
+          busy: busy,
+          onTap: onReceive,
+        ),
+        // L5：传输中给一条出口。没有它，用户只能盯着进度条等对端超时
+        // （实测量级是分钟），离开页面也停不掉。
+        if (busy && onCancel != null) ...[
+          const SizedBox(height: 8),
+          _button(
+            buttonKey: 'p2p-cancel-transfer-button',
+            label: '取消传输',
+            busyLabel: '正在取消…',
+            busy: cancelling,
+            // busy=true 时 _button 会把 onTap 视作禁用，这里靠 cancelling 表达。
+            onTap: cancelling ? null : onCancel,
+          ),
+        ],
+        if (progressText != null) ...[
+          const SizedBox(height: 6),
+          Text(
+            progressText!,
+            key: const ValueKey<String>('p2p-transfer-progress'),
+            style: TextStyle(
+              fontSize: 12,
+              height: 18 / 12,
+              color: pal.labelTertiary,
+            ),
+          ),
+        ],
+        if (resultText != null) ...[
+          const SizedBox(height: 6),
+          Text(
+            resultText!,
+            key: const ValueKey<String>('p2p-transfer-result'),
+            style: TextStyle(
+              fontSize: 12,
+              height: 18 / 12,
+              color: resultFailed ? pal.businessTertiary : pal.labelSecondary,
+            ),
+          ),
+        ],
+      ],
+    );
   }
 }

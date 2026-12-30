@@ -76,6 +76,23 @@ String takeNativeString(Pointer<Utf8> s, NativeStringFree free) {
   return copy;
 }
 
+/// 从 `char**` 单元格里取走错误串并**立刻清空 `*cell`**。
+///
+/// 这是 `errOut` 唯一的正确取法：先拷成 Dart 字符串、再释放 C 字符串、最后把
+/// `*cell` 置 nullptr。调用方之后再调 [releaseErrOut] 只会释放容器本身，不会
+/// 二次 free —— 单元测试 #1（P0 双重 free，堆损坏）就是漏掉了这一步置空。
+/// @param cell `dsh_engine_create/start` 收到的 `char**`；nullptr 时返回 null。
+/// @returns 错误串；C 侧没写错误（`*cell == nullptr`）时返回 null。
+String? takeErrOut(Pointer<Pointer<Utf8>> cell, NativeStringFree free) {
+  if (cell == nullptr) return null;
+  final Pointer<Utf8> s = cell.value;
+  if (s == nullptr) return null;
+  // 先清空再释放：即使 free 内部抛异常（假释放器在测试里可能抛），cell 也已经
+  // 不再指向那块内存，后续 releaseErrOut 绝不会二次 free。
+  cell.value = nullptr;
+  return takeNativeString(s, free);
+}
+
 /// 释放 `char**` 容器本身（Dart 分配的 `Pointer<Pointer<Utf8>>`），
 /// 并保证容器里可能还挂着的 C 字符串一并释放。
 ///
@@ -133,9 +150,7 @@ class DshKernel {
       if (handle == nullptr) {
         // takeNativeString 先把 C 字符串整段拷成 Dart 字符串、再调 dsh_free（1.9.21
         // 审计低 #18 之前这里只 free 了指针容器，字符串本体泄漏）。
-        final msg = errOut.value == nullptr
-            ? 'unknown'
-            : takeNativeString(errOut.value, _dshFreeOf(lib));
+        final msg = takeErrOut(errOut, _dshFreeOf(lib)) ?? 'unknown';
         throw StateError('dsh_engine_create failed: $msg');
       }
       return DshKernel._(lib, handle);
@@ -207,9 +222,7 @@ class DshKernel {
           utf8Of(defaultWorkspaceRoot), errOut);
       if (rc != 0) {
         // 同 create：读成 Dart 字符串、释放 C 字符串（容器在 finally 里释放）。
-        final msg = errOut.value == nullptr
-            ? 'rc=$rc'
-            : takeNativeString(errOut.value, _dshFreeOf(_lib));
+        final msg = takeErrOut(errOut, _dshFreeOf(_lib)) ?? 'rc=$rc';
         return 'dsh_engine_start failed: $msg';
       }
       return null;

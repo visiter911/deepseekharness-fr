@@ -135,10 +135,12 @@ class LayoutStyle {
     this.display = 'flex',
     this.flexDirection = 'column',
     this.flexWrap = 'nowrap',
-    this.justifyContent = 'flex-start',
+    // CSS 初始值是 normal；grid 容器里等价于 stretch，flex 容器里等价于
+    // flex-start（见 flex.dart 的 switch 与 grid.dart 的 _alignTracks）。
+    this.justifyContent = 'normal',
     this.alignItems = 'stretch',
     this.alignSelf = 'auto',
-    this.alignContent = 'flex-start',
+    this.alignContent = 'normal',
     this.flexGrow = 0,
     this.flexShrink = 1,
     this.flexBasis,
@@ -242,7 +244,9 @@ class LayoutStyle {
   /// 换行：nowrap | wrap | wrap-reverse。
   String flexWrap;
 
-  /// 主轴对齐：flex-start | flex-end | center | space-between | space-around | space-evenly。
+  /// 主轴对齐：flex-start | flex-end | center | space-between | space-around |
+  /// space-evenly。未声明时为 CSS 初始值 `normal`：flex 容器等价 flex-start，
+  /// grid 容器里 auto 轨道等价 stretch（见 grid.dart 的 _alignTracks）。
   String justifyContent;
 
   /// 交叉轴对齐：flex-start | flex-end | center | stretch。
@@ -251,7 +255,8 @@ class LayoutStyle {
   /// 单项交叉轴对齐覆盖；'auto' 表示继承父容器的 [alignItems]。
   String alignSelf;
 
-  /// 多行交叉轴分布：flex-start | flex-end | center | space-between | space-around | space-evenly | stretch。
+  /// 多行交叉轴分布：flex-start | flex-end | center | space-between | space-around |
+  /// space-evenly | stretch。未声明时同样是 `normal`（见 [justifyContent]）。
   String alignContent;
 
   /// 放大比例。
@@ -485,23 +490,64 @@ double clampHeight(LayoutStyle style, double value) => clampToRange(
 /// 于是 notice 的 z-index: 1 要拿它和 noticeRow 的**兄弟**（后面的列表）比，
 /// 而不是只在 noticeRow 内部比。
 ///
-/// 实现上递归取「自身有效 z-index」与「未建上下文的子孙泄漏上来的 z-index」
-/// 里绝对值最大的一个（保留符号）—— 本渲染器的绘制用 Flutter 的嵌套 Stack，
-/// 子节点无法真的画到父节点之外，所以用这个近似把父节点整体提前/推后。
-int paintOrderZ(LayoutNode node) {
+/// 实现上递归收集「自身有效 z-index」与「未建上下文的子孙泄漏上来的 z-index」，
+/// 再按**符号分桶**取极值：正值取最大、负值取最小（更负）。本渲染器的绘制用
+/// Flutter 的嵌套 Stack，子节点无法真的画到父节点之外，所以只能把父节点整体
+/// 提前或推后 —— 泄漏出来的 z-index 一旦有正有负，父节点同时需要「比某些兄弟
+/// 早」和「比另一些晚」，单个名次表达不了。
+///
+/// 取哪个桶（确定性，不依赖遍历顺序）：
+/// - 有正值 → 取最大正值。父节点是别人的「上方表面」，把浮层提到正常层之上
+///   最符合 `.noticeRow > .notice { z-index: 1 }` 这类意图；
+/// - 只有负值 → 取最小负值（最负），让父节点整组沉到正常内容之下；
+/// - 全是 0 → 0。
+int paintOrderZ(LayoutNode node) => _paintZExtremes(node).dominant;
+
+/// 一棵子树泄漏出来的 z-index 极值（含自身与未建上下文的子孙）。
+class _PaintZExtremes {
+  const _PaintZExtremes({
+    required this.maxPositive,
+    required this.minNegative,
+  });
+
+  /// 最大的正值；没有正值时为 null。
+  final int? maxPositive;
+
+  /// 最负的值；没有负值时为 null。
+  final int? minNegative;
+
+  /// 父节点在兄弟层使用的名次（见 [paintOrderZ] 的规则）。
+  int get dominant => maxPositive ?? minNegative ?? 0;
+}
+
+_PaintZExtremes _paintZExtremes(LayoutNode node) {
   final int own = node.style.paintZIndex ?? 0;
   if (node.style.blocksZIndexPropagation) {
     // 自己就是层叠上下文：子孙的 z-index 只在本节点内部比较，不外泄。
-    return own;
+    return _PaintZExtremes(
+      maxPositive: own > 0 ? own : null,
+      minNegative: own < 0 ? own : null,
+    );
   }
-  int best = own;
+  int? maxPositive = own > 0 ? own : null;
+  int? minNegative = own < 0 ? own : null;
   for (final LayoutNode child in node.children) {
-    final int z = paintOrderZ(child);
-    if (z.abs() > best.abs()) {
-      best = z;
+    final _PaintZExtremes childZ = _paintZExtremes(child);
+    final int? childPositive = childZ.maxPositive;
+    if (childPositive != null &&
+        (maxPositive == null || childPositive > maxPositive)) {
+      maxPositive = childPositive;
+    }
+    final int? childNegative = childZ.minNegative;
+    if (childNegative != null &&
+        (minNegative == null || childNegative < minNegative)) {
+      minNegative = childNegative;
     }
   }
-  return best;
+  return _PaintZExtremes(
+    maxPositive: maxPositive,
+    minNegative: minNegative,
+  );
 }
 
 /// 同一父节点下各子节点的绘制名次：有效 z-index 升序，同值按 DOM 顺序。

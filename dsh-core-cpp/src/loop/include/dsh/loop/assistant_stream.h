@@ -40,7 +40,12 @@ class AssistantStream final {
   void Usage(const Json& usage);
 
   /// 发 finish。重复调用只发一次。
-  void Finish();
+  ///
+  /// @param reason_kind     终止原因（"stop"/"max-tokens"/"tool-calls"…；空 = 不写）
+  /// @param reason_max_tokens 0.4：上限被适配器**调低**时的实际上限；>0 才写进 reason
+  ///        （原版只在被调低时给 max-tokens 带 maxTokens，自身上限截断不带）。
+  void Finish(const std::string& reason_kind = std::string(),
+              std::int64_t reason_max_tokens = 0);
 
   /// 取走已生成的 chunk（调用后缓冲清空，方便按帧发送）。
   std::vector<Json> TakeChunks();

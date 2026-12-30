@@ -391,13 +391,26 @@ class CssColor extends CssValue {
   CssColor withAlpha(double alpha) => CssColor(r, g, b, alpha.clamp(0.0, 1.0));
 
   /// 与另一颜色线性混合，t 为 [0,1]。
+  ///
+  /// 按 CSS Color 4 §12 的 **预乘 alpha** 插值：先乘各自的 alpha 再插值，最后
+  /// 反预乘。直接对分量插值会让 `transparent`（0,0,0,0）参与混合时把颜色往
+  /// 黑/灰方向脏过去 —— `white -> transparent` 的中点是半透明白，不是半透明灰。
   CssColor mix(CssColor other, double t) {
     double lerp(num x, num y) => x + (y - x) * t;
+    final double alpha = lerp(a, other.a);
+    // 两端都全透明时没有可反预乘的颜色，分量保持 0。
+    if (alpha <= 0) {
+      return CssColor(0, 0, 0, 0);
+    }
+    // 预乘 r/g/b 再插值，最后除以结果 alpha 还原成直通 alpha 的分量。
+    final double pr = lerp(r * a, other.r * other.a) / alpha;
+    final double pg = lerp(g * a, other.g * other.a) / alpha;
+    final double pb = lerp(b * a, other.b * other.a) / alpha;
     return CssColor(
-      lerp(r, other.r).round(),
-      lerp(g, other.g).round(),
-      lerp(b, other.b).round(),
-      lerp(a, other.a),
+      pr.round().clamp(0, 255),
+      pg.round().clamp(0, 255),
+      pb.round().clamp(0, 255),
+      alpha.clamp(0.0, 1.0),
     );
   }
 
@@ -768,7 +781,9 @@ class _CalcFunction extends CalcNode {
       case 'max':
         return values.reduce(math.max);
       case 'clamp':
-        return values.length == 3 ? math.min(math.max(values[1], values[0]), values[2]) : 0;
+        // CSS Values 4：clamp(MIN, VAL, MAX) 严格等于 max(MIN, min(VAL, MAX))，
+        // 且 MIN 优先 —— 上下限写反时取 MIN，而不是塌成 MAX（审计 #114）。
+        return values.length == 3 ? math.max(values[0], math.min(values[1], values[2])) : 0;
       case 'calc':
         return values.first;
     }
@@ -1227,39 +1242,259 @@ CssColor? tryParseColor(String input) {
 /// 解析 color-mix()；只认 srgb 色彩空间（其它空间按 srgb 近似）。
 ///
 /// 语法：`color-mix(in srgb, <color> [<percentage>], <color> [<percentage>])`。
-/// 缺少百分比时按权重均分；两端百分比之和不足 100% 时 alpha 按比例缩小，
-/// 与 CSS Color 5 的规范一致。
+/// 两端都给百分比时按给定权重、并以它们之和归一化；只给一端时另一端 = 100% - 该端
+/// （CSS Color 5「缺失百分比由另一个补足」）；两端都缺省时 50/50。
+/// 两端权重之和不足 100% 时，颜色分量仍按归一化权重混合，但最终 alpha 按
+/// min(1, total/100) 缩放（审计 #112）；一端是 transparent 时透明度由透明端
+/// 占的权重直接决定（「色 18% + transparent」= 0.18）。
 CssColor? tryParseColorMix(String body) {
-  final List<String> parts = splitCommas(body);
-  if (parts.length != 3) {
+  final _ColorMix? mix = _parseColorMixChannels(body);
+  if (mix == null || mix.weight <= 0) {
     return null;
   }
-  final String space = parts[0].trim().toLowerCase();
-  if (!space.startsWith('in ')) {
+  final double alpha = mix.weight.clamp(0.0, 1.0);
+  if (mix.mixedAlpha <= 0) {
+    return CssColor.transparent;
+  }
+  double channel(int av, int bv) =>
+      ((av * mix.alphaA * mix.weightA) + (bv * mix.alphaB * mix.weightB)) /
+          mix.mixedAlpha;
+  return CssColor(
+    channel(mix.a.r, mix.b.r).round().clamp(0, 255),
+    channel(mix.a.g, mix.b.g).round().clamp(0, 255),
+    channel(mix.a.b, mix.b.b).round().clamp(0, 255),
+    alpha,
+  );
+}
+
+/// color-mix 的混合结果：归一化权重混出的 rgb + 两端 alpha 的加权值，
+/// 以及最终权重 [weight]（= min(1, total/100)）。
+///
+/// 拆成「权重」和「通道」两部分，是因为 CSS Color 5 对 p1+p2<100% 的处理是：
+/// 颜色分量按**归一化**权重混合，但最终 alpha 只按 total 缩放 —— 两者分母不同，
+/// 一个函数返回不了（需要调用方自己组合、又会各自算出不同实现）。
+class _ColorMix {
+  const _ColorMix({
+    required this.a,
+    required this.b,
+    required this.alphaA,
+    required this.alphaB,
+    required this.weightA,
+    required this.weightB,
+    required this.mixedAlpha,
+    required this.weight,
+  });
+
+  final CssColor a;
+  final CssColor b;
+  final double alphaA;
+  final double alphaB;
+  final double weightA;
+  final double weightB;
+
+  /// 两端 alpha 的归一化加权和（预乘通道混合的分母）。
+  final double mixedAlpha;
+
+  /// 最终 alpha 缩放：min(1, total/100)。
+  final double weight;
+}
+
+/// color-mix 的每一段（按顶层逗号切，括号内逗号不算），以及该段里第一个
+/// 已能解析成颜色的 token 的起点 —— `var(--x) 18%` 里的 `var(--x)` 已展开成
+/// 颜色，百分比必须接在它后面，不能自己单独成段（审计 #112 回归的根因）。
+class _MixSegment {
+  const _MixSegment(this.text, this.colorStart);
+
+  final String text;
+
+  /// 该段中第一个可解析为颜色的 token 的字符偏移；没有时为 -1。
+  final int colorStart;
+}
+
+List<_MixSegment> _splitMix(String body) {
+  final List<String> parts = <String>[];
+  final List<int> starts = <int>[];
+  final StringBuffer buf = StringBuffer();
+  int segStart = 0;
+  int depth = 0;
+  for (int i = 0; i < body.length; i++) {
+    final String ch = body[i];
+    if (ch == '(' || ch == '[') {
+      depth++;
+    } else if (ch == ')' || ch == ']') {
+      depth = math.max(0, depth - 1);
+    } else if (depth == 0 && ch == ',') {
+      final String pending = buf.toString();
+      if (pending.trim().isNotEmpty) {
+        parts.add(pending.trim());
+        starts.add(segStart);
+      }
+      buf.clear();
+      segStart = i + 1;
+      continue;
+    }
+    buf.write(ch);
+  }
+  final String tail = buf.toString();
+  if (tail.trim().isNotEmpty) {
+    parts.add(tail.trim());
+    starts.add(segStart);
+  }
+  final List<_MixSegment> out = <_MixSegment>[];
+  for (int k = 0; k < parts.length; k++) {
+    out.add(_MixSegment(parts[k], _colorTokenStart(parts[k])));
+  }
+  return out;
+}
+
+/// 去掉函数括号**内部**的空白（`rgb(245, 158, 11)` → `rgb(245,158,11)`）。
+///
+/// 只动括号内的空白：颜色函数里的逗号/斜杠语义无关空白，去掉后段内就只剩
+/// 「颜色 + 百分比」两截，切分不会再被函数内部的空格误导。
+String _squeezeFunctionSpaces(String text) {
+  final StringBuffer out = StringBuffer();
+  int depth = 0;
+  for (int i = 0; i < text.length; i++) {
+    final String ch = text[i];
+    if (ch == '(') {
+      depth++;
+    } else if (ch == ')') {
+      depth = math.max(0, depth - 1);
+    }
+    if (depth > 0 && _wsRe.hasMatch(ch)) {
+      continue;
+    }
+    out.write(ch);
+  }
+  return out.toString();
+}
+
+/// 从 [start] 起那个颜色 token 的长度（函数色按括号配对算，单 token 色到空白/逗号止）。
+int _colorTokenLength(String text, int start) {
+  int j = start;
+  while (j < text.length && !_wsRe.hasMatch(text[j]) && text[j] != '(') {
+    j++;
+  }
+  if (j < text.length && text[j] == '(') {
+    int d = 0;
+    for (; j < text.length; j++) {
+      if (text[j] == '(') {
+        d++;
+      } else if (text[j] == ')') {
+        d--;
+        if (d == 0) {
+          return j + 1 - start;
+        }
+      }
+    }
+    return text.length - start;
+  }
+  while (j < text.length && !_wsRe.hasMatch(text[j]) && text[j] != ',') {
+    j++;
+  }
+  return j - start;
+}
+
+/// 段里第一个「颜色」的起点；没有时可解析的候选时返回 -1。
+///
+/// 颜色可能是**带空格的函数形式**（`rgb(245, 158, 11)`），所以不能按空白切词后
+/// 逐个 tryParse —— 那样会切出 `rgb(245,` 这种半截 token。这里按字符扫：
+///   * `#` / 命名色 / `transparent`：整段单 token 颜色，直接认；
+///   * 函数色（`rgb(...)`/`hsl(...)`/`color(...)`/`color-mix(...)` 等）：从名字
+///     起括号配对吞到匹配的 `)`，整体再试解析。
+int _colorTokenStart(String text) {
+  for (int i = 0; i < text.length; i++) {
+    if (i > 0 && _wsRe.hasMatch(text[i - 1]) == false && text[i] != '(') {
+      // 只在「词首」试：前一个字符是空白/开头，或者这里是 '('。
+      continue;
+    }
+    if (_wsRe.hasMatch(text[i])) {
+      continue;
+    }
+    if (text[i] == '(' || text[i] == ',' || text[i] == ')') {
+      continue;
+    }
+    // 函数色：识别到 'name(' 就吞到匹配的 ')'。
+    int j = i;
+    while (j < text.length && !_wsRe.hasMatch(text[j]) && text[j] != '(') {
+      j++;
+    }
+    if (j < text.length && text[j] == '(') {
+      int d = 0;
+      int k = j;
+      for (; k < text.length; k++) {
+        if (text[k] == '(') {
+          d++;
+        } else if (text[k] == ')') {
+          d--;
+          if (d == 0) {
+            k++;
+            break;
+          }
+        }
+      }
+      if (tryParseColor(text.substring(i, k)) != null) {
+        return i;
+      }
+      continue;
+    }
+    // 单 token 颜色：取到下一个空白/逗号为止。
+    int end = j;
+    final String token = text.substring(i, end);
+    if (tryParseColor(token) != null) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+_ColorMix? _parseColorMixChannels(String body) =>
+    _parseMixTuple(_splitMix(body));
+
+_ColorMix? _parseMixTuple(List<_MixSegment> parts) {
+  if (parts.isEmpty || !parts.first.text.toLowerCase().startsWith('in ')) {
+    return null;
+  }
+  final List<_MixSegment> colorParts = parts.sublist(1);
+  if (colorParts.length != 2) {
     return null;
   }
   final List<CssColor> colors = <CssColor>[];
   final List<double?> percentages = <double?>[];
-  for (final String part in parts.sublist(1)) {
-    final List<String> tokens = splitTopLevel(part, whitespace: true);
-    CssColor? parsedColor;
+  for (final _MixSegment segment in colorParts) {
+    // 段内颜色函数里的空白不影响语义，但会干扰「颜色后面跟百分比」的切分
+    // （`rgb(245, 158, 11) 22%` 去掉函数内空白后就是 `rgb(245,158,11) 22%`）。
+    final String text = _squeezeFunctionSpaces(segment.text);
+    // 颜色可能是函数色，按括号配对整段取；
+    // 锚点之前的杂字（如展开后的 var 名）直接跳过，锚点之后剩下的只有百分比。
+    final int start = _colorTokenStart(text);
+    if (start < 0) {
+      return null;
+    }
+    final int length = _colorTokenLength(text, start);
+    final CssColor? parsedColor =
+        tryParseColor(text.substring(start, start + length));
+    if (parsedColor == null) {
+      // var(--x) 没展开成颜色：这一路只能认「本来就是颜色」的锚点，交给调用方
+      return null;
+    }
     double? percentage;
-    for (final String token in tokens) {
+    for (final String token
+        in splitTopLevel(text.substring(start + length), whitespace: true)) {
       final CssNumber? number = tryParseNumber(token);
       if (number != null && number.isPercent) {
         percentage = number.value.clamp(0.0, 100.0);
-        continue;
       }
-      parsedColor ??= tryParseColor(token);
-    }
-    if (parsedColor == null) {
-      return null;
     }
     colors.add(parsedColor);
     percentages.add(percentage);
   }
   double first = percentages[0] ?? (percentages[1] == null ? 50 : 100 - percentages[1]!);
   double second = percentages[1] ?? (100 - first);
+  if (percentages[0] != null && percentages[1] == null) {
+    // 只给一端百分比时，另一端 = 100% - 这一端（CSS Color 5 §color-mix）。
+    second = 100 - first;
+  }
   if (percentages[0] == null && percentages[1] == null) {
     first = 50;
     second = 50;
@@ -1271,22 +1506,30 @@ CssColor? tryParseColorMix(String body) {
   if (total <= 0) {
     return null;
   }
-  final double weightA = first / total;
-  final double weightB = second / total;
   final CssColor a = colors[0];
   final CssColor b = colors[1];
-  // 预乘 alpha 混合，保证透明端参与时颜色不偏。
-  final double alpha = a.a * weightA + b.a * weightB;
-  if (alpha <= 0) {
-    return CssColor.transparent;
-  }
-  double channel(int av, int bv) =>
-      ((av * a.a * weightA) + (bv * b.a * weightB)) / alpha;
-  return CssColor(
-    channel(a.r, b.r).round().clamp(0, 255),
-    channel(a.g, b.g).round().clamp(0, 255),
-    channel(a.b, b.b).round().clamp(0, 255),
-    alpha.clamp(0.0, 1.0),
+  // CSS Color 5：两端权重之和不足 100% 时，颜色分量按归一化权重混合，
+  // 但最终 alpha 还要再乘 min(1, total / 100)（total < 100 才缩小），
+  // 否则 color-mix(in srgb, red 20%, blue 20%) 会输出一块不透明的紫（审计 #112）。
+  final double weightA = first / total;
+  final double weightB = second / total;
+  final double mixedAlpha = a.a * weightA + b.a * weightB;
+  // 最终 alpha（审计 #112）= 两端 alpha 的归一化加权和 × min(1, total/100)：
+  //  * 「色 18% + transparent」：加权和被透明端压到 0.18 → 0.18；
+  //  * 「red 20% + blue 20%」：加权和 1、total 40 → 0.40；
+  //  * 「rgba(255,0,0,.5) 25% + blue 25%」：加权和 0.75、total 50 → 0.375。
+  final double weight =
+      (mixedAlpha * math.min(1.0, total / 100.0)).clamp(0.0, 1.0);
+
+  return _ColorMix(
+    a: a,
+    b: b,
+    alphaA: a.a,
+    alphaB: b.a,
+    weightA: weightA,
+    weightB: weightB,
+    mixedAlpha: mixedAlpha,
+    weight: weight,
   );
 }
 
@@ -1319,7 +1562,15 @@ CssColor? _parseHexColor(String hex) {
 
 List<String> _functionTokens(String body) {
   final List<String> raw = <String>[];
-  for (final String t in body.split(RegExp(r'[,\s]+'))) {
+  // 斜杠是 alpha 分隔符：CSS Color 4 允许它紧贴前一通道或逗号（rgb(0 0 0/50%)）。
+  // 但切分只能用顶层空白：颜色分量里可能有带逗号的函数（rgb(0, 0, 0)、hsl(...)），
+  // 用 [,\s]+ 会把它切碎、导致整色解析失败（审计 #113 回归）。
+  // 斜杠两侧补空格（修 #113 的紧贴写法），之后仍按**逗号/空白**切 ——
+  // 本函数的调用方传进来的永远是「函数参数内部」，逗号在参数里同样是分隔符；
+  // 颜色分量里再嵌套逗号的函数（rgb(0, 0, 0) 只出现在整色 token 里，不经这里）
+  // 由 splitTopLevel 的括号深度保护。
+  final String normalized = body.replaceAll('/', ' / ');
+  for (final String t in _splitArgs(normalized)) {
     if (t.isNotEmpty) {
       raw.add(t);
     }
@@ -1344,7 +1595,9 @@ List<String> _functionTokens(String body) {
 double? _channelValue(String token) {
   if (token.endsWith('%')) {
     final double? p = double.tryParse(token.substring(0, token.length - 1));
-    return p == null ? null : (p / 100.0 * 255).roundToDouble();
+    // 百分比分支原先漏了夹取：rgb(120% 0 0) 会得到 306、负百分比会得到负数，
+    // 越界分量再交给 Flutter Color / CSS 输出都是非法值（审计 #113）。
+    return p == null ? null : (p / 100.0 * 255).roundToDouble().clamp(0.0, 255.0);
   }
   return double.tryParse(token)?.clamp(0.0, 255.0);
 }
@@ -1355,6 +1608,35 @@ double? _alphaValue(String token) {
     return p == null ? null : (p / 100.0).clamp(0.0, 1.0);
   }
   return double.tryParse(token)?.clamp(0.0, 1.0);
+}
+
+/// 把函数参数按「顶层逗号/空白」切成 token，括号内的逗号与空白保留。
+List<String> _splitArgs(String input) {
+  final List<String> out = <String>[];
+  final StringBuffer buf = StringBuffer();
+  int depth = 0;
+  void flush() {
+    final String t = buf.toString().trim();
+    if (t.isNotEmpty) {
+      out.add(t);
+    }
+    buf.clear();
+  }
+
+  for (int i = 0; i < input.length; i++) {
+    final String ch = input[i];
+    if (ch == '(' || ch == '[') {
+      depth++;
+    } else if (ch == ')' || ch == ']') {
+      depth = math.max(0, depth - 1);
+    } else if (depth == 0 && (ch == ',' || ch == ' ' || ch == '\t' || ch == '\n')) {
+      flush();
+      continue;
+    }
+    buf.write(ch);
+  }
+  flush();
+  return out;
 }
 
 String _stripAlphaPrefix(String t) => t.startsWith('alpha:') ? t.substring(6) : t;

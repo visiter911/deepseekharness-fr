@@ -76,9 +76,26 @@ void main() {
 
     test('step-start 在段首就跳', () {
       final CssEasing steps = parseEasing('steps(4, start)');
-      expect(steps.transform(0), 0);
+      // 审计 #62：jump-start 在 t=0 已是第一档 1/n（CSS 的 floor(t*n)+1），不是 0。
+      expect(steps.transform(0), 0.25);
       expect(steps.transform(0.01), 0.25);
+      expect(steps.transform(0.24), 0.25);
       expect(steps.transform(0.26), 0.5);
+      expect(steps.transform(0.75), 1);
+      expect(steps.transform(1), 1);
+    });
+
+    test('审计 #62：steps(n, jump-start) 在 t=0 取 1/n，jump-end 仍取 0', () {
+      final CssEasing start = parseEasing('steps(3, jump-start)');
+      expect(start.transform(0), closeTo(1 / 3, 1e-9));
+      expect(start.transform(0.333), closeTo(1 / 3, 1e-9));
+      expect(start.transform(0.334), closeTo(2 / 3, 1e-9));
+      expect(start.transform(1), closeTo(1, 1e-9));
+      final CssEasing end = parseEasing('steps(3, end)');
+      expect(end.transform(0), 0);
+      // 关键字 step-start 与 steps(1, start) 同义：t=0 立刻到 1。
+      expect(parseEasing('step-start').transform(0), 1);
+      expect(parseEasing('steps(2, jump-start)').transform(0), 0.5);
     });
 
     test('jump-none 两端都取到 0 与 1', () {

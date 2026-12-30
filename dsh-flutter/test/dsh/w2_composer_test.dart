@@ -26,13 +26,23 @@ void main() {
       expect(ComposerDraftStore.storeKey, 'dsh.conversation');
     });
 
-    test('sessionId 走 URL 编码后才做文件名（含 / 与中文都不破路径）', () {
+    test('sessionId 走编码后才做文件名（含 / 不破路径、中文保持原样）', () {
+      // 审计 round3 #86：fileNameFor **不再整体小写化**（旧行为 `a%2fb.json`
+      // 会把 `Session-ABC` 与 `session-abc` 折叠成同一个草稿文件）。
+      // 现在：只对必须转义的 ASCII 走 %XX（大写十六进制），字母大小写原样保留，
+      // 非 ASCII（中文等）直接留在文件名里（ext4/f2fs 支持 UTF-8 文件名）。
       expect(ComposerDraftStore.fileNameFor('abc'), 'abc.json');
-      // 斜杠被编码；百分号序列统一小写（见 fileNameFor 的注释）。
-      expect(ComposerDraftStore.fileNameFor('a/b'), 'a%2fb.json');
+      expect(ComposerDraftStore.fileNameFor('a/b'), 'a%2Fb.json');
+      expect(ComposerDraftStore.fileNameFor('a/B'), 'a%2FB.json',
+          reason: '被编码的斜杠之外，字母 B 保持大写');
       expect(
         ComposerDraftStore.fileNameFor('会话-1'),
-        '%e4%bc%9a%e8%af%9d-1.json',
+        '会话-1.json',
+      );
+      // 大小写不同的会话 id 必须是两个不同的文件（#86 的核心）。
+      expect(
+        ComposerDraftStore.fileNameFor('Session-ABC'),
+        isNot(ComposerDraftStore.fileNameFor('session-abc')),
       );
     });
   });

@@ -102,6 +102,8 @@ bool ReadWholeFile(const std::string& path, std::string* out, std::string* error
   return true;
 }
 
+namespace {
+
 /// 把安装好的插件编成字节码，然后热载入。
 ///
 /// 为什么安装后一定要编译：Install() 只负责「下载 + 解包 + 写 manifest」，
@@ -116,6 +118,46 @@ bool ReadWholeFile(const std::string& path, std::string* out, std::string* error
 /// @param installed_from 真实来源（npm/github/local/zip）；空串退回 "npm"。
 ///                 manifest.source 的权威值（plugin/list 直接显示它）。
 ///                 @param compile_error/@param load_error 写失败原因。
+
+/// 入口路径是否是可安全拼接的相对路径（与归档解包 SafeRelativePath 同规则）。
+/// 拒绝：空、绝对路径、盘符（`C:`）、NUL、任何 `..` 段、段内反斜杠。
+bool IsSafeEntryRelativePath(std::string_view raw) {
+  if (raw.empty() || raw.size() > 1024) return false;
+  if (raw.find('\0') != std::string_view::npos) return false;
+  if (raw.front() == '/') return false;
+  if (raw.size() >= 2 && raw[1] == ':' &&
+      ((raw[0] >= 'A' && raw[0] <= 'Z') || (raw[0] >= 'a' && raw[0] <= 'z'))) {
+    return false;
+  }
+  std::size_t start = 0;
+  while (start <= raw.size()) {
+    std::size_t slash = raw.find('/', start);
+    if (slash == std::string_view::npos) slash = raw.size();
+    const std::string_view seg = raw.substr(start, slash - start);
+    if (seg == "..") return false;
+    if (seg.find('\\') != std::string_view::npos) return false;
+    if (slash == raw.size()) break;
+    start = slash + 1;
+  }
+  return true;
+}
+
+/// 拼接后的目录边界校验：`dir/entry` 必须在 `dir` 之内（双保险，防符号链接外的手指）。
+bool EntryStaysInside(const std::string& dir, const std::string& entry, std::error_code& ec) {
+  const std::filesystem::path base = std::filesystem::weakly_canonical(dir, ec);
+  if (ec) return false;
+  const std::filesystem::path full = std::filesystem::weakly_canonical(base / entry, ec);
+  if (ec) return false;
+  // 逐段比较：必须恰好是 base 的子路径（`base` 自身也算不通过，入口必须是文件）。
+  auto b = base.begin();
+  auto f = full.begin();
+  for (; b != base.end(); ++b, ++f) {
+    if (f == full.end() || *f != *b) return false;
+  }
+  return f != full.end();
+}
+
+}  // namespace
 void CompileAndLoad(Engine* engine, const std::string& id, const std::string& name,
                     const std::string& dir, const std::string& entry,
                     const std::string& version, const std::string& platform,
@@ -128,6 +170,16 @@ void CompileAndLoad(Engine* engine, const std::string& id, const std::string& na
 
   // 入口文件读出来（源码）再编译；读文件不碰 JS，先做，缩短持锁时间。
   const std::string entry_name = entry.empty() ? std::string("index.js") : entry;
+  // 纵深防御（审计 round2 #73）：这里**独立**再校验一次入口，不依赖调用方已经清过。
+  // 早先直接 `dir + "/" + entry_name` 拼路径，只要上游漏一次清理，
+  // `"main": "../../../x.js"` 就能读到插件目录外的文件并编译加载。
+  // 规则与归档解包一致：拒绝绝对路径/盘符/NUL/任何 `..` 段/含反斜杠的段。
+  std::error_code ec_check;
+  if (!IsSafeEntryRelativePath(entry_name) ||
+      !EntryStaysInside(dir, entry_name, ec_check)) {
+    *compile_error = "入口路径越界或非法（不允许绝对路径/.. /反斜杠）: " + entry_name;
+    return;
+  }
   std::string source;
   if (!ReadWholeFile(dir + "/" + entry_name, &source, compile_error)) return;
 

@@ -711,6 +711,23 @@ class _PluginSlotHostState extends State<PluginSlotHost> {
     // 清单不变，交给子组件的 didUpdateWidget 触发一次重渲染。
     if (oldWidget.slotName != widget.slotName ||
         !identical(oldWidget.client, widget.client)) {
+      // 旧 slot 的清单/样式/错误不能带到新 slot 上：新结果回来之前会继续拿
+      // 旧 entries 渲染，甚至按旧条目继续空清单退避重试。一并清掉，并把
+      // 重试预算还给新 slot；挂起的旧重试定时器也取消（否则它会按新 slot 再
+      // 拉一次）。
+      _catalogTimer?.cancel();
+      _catalogTimer = null;
+      setState(() {
+        _entries = null;
+        _styles = null;
+        _error = null;
+        _styleIssues = const <String>[];
+        _icons = const <String, Object?>{};
+        _catalogRetries = 0;
+      });
+      // 先作废旧代数的在途响应（_load 自己的 ++ 只在非远控分支里）：
+      // 换到远控 client 时那条分支不递增代数，旧响应回来仍会 setState。
+      _generation++;
       _load();
     }
   }

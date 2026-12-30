@@ -53,10 +53,39 @@ class ComposerDraftStore {
   }
 
   /// 一个会话的草稿文件路径（原版 `stores.ts:47` 的键形状，转为文件名）。
-  /// 用 [Uri.encodeComponent] 的**规范化小写**输出：Android 的文件系统通常不区分
-  /// 大小写，`a%2FB` 与 `a%2Fb` 会落到同一个文件，统一成小写才不会再撞。
+  ///
+  /// **不做整体小写化**（审计 round3 #86）：Android 默认的 ext4 / f2fs 是大小写
+  /// 敏感的；而 `.toLowerCase()` 作用在**编码后的整串**上，会把本来无需百分号编码的
+  /// 普通 ASCII 字母也折叠 —— 会话 `Session-ABC` 与 `session-abc` 会落到同一个
+  /// 文件，切会话时读到别人的草稿、写空草稿时连别人的一起删掉。
+  ///
+  /// 改用「大小写敏感的百分号编码」：只对 `%` / `/` / `\\` 等会破坏路径或
+  /// 文件名的字节做编码（Unicode 字母不在 [Uri.encodeComponent] 的保留集里，
+  /// 保持原样即可），这样两个只差大小写的 id 一定得到两个不同的文件名。
   static String fileNameFor(String sessionId) =>
-      '${Uri.encodeComponent(sessionId).toLowerCase()}.json';
+      '${_encodeSessionId(sessionId)}.json';
+
+  /// 会话 id → 文件名主体（**保持大小写**）。
+  ///
+  /// 百分号编码只针对必须转义的字符，并且**二次编码 `%`**，避免
+  /// 「先编码再解码」的歧义（例如 id `a%2Fb` 与 `a/b` 不该撞名）。
+  static String _encodeSessionId(String id) {
+    // 逐字符编码：保留可打印 ASCII 与 Unicode 字母数字，其余走 %XX。
+    final buffer = StringBuffer();
+    for (final rune in id.runes) {
+      final ch = String.fromCharCode(rune);
+      if (RegExp(r'[A-Za-z0-9_\-.]').hasMatch(ch)) {
+        buffer.write(ch);
+      } else if (rune < 0x80) {
+        buffer.write('%${rune.toRadixString(16).toUpperCase().padLeft(2, '0')}');
+      } else {
+        // 非 ASCII（中文等）保持原样：ext4/f2fs 支持 UTF-8 文件名，
+        // 编码反而会膨胀并可能撞名（编码后的字面量 id 不会被误认）。
+        buffer.write(ch);
+      }
+    }
+    return buffer.toString();
+  }
 
   /// 读一个会话的草稿。无存档、存档损坏、存储不可用都返回空快照
   /// （`text: ''`），与原版 `stores.ts:43-56` 的 readConversationDraft 一致。
@@ -190,8 +219,15 @@ ComposerDraft decodeStoredDraft(Object? value) {
     }
   }
   // `draft.ts:52-57`：按 offset 排序后，每个 span 的起点不得早于上一个 span 的终点。
+  //
+  // 审计 round3 #87：早先注释写了「按 offset 排序」，代码却按**原始数组顺序**遍历。
+  // 存档里 quotes 只是乱序但区间互不重叠时（写入端按编辑顺序插、或跨端同步写入），
+  // `q.offset < end` 会误判成重叠 → 整份草稿（连正文 text）被当损坏丢弃。
+  // 这里真的先排序再校验。重叠/越界仍按契约**整份作废**（行为不变，注释与实现一致）。
+  final sorted = List<DraftQuote>.of(quotes)
+    ..sort((a, b) => a.offset.compareTo(b.offset));
   var end = 0;
-  for (final q in quotes) {
+  for (final q in sorted) {
     if (q.offset < end) return ComposerDraft.empty;
     end = q.offset + q.length;
   }

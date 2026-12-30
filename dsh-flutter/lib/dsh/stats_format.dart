@@ -13,6 +13,8 @@ library;
 
 import 'dart:math' as math;
 
+import 'token_format.dart';
+
 /// 未记录值的占位（原版 `DASH`）。
 const String kStatsDash = '—';
 
@@ -28,15 +30,13 @@ String statsFormatMs(Object? value) {
 }
 
 /// 千分位整数（原版 formatTokens）。
+///
+/// **统一口径（审计 #89）**：分组逻辑转发到 `token_format.dart` 的唯一实现，
+/// 不再在本地维护第二份循环 —— 两份同名函数历史上的默认精度/边界已经漂过。
+/// 负数同理走那边先拆符号的版本（审计 #88），不会再输出 `-,123`。
 String statsFormatTokens(Object? value) {
   if (!_isNum(value)) return kStatsDash;
-  final String raw = (value as num).round().toString();
-  final StringBuffer out = StringBuffer();
-  for (var i = 0; i < raw.length; i++) {
-    if (i > 0 && (raw.length - i) % 3 == 0) out.write(',');
-    out.write(raw[i]);
-  }
-  return out.toString();
+  return formatExactTokens((value as num).round());
 }
 
 /// K/M 缩写（原版 formatTokensShort：≥10M 用 M，≥1000 用 K，否则仍按 K 两位小数）。

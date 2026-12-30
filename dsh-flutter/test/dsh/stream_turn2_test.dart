@@ -13,6 +13,7 @@
 library;
 
 import 'package:dsh_flutter/dsh/client.dart';
+import 'package:dsh_flutter/dsh/models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 /// 取**指定 attempt** 的流式正文行文本（没有就返回 null）。
@@ -54,8 +55,30 @@ void _playFirstTurn(DshClient c) {
     'type': 'chunk', 'attemptId': 'att-1', 'revision': 1, 'index': 0,
     'chunk': <String, dynamic>{'type': 'text-delta', 'index': 0, 'text': '第一轮' },
   });
+  // 0.4 起 end 会按 outcome 摘掉**未提交**的流式行，所以第一轮的正文要由
+  // `assistant/message` 提交成 a:<seq> 才会留下（这是内核的正常顺序：
+  // step 结束先落 assistant/message，再由 end 帧收尾）。
+  c.foldEventForTest(SessionEvent.fromEnvelope(<String, dynamic>{
+    'type': 'event',
+    'event': <String, dynamic>{
+      'type': 'assistant/message', 'seq': 4, 'time': 1004,
+      'surfaceOp': 'append',
+      'data': <String, dynamic>{
+        'turn': 1, 'step': 1,
+        'message': <String, dynamic>{
+          'role': 'assistant',
+          'content': <Map<String, dynamic>>[
+            <String, dynamic>{'type': 'text', 'text': '第一轮'},
+          ],
+        },
+      },
+    },
+  }));
   c.applyAssistantFrameForTest(<String, dynamic>{
     'type': 'end', 'attemptId': 'att-1', 'revision': 2,
+    'outcome': <String, dynamic>{
+      'kind': 'committed', 'eventType': 'assistant/message', 'seq': 4,
+    },
   });
 }
 
@@ -69,14 +92,21 @@ void main() {
 
       final List<Map<String, dynamic>> frames = secondTurnFrames(2);
       final List<String?> snapshots = <String?>[];
+      var streamRowSeen = false;
       for (final Map<String, dynamic> frame in frames) {
+        // 流式行的存在性要在 end 之前取样：0.4 起 end 会按 outcome 摘掉**未提交**
+        // 的流式行，末帧 end 之后它当然已经不在了。
+        if (frame['type'] == 'end') {
+          streamRowSeen =
+              c.rows.any((r) => r.id == 'as:att-2');
+        }
         c.applyAssistantFrameForTest(frame);
         if (frame['type'] == 'chunk') snapshots.add(_streamingText(c, 'att-2'));
       }
       expect(snapshots, <String?>['第二', '第二轮', '第二轮回答'],
           reason: '第二轮也要流式：每个 delta 之后 rows 里就有到目前的全文');
-      expect(c.rows.where((r) => r.id == 'as:att-2'), isNotEmpty,
-          reason: '流式行必须在 turn/end 之前就存在');
+      expect(streamRowSeen, isTrue,
+          reason: '流式行必须在 end 之前就存在');
     });
 
     test('第二轮期间 streaming 标志为真（否则界面按空闲档合帧）', () {
@@ -127,7 +157,11 @@ void main() {
       expect(_streamingText(c, 'att-x'), 'AB', reason: 'index 不进位 -> 重复帧被丢弃');
     });
 
-    test('index 跳格（丢帧）：该帧被拒，不把错位内容拼进正文', () {
+    // 语义已有意变更（1.9.41 审计 #6）：早先「跳格即拒」，但拒过之后基准不推进，
+    // 后续所有帧的 index 都已越过被丢的那帧，**永远不再匹配** → 整段流式停住。
+    // 现在：回退/重复仍拒（防护不变，见上一条用例），跳格则接受并追平基准，
+    // 保证丢一帧不会让整轮正文停在半截。
+    test('index 跳格（丢帧）：接受该帧并追平基准，后续仍能接上', () {
       final DshClient c = DshClient(baseUrl: 'http://127.0.0.1:1');
       addTearDown(c.dispose);
       c.applyAssistantFrameForTest(<String, dynamic>{
@@ -139,9 +173,16 @@ void main() {
       });
       c.applyAssistantFrameForTest(<String, dynamic>{
         'type': 'chunk', 'attemptId': 'att-y', 'revision': 2, 'index': 5,
-        'chunk': <String, dynamic>{'type': 'text-delta', 'index': 0, 'text': '乱序'},
+        'chunk': <String, dynamic>{'type': 'text-delta', 'index': 0, 'text': 'B'},
       });
-      expect(_streamingText(c, 'att-y'), 'A');
+      // 跳格帧被接受（丢的是中间那几帧，不是整段流）。
+      expect(_streamingText(c, 'att-y'), 'AB');
+      // 基准已追到 6，紧接着的 6 必须还能接上 —— 这正是旧实现做不到的地方。
+      c.applyAssistantFrameForTest(<String, dynamic>{
+        'type': 'chunk', 'attemptId': 'att-y', 'revision': 3, 'index': 6,
+        'chunk': <String, dynamic>{'type': 'text-delta', 'index': 0, 'text': 'C'},
+      });
+      expect(_streamingText(c, 'att-y'), 'ABC');
     });
 
     test('没收到 start 的 chunk（未知 attempt）：不落到旧 attempt 的行上', () {

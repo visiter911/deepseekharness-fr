@@ -513,6 +513,84 @@ namespace llm_headers {
 /// 300K 余量给对话正文与输出。这不是「512K tokens」的承诺，是字节口径。
 inline constexpr std::size_t kLlmImageBudgetBytes = 512u * 1024u;
 
+// ------------------------------------------------ 输出上限拟合（output-cap.ts，0.4）
+
+/// 固定文本密度：4 字符约 1 token（output-cap.ts CHARS_PER_TOKEN）。
+inline constexpr int kOutputCapCharsPerToken = 4;
+inline constexpr int kOutputCapBlockOverhead = 4;
+inline constexpr int kOutputCapRoleOverhead = 4;
+/// 估算误差余量上限与占比（MARGIN_TOKENS / MARGIN_ROOM_SHARE）。
+inline constexpr std::int64_t kOutputCapMarginTokens = 32768;
+inline constexpr std::int64_t kOutputCapMarginRoomShare = 4;
+/// 请求输出上限被调低后的**下限**（MIN_REQUEST_TOKENS）。
+inline constexpr std::int64_t kOutputCapMinRequestTokens = 1024;
+
+/// 估算一次请求的输入 token（output-cap.ts estimateRequestInputTokens，逐字同口径）：
+///   * system 提示：Text.Trim 后按 4 字符/token + ROLE_OVERHEAD；
+///   * 普通消息：正文 + 工具调用名/参数 + ROLE_OVERHEAD；
+///   * tools：整段 JSON 4 字符/token + BLOCK_OVERHEAD。
+/// 本内核 LlmMessage 是**已扁平化**的形态（content 字符串 + tool_calls + reasoning），
+/// 这里按同一密度价复刻：text/reasoning 用 content 与 reasoning 长度。
+inline std::int64_t EstimateRequestInputTokens(const LlmRequest& request,
+                                               const Json* tools = nullptr) {
+  auto chars_to_tokens = [](std::size_t chars) {
+    return static_cast<std::int64_t>((chars + kOutputCapCharsPerToken - 1) /
+                                     kOutputCapCharsPerToken);
+  };
+  std::int64_t tokens = 0;
+  for (const LlmMessage& message : request.messages) {
+    if (message.role == "system") {
+      // 系统消息：正文 trim 后计价（空则 0，否则 +ROLE_OVERHEAD）。
+      const std::string& text = message.content;
+      std::size_t begin = 0;
+      std::size_t end = text.size();
+      while (begin < end && (text[begin] == ' ' || text[begin] == '\t' || text[begin] == '\n')) ++begin;
+      while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t' || text[end - 1] == '\n')) --end;
+      if (end > begin) tokens += chars_to_tokens(end - begin) + kOutputCapRoleOverhead;
+      continue;
+    }
+    // 非系统消息：content + reasoning（每块 +BLOCK_OVERHEAD）+ tool-call。
+    if (!message.content.empty()) {
+      tokens += chars_to_tokens(message.content.size()) + kOutputCapBlockOverhead;
+    }
+    if (!message.reasoning.empty()) {
+      tokens += chars_to_tokens(message.reasoning.size()) + kOutputCapBlockOverhead;
+    }
+    for (const LlmToolCall& call : message.tool_calls) {
+      tokens += chars_to_tokens(call.name.size()) + chars_to_tokens(call.arguments.size()) +
+                kOutputCapBlockOverhead;
+    }
+    tokens += kOutputCapRoleOverhead;
+  }
+  if (tools != nullptr && tools->is_array() && !tools->array().empty()) {
+    tokens += chars_to_tokens(tools->dump().size()) + kOutputCapBlockOverhead;
+  }
+  return tokens;
+}
+
+/// 一次请求的输出上限拟合（output-cap.ts fittedRequestCap，逐字）：
+///   room    = contextWindow - inputTokens
+///   margin  = min(MARGIN_TOKENS, room / MARGIN_ROOM_SHARE)
+///   fitted  = min(maxTokens, floor(room - margin))
+///   result  = max(min(MIN_REQUEST_TOKENS, maxTokens), fitted)
+/// 即：调低后的上限**不低于 1024**，除非配置本身就更低。
+inline std::int64_t FittedRequestCap(std::int64_t max_tokens, std::int64_t context_window,
+                                     std::int64_t input_tokens) {
+  const std::int64_t room = context_window - input_tokens;
+  const std::int64_t margin = std::min<std::int64_t>(kOutputCapMarginTokens,
+                                                     room / kOutputCapMarginRoomShare);
+  const std::int64_t fitted = std::min<std::int64_t>(max_tokens, room - margin);
+  return std::max(std::min<std::int64_t>(kOutputCapMinRequestTokens, max_tokens), fitted);
+}
+
+/// 适配器侧的最终上限（output-cap.ts fitOutputCap）：
+/// 配置值或窗口缺席 -> 原样返回配置值（**不发送**就是原样）。
+inline std::int64_t FitOutputCap(std::int64_t max_tokens, std::int64_t context_window,
+                                 std::int64_t input_tokens) {
+  if (max_tokens <= 0 || context_window <= 0) return max_tokens;
+  return FittedRequestCap(max_tokens, context_window, input_tokens);
+}
+
 /// 一段 base64 串对应的原始字节数（不含 padding）。
 /// @param base64 标准 base64（可含 '=' padding）。
 /// @returns 原始字节数；按 4 字符一组折算。

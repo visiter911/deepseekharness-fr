@@ -725,6 +725,18 @@ class StepChunks final {
       if (!recorded.ok()) return recorded;
     }
 
+    // 0.4：记下终止原因与「被调低的上限」，供 agent/request-finish 判截断重发
+    // （原版 reason.kind==='max-tokens' 且 reason.maxTokens !== undefined）。
+    if (type == "finish") {
+      const Json* reason = chunk.find("reason");
+      if (reason != nullptr && reason->is_object()) {
+        finish_kind_ = reason->get_string("kind");
+        const Json* max_tokens = reason->find("maxTokens");
+        if (max_tokens != nullptr && max_tokens->is_number()) {
+          finish_max_tokens_ = max_tokens->as_int64(0);
+        }
+      }
+    }
     if (type == "reasoning-delta" || type == "reasoning") {
       const Json* text = chunk.find("text");
       if (text && text->is_string()) reasoning_ += text->as_string();
@@ -778,6 +790,9 @@ class StepChunks final {
   const std::string& reasoning_signature() const noexcept { return reasoning_signature_; }
   const std::string& text() const noexcept { return text_; }
   const std::vector<ToolCall>& calls() const noexcept { return calls_; }
+  /// 0.4：终止原因与「被调低的上限」（原版 finish.reason.kind / reason.maxTokens）。
+  const std::string& finish_kind() const noexcept { return finish_kind_; }
+  std::int64_t finish_max_tokens() const noexcept { return finish_max_tokens_; }
   /// 本 attempt 的紧凑流记录（assistant/message 的 data.stream，原版必填键）。
   const JsonArray& stream_records() const noexcept { return stream_.records(); }
   /// 本 attempt 最后一条 usage 的 TokenUsage；没报过为 nullptr（原版该键可缺）。
@@ -821,6 +836,8 @@ class StepChunks final {
   std::string reasoning_signature_;
   std::string text_;
   std::vector<ToolCall> calls_;
+  std::string finish_kind_;
+  std::int64_t finish_max_tokens_ = 0;
   /// 整条 chunk 流的紧凑记录 + usage 样本（原版 AssistantStreamAttempt 的两项状态）。
   AssistantStreamRecorder stream_;
 };
@@ -832,12 +849,13 @@ AgentLoop::AgentLoop(LoopCallbacks cb) : cb_(std::move(cb)) {
   if (cb_.max_steps <= 0) cb_.max_steps = kMaxSteps;
 }
 
-void AgentLoop::EmitEvent(const std::string& type, Json data,
-                              const char* surface_op) {
-  if (!cb_.emit) return;
+std::int64_t AgentLoop::EmitEvent(const std::string& type, Json data,
+                                  const char* surface_op) {
+  if (!cb_.emit) return 0;
+  const std::int64_t seq = seq_++;
   JsonObject envelope;
   envelope.emplace_back("type", Json(type));
-  envelope.emplace_back("seq", Json(seq_++));
+  envelope.emplace_back("seq", Json(seq));
   envelope.emplace_back("time", Json(NowMillis()));
   // surface 标记是**信封级**字段，不是 data 里的字段：原版
   // session.append(type, data, {surfaceOp:'append'}) 把 intent 放在事件外层
@@ -846,7 +864,14 @@ void AgentLoop::EmitEvent(const std::string& type, Json data,
   // 只有五种表面事件带它；turn/step/tool-call 等不带。
   if (surface_op != nullptr) envelope.emplace_back("surfaceOp", Json(std::string(surface_op)));
   envelope.emplace_back("data", std::move(data));
-  cb_.emit(Json(std::move(envelope)));
+  const Json envelope_json = Json(std::move(envelope));
+  // 0.4 attempt END 的 outcome 需要「那条 durable 事件**落盘后的** seq」。
+  // 本内核的落盘汇聚点是接线层的 emit：它在 AppendEvent 前按折叠器游标现取 seq，
+  // 所以真值只能由它**回传**（const Json& 形参改不了内容，早先那句
+  // `envelope_json.get_int64("seq")` 读到永远是自己写的值，是无效代码）。
+  // 回传 0（或没接线）时退回本 loop 的分配值。
+  const std::int64_t committed = cb_.emit(envelope_json);
+  return committed > 0 ? committed : seq;
 }
 
 void AgentLoop::SetRuntimeContextFromEvents(std::vector<Json> events) {
@@ -1346,8 +1371,41 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
   // （lib/index.js:867 -> :873-879），日志与内存历史因此都是 [system, user]。
   // 若提前到 turn/start 之前写（旧实现是在 prompt 入口写），日志里 user 会在
   // system 之前，只能靠内存 insert(begin) 纠正，日志与历史就分叉了（task-44）。
-  const auto CommitUserMessage = [&]() {
-    if (user_committed) return;
+  // 提交一条 user/message（日志事件 + 内存历史各一份，内容同源）。
+  // 返回该消息是否是「人说的话」（source.kind == "user"）。
+  const auto CommitOneUserMessage = [&](Json message) -> bool {
+    const bool is_user_input = message.get_string("role") == "user" &&
+                                MessageSourceKind(message) == "user";
+    // 历史与日志同源：这条消息就是 surface 节点（deriveMessages 从日志投影
+    // 得到的就是它），所以先 push_back 进 history_ 再发请求，位置在
+    // BuildRequest 之前，模型本轮就能看到自己的输入。
+    history_.push_back(message);
+    EmitEvent("user/message", std::move(message), "append");
+    // 0.4：这条人类消息**已经落盘**了 —— 通知接线层（会话标题 LLM 的触发点）。
+    // 上游在同名 session/event 订阅里做（dsh-session-title/src/index.ts:557）。
+    if (is_user_input && cb_.after_user_message) cb_.after_user_message(turn, step);
+    return is_user_input;
+  };
+
+  // rc2 latest-reminder（packages/context/latest-reminder/src/index.ts:86-93）：
+  // 本 step 接纳了**人说的话**（source.kind == 'user'）时，紧跟其后追加一行
+  // 「日期,星期,,App,语言」。工具结果 step 没有用户消息，因此天然不加 ——
+  // 每个 step 只加一次（原版 findLast 只看 decision.messages，重试同一个 step 不会重复追加）。
+  const auto AppendLatestReminder = [&]() {
+    const std::string language = ReminderLanguageOf(cb_.client_locale ? cb_.client_locale() : std::string());
+    const std::string timezone = cb_.client_time_zone ? cb_.client_time_zone() : std::string();
+    const std::string line = RenderReminder(NowMillis(), timezone, language);
+    if (line.empty()) return;
+    Json reminder = LatestReminderMessage(line, "latest-reminder-" + std::to_string(turn));
+    history_.push_back(reminder);
+    EmitEvent("user/message", std::move(reminder), "append");
+  };
+
+  // 本轮首个 step 的 user/message：会话层注入的本体优先（附件 / 目标续跑 / 队列）；
+  // 没注入时用 user_text 拼一条最小形状兜底（旧调用方）。inbox 驱动的轮次没有
+  // legacy 本体（pending_user_message_ 为空），其 user/message 全部来自 claim。
+  const auto CommitUserMessage = [&]() -> bool {
+    if (user_committed) return false;
     user_committed = true;
     Json message;
     if (pending_user_message_.is_object()) {
@@ -1363,27 +1421,7 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
       source["kind"] = Json(std::string("user"));
       message["source"] = std::move(source);
     }
-    // 历史与日志同源：这条消息就是 surface 节点（deriveMessages 从日志投影
-    // 得到的就是它），所以先 push_back 进 history_ 再发请求，位置在
-    // BuildRequest 之前，模型本轮就能看到自己的输入。
-    const bool is_user_input = message.get_string("role") == "user" &&
-                                MessageSourceKind(message) == "user";
-    history_.push_back(message);
-    EmitEvent("user/message", std::move(message), "append");
-
-    // rc2 latest-reminder（packages/context/latest-reminder/src/index.ts:86-93）：
-    // 本 step 接纳了**人说的话**（source.kind == 'user'）时，紧跟其后追加一行
-    // 「日期,星期,,App,语言」。工具结果 step 没有用户消息，因此天然不加 ——
-    // 与 CommitUserMessage 一样只在首个 step 提交一次（原版 findLast 只看
-    // decision.messages，重试的同一个 step 不会重复追加）。
-    if (!is_user_input) return;
-    const std::string language = ReminderLanguageOf(cb_.client_locale ? cb_.client_locale() : std::string());
-    const std::string timezone = cb_.client_time_zone ? cb_.client_time_zone() : std::string();
-    const std::string line = RenderReminder(NowMillis(), timezone, language);
-    if (line.empty()) return;
-    Json reminder = LatestReminderMessage(line, "latest-reminder-" + std::to_string(turn));
-    history_.push_back(reminder);
-    EmitEvent("user/message", std::move(reminder), "append");
+    return CommitOneUserMessage(std::move(message));
   };
 
   // 一条 assistant/message 的 content：思考 -> 正文 -> 工具调用。
@@ -1440,9 +1478,11 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
   // @param interrupted 取消中断时的那条：原版带 interrupted:true
   //                    且 content 为 interruptedBlocks()（agent.ts:899-918）。
   // @returns 是否真的发了一条（content 为空时不发）。
-  auto emit_assistant_message = [&](const StepChunks& c, int at_step, bool interrupted) -> bool {
+  // @returns 落盘 seq；<0 表示投影为空、什么都没发。
+  auto emit_assistant_message = [&](const StepChunks& c, int at_step,
+                                    bool interrupted) -> std::int64_t {
     JsonArray content = content_of(c, interrupted);
-    if (content.empty()) return false;  // 投影为空：不发，避免空的 surface 节点
+    if (content.empty()) return -1;  // 投影为空：不发，避免空的 surface 节点
 
     Json message;
     message["id"] = Json("assistant-" + std::to_string(turn) + "-" + std::to_string(at_step));
@@ -1474,7 +1514,7 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
     // stream 是**必填**键：原版没有「无 stream」的分支（live.stream 恒为数组，
     // 空流就是 []）。这里拷贝一份而不是 move —— c 之后还要被下面判 has_calls 读。
     data["stream"] = Json(c.stream_records());
-    EmitEvent("assistant/message", std::move(data), "append");
+    const std::int64_t committed_seq = EmitEvent("assistant/message", std::move(data), "append");
     // 事件与历史同源：这条 message 已经是日志里的 surface 节点，下一步请求
     // 由日志派生时必然包含它，内存历史也必须包含（否则两边分叉）。
     //
@@ -1483,7 +1523,7 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
     // assistant 轮次喂回模型会造成调用/结果不成对。日志里仍然有它（用户
     // 看到的内容必须可回放），只是不进当前这轮的内存历史。
     if (!interrupted) history_.push_back(std::move(message));
-    return true;
+    return committed_seq;
   };
 
   const auto cancelled = [this]() -> bool {
@@ -1502,6 +1542,19 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
       // 超限说明模型在反复请求工具：已发的 assistant/message 就是真源，
       // 这里只用错误收尾（原版 max-tokens / step 上限同样不补发消息）。
       return EndTurnWithError(turn, ErrorCode::kGatewayInternal, "step limit");
+    }
+    // 0.4 rc.1 inbox：每个 step 开头先领取待注入的用户消息（原版 preStep 的
+    // inbox.claim(target, turn)）。claim 的 durable 事件由接线层在回调里落盘
+    // （agent/inbox/spliced），随后的 step/start 把 claim.pending 结清。
+    const bool turn_start = (step == 0);
+    std::vector<Json> claimed_messages;
+    if (cb_.claim_inbox) claimed_messages = cb_.claim_inbox(turn, step + 1, turn_start);
+    // 原版 agent.ts:345-351：被删掉的唤醒消息仍占本轮 turn 边界，但不花模型调用。
+    // 本内核的等价：inbox 驱动的轮次在首 step 既没有 pending 本体、也没领到消息、
+    // 也没有 legacy 文本 → 直接以 completed 收尾（不写 step/start，不发请求）。
+    if (turn_start && claimed_messages.empty() && !pending_user_message_.is_object() &&
+        user_text.empty()) {
+      break;
     }
     ++step;
     {
@@ -1554,9 +1607,23 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
 
     // user/message 在本 step 的 system/message **之后**、发请求之前提交 ——
     // 与原版同序（dsh-agent-loop/lib/index.js:867 system -> :873-879 user ->
-    // :881 buildRequest）。只在本轮第一个 step 提交一次（firstAttempt 语义，
-    // 原版 :873 的 if (firstAttempt)；重试不重复追加）。
-    CommitUserMessage();
+    // :881 buildRequest）。本轮首个 step 的 legacy 本体只提交一次（firstAttempt
+    // 语义，原版 :873 的 if (firstAttempt)；重试不重复追加）。
+    bool human_committed = false;
+    if (turn_start) {
+      if (pending_user_message_.is_object() || !user_text.empty()) {
+        human_committed = CommitUserMessage() || human_committed;
+      } else {
+        user_committed = true;  // inbox 驱动：没有 legacy 本体，user/message 全部来自 claim
+      }
+    }
+    // 0.4 rc.1 inbox：本 step 领取的消息（next-step 全部 + 首 step 的 next-turn 一条）。
+    // 原版 agent.ts:295-316 的 decision.messages → step() 里逐条 append user/message。
+    for (Json& claimed_message : claimed_messages) {
+      if (!claimed_message.is_object()) continue;
+      human_committed = CommitOneUserMessage(std::move(claimed_message)) || human_committed;
+    }
+    if (human_committed) AppendLatestReminder();
 
     // ---- rc3：step 边界的自动上下文压缩（原版 agent/pre-step 的 compactIfNeeded）----
     //
@@ -1612,8 +1679,63 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
     int attempt = 0;
     bool delivered_chunk = false;
     Status model_status;
+    // ---- 0.4 attempt 级重放：每个 attempt 有独立身份与成对的 start/end ----
+    //
+    // 原版 agent.ts:467-481 每个 attempt 新建 AssistantStreamAttempt（attemptId =
+    // `${sessionId}:${++this.assistantAttemptCounter}`）并立即 live.start()；
+    // assistant-stream.ts 的 settle() 先 append 拿到 seq，再 emit
+    // {type:'end', attemptId, revision, index, outcome:{kind:'committed', eventType, seq}}，
+    // abandon() 则发 outcome:{kind:'abandoned'}。
+    //
+    // 本内核把这套帧交给接线层（cb_.attempt_frames）：loop 只用**当前 attempt 的
+    // attempt_id** 调用，绝不跨 attempt 复用 —— 这正是「新 attempt 重新锚定」的
+    // 客户端基础。为空（未接线的老调用方）时整段退化为旧行为，一帧都不发。
+    std::string attempt_id;
+    bool attempt_open = false;  // 本 attempt 的 start 已发、end 未发
+    bool attempt_settled = false;  // 本 attempt 已用 assistant/attempt 结算过（不再重复）
+    auto open_attempt = [&]() {
+      attempt_id = cb_.next_attempt_id ? cb_.next_attempt_id() : std::string();
+      attempt_settled = false;
+      attempt_open = false;
+      if (attempt_id.empty() || !cb_.attempt_frames.start) return;
+      cb_.attempt_frames.start(attempt_id, turn, step);
+      attempt_open = true;
+    };
+    // 结算成 assistant/attempt 锚点（先落盘拿 seq，再发 end —— 上游 settle 的顺序）。
+    auto settle_attempt = [&](const StepChunks& c) -> std::int64_t {
+      Json attempt_data;
+      attempt_data["turn"] = Json(static_cast<std::int64_t>(turn));
+      attempt_data["step"] = Json(static_cast<std::int64_t>(step));
+      attempt_data["stream"] = Json(c.stream_records());
+      const std::int64_t seq = EmitEvent("assistant/attempt", std::move(attempt_data));
+      attempt_settled = true;
+      attempt_open = false;
+      if (cb_.attempt_frames.settle) {
+        cb_.attempt_frames.settle(attempt_id, "assistant/attempt", seq);
+      }
+      return seq;
+    };
+    // 统一的 attempt 收尾兜底：**每个出口**在返回前都必须保证「start 有配对的 end」。
+    //
+    // 为什么需要：成功路径只在 assistant/message 真的落盘（message_seq >= 0）时结算；
+    // 模型正常结束但正文/思考/工具调用**全空**（内容过滤返回空 content、推理模型把
+    // 输出预算耗尽在内部、provider 返回 0 字）时 emit_assistant_message 返回 -1，
+    // attempt 既不 settle 也不 abandon，客户端拿不到 end 帧、_attemptId 永久残留，
+    // streaming 卡在 true（按钮一直显示「停止」）。
+    //
+    // 口径与上游一致：有 durable 结算可提交就 settle（assistant/attempt 锚点 +
+    // end{committed}），否则 abandon（end{abandoned}）。
+    auto ensure_attempt_closed = [&]() {
+      if (!attempt_open || attempt_id.empty()) return;
+      if (!attempt_settled) settle_attempt(chunks);
+      if (attempt_open && cb_.attempt_frames.abandon) {
+        cb_.attempt_frames.abandon(attempt_id);
+      }
+      attempt_open = false;
+    };
     while (true) {
       ++attempt;
+      open_attempt();
       // 原版每次 attempt 都重新投影运行时上下文（agent.ts:452-456）。内容不变时
       // ProjectMessage 返回 false，一条都不提交 —— 所以重试不会产生重复快照。
       {
@@ -1642,17 +1764,30 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
       // 不必等整段响应读完 —— 否则用户按停止后还要盯着转圈几十秒。
       model_status = cb_.call_model(
           BuildRequest(model, provider),
-          [&chunks, &cancelled, &delivered_chunk](const Json& chunk) -> Status {
+          [&chunks, &cancelled, &delivered_chunk, &attempt_id, &attempt_open,
+           this](const Json& chunk) -> Status {
             if (cancelled()) {
               return Status::Error(ErrorCode::kDisconnected, "cancelled by user");
             }
+            // 0.4：把分片投给**本 attempt** 的帧（上游助理流 chunk 帧）。
+            // attemptId 绑定在当前 attempt 上，所以旧 attempt 的流不会被新 attempt 续写：
+            // 重试会先 settle 旧 attempt（发 end），再由 open_attempt 换新 id。
+            if (attempt_open && !attempt_id.empty() && cb_.attempt_frames.chunk) {
+              cb_.attempt_frames.chunk(attempt_id, chunk);
+            }
             // 只有**用户可见的正文/思考增量**才算「已交付分片」。
+            //
+            // 0.4 起这个判据**只回答「取消时有没有可见前缀」**，不再拿它拦重试：
+            // 有了独立 attemptId + 旧 attempt 结算（assistant/attempt 锚点 + end 帧）后，
+            // 客户端会把旧 attempt 那一行摘掉/结算，重试的新 attempt 另起一行，
+            // 所以「半截回答 + 重来」不再出现 —— 已交付分片的重试失败也能按
+            // retryPolicy 正常重试（网络抖动/限流）。
             //
             // 为什么不能见 chunk 就算：引擎在失败路径上也会无条件收口 ——
             // engine.cc 的 call_model 尾部是 close_block() -> stream.Finish()
             // -> flush_stream()，**先 flush 再判 if (!streamed.ok()) return**，
             // 所以一次 HTTP 429 也会推一个 finish 帧过来。把 finish/usage 当
-            // 「已交付」会让所有失败都退化成不重试（实测踩过：429/500 一次都不重试）。
+            // 「已交付」会让取消收尾误判成「有前缀」。
             //
             // 判据口径与客户端一致：dsh-flutter/lib/dsh/models.dart 的 chunkText()
             // 只把 text-delta / reasoning-delta（以及已累积形态的 text / reasoning）
@@ -1706,15 +1841,16 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
       // stream 同样是**必填**键（这里的流是失败 attempt 的已交付前缀；客户端据它
       // 把半截内容摘掉、并按 assistantStreamFirstTokenTime 保住已记录的首 token ——
       // session-stats/src/projection.ts:132-138 正是读这条 stream）。
-      {
-        Json attempt_data;
-        attempt_data["turn"] = Json(static_cast<std::int64_t>(turn));
-        attempt_data["step"] = Json(static_cast<std::int64_t>(step));
-        attempt_data["stream"] = Json(chunks.stream_records());
-        EmitEvent("assistant/attempt", std::move(attempt_data));
-      }
-      // 已交付分片的 attempt 不重试（理由见本段开头的差异说明）。
-      if (delivered_chunk) break;
+      //
+      // 0.4：这条锚点同时是**本 attempt 的 durable 结算** —— settle_attempt 先落盘
+      // 拿 seq，再发 end{outcome:{kind:'committed', eventType:'assistant/attempt', seq}}。
+      const std::int64_t attempt_seq = settle_attempt(chunks);
+      (void)attempt_seq;
+      // 0.4 起**不再**因「已交付过分片」而拒重试：旧 attempt 已被 assistant/attempt
+      // 结算且发了 end，客户端摘掉那一行；重试回到同一个 step、用新的 attemptId、
+      // 重新 start。重试策略/计数/退避全由接线层（should_retry）决定，loop 不另判。
+      // delivered_chunk 现在只用于取消收尾（有无可见前缀）。
+      (void)delivered_chunk;
       // waterfall 的等价物：为空即「不重试」，行为与改动前逐字节一致。
       if (!cb_.should_retry) break;
       if (!cb_.should_retry(turn, step, provider, model_status.code(),
@@ -1734,12 +1870,31 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
       //        interrupted: true, ...}, {surfaceOp:'append'}) }
       // 这样下一次请求包含用户**已经看到**的内容（README.md:120「a cancelled
       // stream appends an interrupted:true anchor with the delivered prefix」）。
-      emit_assistant_message(chunks, step, /*interrupted=*/true);
+      // 0.4 结算（上游 :899-918）：有可见前缀 -> assistant/message{interrupted:true}；
+      // **没有内容** -> 落 assistant/attempt 锚点（原版 else 分支同样是
+      //   live.settle('assistant/attempt', () => session.append('assistant/attempt', …).seq)）。
+      const std::int64_t interrupted_seq =
+          emit_assistant_message(chunks, step, /*interrupted=*/true);
+      if (interrupted_seq >= 0) {
+        // 有可见前缀：这条 interrupted 的 assistant/message 就是本 attempt 的结算。
+        if (attempt_open && !attempt_id.empty() && cb_.attempt_frames.settle) {
+          cb_.attempt_frames.settle(attempt_id, "assistant/message", interrupted_seq);
+        }
+        attempt_open = false;
+      } else if (!attempt_settled) {
+        settle_attempt(chunks);
+      }
       {
         Json end_data;
         end_data["turn"] = Json(static_cast<std::int64_t>(turn));
         end_data["step"] = Json(static_cast<std::int64_t>(step));
         EmitEvent("step/end", std::move(end_data));
+      }
+      // 每个 attempt 的 start 都必须有 end：这里仍开着的（取消时没走上面两条
+      // settle 的）统一用 abandoned 收尾 —— 那是上游「没有 durable 结算可提交」的口径。
+      if (attempt_open && !attempt_id.empty() && cb_.attempt_frames.abandon) {
+        cb_.attempt_frames.abandon(attempt_id);
+        attempt_open = false;
       }
       return EndTurnCancelled(turn);
     }
@@ -1753,6 +1908,12 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
       end_data["turn"] = Json(static_cast<std::int64_t>(turn));
       end_data["step"] = Json(static_cast<std::int64_t>(step));
       EmitEvent("step/end", std::move(end_data));
+      // 失败 attempt 已在上面 settle_attempt 结算（assistant/attempt + end committed）；
+      // 若某条路径没走到（极少见），仍要保证 start 有配对的 end。
+      if (attempt_open && !attempt_id.empty() && cb_.attempt_frames.abandon) {
+        cb_.attempt_frames.abandon(attempt_id);
+        attempt_open = false;
+      }
       return EndTurnWithError(turn, model_status.code(), model_status.message());
     }
 
@@ -1767,7 +1928,66 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
     //     {turn, step, message, usage?, stream}, {surfaceOp:'append'}).seq)
     //   const toolCalls = message.content.filter(b => b.type === 'tool-call')
     // 也就是 step 内的 model 结果一定先落盘，tool/call 才跟着来。
-    emit_assistant_message(chunks, step, /*interrupted=*/false);
+    //
+    // ---- 0.4 agent/request-finish：截断重发（原版 compaction-basic 的监听器）----
+    //
+    // 语义：reason.kind == 'max-tokens' 且**带 maxTokens**（= 上限被适配器调低过）
+    // 才视为「截断重发」；自身上限截断（没有 maxTokens）不重发。重发前先让接线层
+    // 尝试压缩（若它压了 surface 或至少消费了这次失败），再 discardAttempt 丢掉本次
+    // 产出、重跑同一个 step（原版返回 {kind:'retry'} 的等价物）。
+    //
+    // 只重发一次由接线层判定（maxOverflowRetries）；取消绝不重发（上面已 return）。
+    if (cb_.request_finish && !cancelled() && chunks.finish_kind() == "max-tokens" &&
+        chunks.finish_max_tokens() > 0) {
+      // 0.4：载荷改成结构体 —— 至少带上**当前 attempt 的 id**（上游 waterfall 的
+      // attemptId），再带 usage（本 attempt 最后一条）。config/retryPolicy/signal 本内核
+      // 没有等价对象，理由写在 agent_loop.h 的 RequestFinish 注释里。
+      RequestFinish query;
+      query.turn = turn;
+      query.step = step;
+      query.attempt_id = attempt_id;
+      query.finish_reason = chunks.finish_kind();
+      query.cut_max_tokens = chunks.finish_max_tokens();
+      query.usage = chunks.usage();
+      const bool again = cb_.request_finish(query);
+      if (again) {
+        // ---- 0.4：上游 agent.ts:572-582 的顺序 ----
+        //   if (action?.kind === 'retry') {
+        //     if (!live.ended) live.settle('assistant/attempt', () =>
+        //       session.append('assistant/attempt', {turn, step, stream: live.stream}).seq)
+        //     … continue
+        //   }
+        // 也就是**先给本次 attempt 落一条 durable 锚点并结算 end**，再重发。
+        // 早先本内核直接 discard_attempt/continue、什么都不落，客户端看到的
+        // 「已推的半截分片」没有任何 durable 归属。现在补上。
+        if (!attempt_settled) settle_attempt(chunks);
+        // discard_attempt 不再是空实现：它让接线层**结算当前 attempt 的帧状态**
+        // （换掉 attempt_id），保证旧 attempt 的流不会被新 attempt 续写。
+        if (cb_.discard_attempt) cb_.discard_attempt();
+        // 丢掉本次 attempt 已累积的正文/调用与流记录，重跑同一个 step。
+        chunks = StepChunks();
+        delivered_chunk = false;
+        // 下一个 attempt 用**新的** attemptId 重新 start（open_attempt 在循环头调用）。
+        continue;
+      }
+    }
+    // 成功结算：先落 assistant/message 拿到 seq，再发 end{committed, 'assistant/message', seq}
+    // （上游 live.settle('assistant/message', () => session.append(...).seq)）。
+    const std::int64_t message_seq = emit_assistant_message(chunks, step, /*interrupted=*/false);
+    if (attempt_open && !attempt_id.empty() && message_seq >= 0) {
+      if (cb_.attempt_frames.settle) {
+        cb_.attempt_frames.settle(attempt_id, "assistant/message", message_seq);
+      }
+      attempt_open = false;
+    } else if (attempt_open && !attempt_id.empty() && !attempt_settled) {
+      // 模型正常结束（model_status.ok）但投影为空：没有 assistant/message 可挂，
+      // 仍要落一条 assistant/attempt 空流锚点并 end{committed} —— 与上游
+      //   live.settle('assistant/attempt', () => session.append('assistant/attempt',
+      //     {turn, step, stream: live.stream}).seq)
+      // 完全对齐（stream 为空时该锚点的 stream 就是空数组）。
+      // 不这样做的话 attempt_open 一直为真，客户端 streaming 永久卡 true。
+      settle_attempt(chunks);
+    }
 
     const bool has_calls = !chunks.calls().empty();
 
@@ -1911,6 +2131,7 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
         // 原版同一位置 abort：已提交的 assistant/message 保留，未开始的调用
         // 逐个补跳过结果（batch.ts:225-229），所以这里先补再收尾。
         skip_undispatched_calls(call_index);
+        ensure_attempt_closed();
         return EndTurnCancelled(turn);
       }
       {
@@ -1992,6 +2213,7 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
       // 未开始的调用逐个补跳过结果。）
       if (cancelled_mid_tool) {
         skip_undispatched_calls(call_index + 1);
+        ensure_attempt_closed();
         return EndTurnCancelled(turn);
       }
     }
@@ -2003,8 +2225,15 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
       EmitEvent("step/end", std::move(data));
     }
 
-    // 没有工具调用即为最终回答，本轮结束。
-    if (!has_calls) break;
+    // 没有工具调用即为最终回答，本轮结束 —— 除非 inbox 的 next-step 队列还有待注入消息
+    // （原版 agent.ts:383-388：turn 本要结束时若 next-step 非空，继续下一步，target='next-step'）。
+    if (!has_calls) {
+      if (cb_.inbox_has_next_step && cb_.inbox_has_next_step()) continue;
+      // 正常结束的出口：attempt 变量在本 step 块内，收尾也只能在这里做
+      // （见 ensure_attempt_closed 的说明）。
+      ensure_attempt_closed();
+      break;
+    }
   }
 
   // 轮末**不再**补发聚合的 assistant/message：每 step 已经发过自己那条，

@@ -380,7 +380,11 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
     final String dailyTime = base.dailyTime;
     final String value = row == ScheduleTimeRow.date
         ? (start.length >= 10 ? start.substring(0, 10) : '')
-        : scheduleTimeRowText(start: start, dailyTime: dailyTime);
+        : scheduleTimeRowText(
+            start: start,
+            dailyTime: dailyTime,
+            kind: base.kind,
+          );
     final String? picked = await showDialog<String>(
       context: context,
       builder: (BuildContext ctx) {
@@ -399,7 +403,10 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
               : ScheduleClockPicker(
                   pal: pal,
                   value: value,
-                  seconds: scheduleTimeRowShowsSeconds(dailyTime: dailyTime),
+                  seconds: scheduleTimeRowShowsSeconds(
+                dailyTime: dailyTime,
+                kind: base.kind,
+              ),
                   onPick: (String v) => Navigator.of(ctx).pop(v),
                 ),
         );
@@ -412,13 +419,16 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
       final String clock = scheduleTimeRowText(
         start: latest.start,
         dailyTime: latest.dailyTime,
+        kind: latest.kind,
       );
       // 原版 :222：日期只换前 10 位，时钟（含秒）沿用已选值。
       _keepDraft(latest.copyWith(start: '${picked}T$clock'));
       return;
     }
     // 原版 :233-234：每日规则只留前 5 位，其余把时钟接在日期后面。
-    if (latest.dailyTime.isNotEmpty) {
+    // 审计 round3 #91：按显式 kind 分支 —— daily 即使 time 缺失，选完时钟也落回
+    // dailyTime，不会被写进 start 变成一次性任务。
+    if (latest.kind == ScheduleTimingKind.daily) {
       _keepDraft(
         latest.copyWith(
           dailyTime: picked.length >= 5 ? picked.substring(0, 5) : picked,
@@ -903,6 +913,7 @@ class _TaskDetailPageState extends State<TaskDetailPage> {
             value: scheduleTimeRowText(
               start: draft.start,
               dailyTime: draft.dailyTime,
+              kind: draft.kind,
             ),
             enabled: !_saving,
             onOpen: () => _openTimePicker(task, ScheduleTimeRow.time),
@@ -1250,6 +1261,7 @@ class _TaskEditDraft {
     required this.sessionId,
     required this.start,
     required this.dailyTime,
+    required this.kind,
     required this.seedStart,
     required this.seedDailyTime,
     required this.seedTitle,
@@ -1271,6 +1283,9 @@ class _TaskEditDraft {
 
   /// 每日规则的 HH:MM（原版 draft.dailyTime）。
   final String dailyTime;
+
+  /// 规则形状（审计 round3 #91）：分支一律看它，不看 `dailyTime` 空不空。
+  final ScheduleTimingKind kind;
 
   /// 打开编辑时库里的时间值：判「时间被改过」的基线。
   final String seedStart;
@@ -1294,8 +1309,9 @@ class _TaskEditDraft {
       'new' => ScheduleTarget.newSession,
       _ => ScheduleTarget.newOnce,
     };
-    final String dailyTime =
-        _text(task['kind']) == 'daily' ? _text(task['time']) : '';
+    // 审计 round3 #91：显式记形状，不让「dailyTime 为空」被误当成一次性任务。
+    final bool isDaily = _text(task['kind']) == 'daily';
+    final String dailyTime = isDaily ? _text(task['time']) : '';
     return _TaskEditDraft(
       title: _text(task['title']),
       prompt: _text(task['prompt']),
@@ -1305,6 +1321,7 @@ class _TaskEditDraft {
           : '',
       start: start,
       dailyTime: dailyTime,
+      kind: isDaily ? ScheduleTimingKind.daily : ScheduleTimingKind.once,
       seedStart: start,
       seedDailyTime: dailyTime,
       seedTitle: _text(task['title']),
@@ -1324,6 +1341,7 @@ class _TaskEditDraft {
     String? sessionId,
     String? start,
     String? dailyTime,
+    ScheduleTimingKind? kind,
     String? baseUpdatedAt,
   }) {
     return _TaskEditDraft(
@@ -1333,6 +1351,7 @@ class _TaskEditDraft {
       sessionId: sessionId ?? this.sessionId,
       start: start ?? this.start,
       dailyTime: dailyTime ?? this.dailyTime,
+      kind: kind ?? this.kind,
       seedStart: seedStart,
       seedDailyTime: seedDailyTime,
       seedTitle: seedTitle,
@@ -1399,6 +1418,7 @@ class _TaskEditDraft {
       sessionId: sessionId,
       start: start,
       dailyTime: dailyTime,
+      kind: kind,
       seedStart: start,
       seedDailyTime: dailyTime,
       seedTitle: saved.containsKey('title') ? title.trim() : seedTitle,
@@ -1419,6 +1439,7 @@ class _TaskEditDraft {
         sessionId: seedSessionId,
         start: start,
         dailyTime: dailyTime,
+        kind: kind,
         seedStart: start,
         seedDailyTime: dailyTime,
         seedTitle: seedTitle,
@@ -1455,7 +1476,10 @@ String _boundSessionId(Map<String, dynamic> task) {
 }
 
 /// 表单整体是否过了最基础的必填检查（原版 taskDraftIssue 的手机端部分，
-/// TaskEditorFields.tsx:69-70）。
+/// TaskEditorFields.tsx:69-70），外加时间成形检查（审计 round3 #90）。
+///
+/// **必须把时间字段也带上**：早先这里只传了内容字段，于是「日期坏了」在页面层
+/// 永远显示成可保存 —— 校验再严也拦不住。
 bool _validDraft(_TaskEditDraft draft) =>
     scheduleDraftIssue(
       ScheduleEditorDraft(
@@ -1463,6 +1487,9 @@ bool _validDraft(_TaskEditDraft draft) =>
         prompt: draft.prompt,
         target: draft.target,
         sessionId: draft.sessionId,
+        start: draft.start,
+        dailyTime: draft.dailyTime,
+        kind: draft.kind,
       ),
     ) ==
     null;

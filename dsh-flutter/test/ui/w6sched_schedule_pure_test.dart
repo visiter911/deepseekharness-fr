@@ -105,6 +105,120 @@ void main() {
     });
   });
 
+  // 审计 #81：`DateTime.timeZoneName` 是缩写（CST / GMT+08:00），不是 IANA id。
+  // 判定必须以可信来源（本机真实偏移）为准，否则 `Asia/Shanghai` 认不出、
+  // `zone == system` 恒假。
+  group('时区偏移与系统时区（审计 #81）', () {
+    test('内核同口径的 IANA 名给出标准偏移', () {
+      // Asia/Shanghai 是默认表单值（schedule_page.dart:658），也是内核默认时区。
+      expect(scheduleZoneOffsetMinutes('Asia/Shanghai'), 480);
+      expect(scheduleZoneOffsetMinutes('Asia/Tokyo'), 540);
+      expect(scheduleZoneOffsetMinutes('Asia/Kolkata'), 330);
+      expect(scheduleZoneOffsetMinutes('America/New_York'), -300);
+      expect(scheduleZoneOffsetMinutes('Europe/London'), 0);
+      expect(scheduleZoneOffsetMinutes('UTC'), 0);
+    });
+
+    test('Asia/Shanghai 的标签是 UTC+08:00，不再是原始 id', () {
+      expect(scheduleZoneLabel('Asia/Shanghai'), 'UTC+08:00');
+      expect(scheduleZoneLabel('America/New_York'), 'UTC-05:00');
+      expect(scheduleZoneLabel('Asia/Kathmandu'), 'UTC+05:45');
+      expect(scheduleZoneLabel('UTC'), 'UTC+00:00');
+    });
+
+    test('固定偏移写法与内核同语法', () {
+      expect(scheduleZoneOffsetMinutes('UTC+09:00'), 540);
+      expect(scheduleZoneOffsetMinutes('UTC+8'), 480);
+      expect(scheduleZoneOffsetMinutes('GMT-05:00'), -300);
+      expect(scheduleZoneOffsetMinutes('+08:00'), 480);
+      expect(scheduleZoneOffsetMinutes('-0530'), -330);
+      // 超界与畸形写法一律不认（与内核 IsIanaZone 的边界一致）。
+      expect(scheduleZoneOffsetMinutes('UTC+15:00'), isNull);
+      expect(scheduleZoneOffsetMinutes('UTC+08:99'), isNull);
+      expect(scheduleZoneOffsetMinutes('Asia/Nowhere'), isNull);
+      expect(scheduleZoneOffsetMinutes(''), isNull);
+    });
+
+    test('认不出的时区退回原始 id（与 scheduleUtcOffsetText 的 catch 分支同形）', () {
+      expect(scheduleUtcOffsetText('Asia/Nowhere'), 'Asia/Nowhere');
+    });
+
+    test('缩写的设备名不再被当成 IANA：CST 既不是上海也不被认出', () {
+      // 关键回归：修复前 `CST` 只因等于 timeZoneName 就被当成「设备时区」，
+      // 而内核的 Asia/Shanghai 反而不被认出。现在两者都不走缩写这条捷径。
+      expect(scheduleZoneOffsetMinutes('CST'), isNull);
+      expect(scheduleZoneOffsetMinutes('GMT+08:00'), 480);
+    });
+
+    test('系统时区由真实偏移推断，且与 Asia/Shanghai 相等判定成立', () {
+      final String system = scheduleResolvedSystemTimeZone;
+      // 必须是规范写法：要么是表里的 IANA 名，要么是 UTC±HH:MM 兜底。
+      expect(
+        scheduleZoneOffsetMinutes(system) != null ||
+            RegExp(r'^UTC(\+|-)\d{2}:\d{2}$').hasMatch(system),
+        isTrue,
+        reason: '系统时区必须可解析，实际为 $system',
+      );
+      // 修复的核心断言：默认规则时区 Asia/Shanghai 与系统时区的相等判定不再恒假。
+      // 本机（CI）若恰好在 +08:00，就必须相等；否则不等，但两边都可解析。
+      final bool sameOffset = scheduleZoneOffsetMinutes(system) == 480;
+      expect(
+        sameOffset ? system == 'Asia/Shanghai' : system != 'Asia/Shanghai',
+        isTrue,
+        reason: '系统时区 $system 与 +08:00 的一致判定不自洽',
+      );
+    });
+
+    test('resolveSystemTimeZone 可注入时刻，且总是可解析', () {
+      final String resolved = resolveSystemTimeZone(DateTime.now());
+      expect(
+        scheduleZoneOffsetMinutes(resolved) != null ||
+            RegExp(r'^UTC(\+|-)\d{2}:\d{2}$').hasMatch(resolved),
+        isTrue,
+      );
+    });
+
+    test('formatZoneOffset 产出内核也认的规范写法', () {
+      expect(formatZoneOffset(0), 'UTC');
+      expect(formatZoneOffset(480), 'UTC+08:00');
+      expect(formatZoneOffset(-300), 'UTC-05:00');
+      expect(formatZoneOffset(345), 'UTC+05:45');
+      // 写出来的串必须能被自己解析回去（自洽）。
+      for (final int minutes in <int>[0, 480, -300, 345, -570, 840, -720]) {
+        expect(scheduleZoneOffsetMinutes(formatZoneOffset(minutes)), minutes);
+      }
+    });
+
+    test('频率句：系统时区取推断值，默认 Asia/Shanghai 不再被误标', () {
+      final ScheduleRecordView daily = task(
+        kind: 'daily',
+        time: '09:00:00',
+        timeZone: 'Asia/Shanghai',
+      );
+      // 用 UTC 当系统时区时，Asia/Shanghai 必须被括号注明（而不是被当成系统）。
+      expect(
+        scheduleFrequencyLabel(daily, systemZone: 'UTC'),
+        '每天 09:00（UTC+08:00）',
+      );
+      // 用 Asia/Shanghai 当系统时区时不写后缀。
+      expect(
+        scheduleFrequencyLabel(daily, systemZone: 'Asia/Shanghai'),
+        '每天 09:00',
+      );
+    });
+
+    test('时区名后缀：相等时加（系统），不等时不加', () {
+      expect(
+        scheduleZoneName('Asia/Shanghai', 'Asia/Shanghai'),
+        'UTC+08:00$scheduleSystemSuffix',
+      );
+      expect(
+        scheduleZoneName('Asia/Tokyo', 'Asia/Shanghai'),
+        'UTC+09:00',
+      );
+    });
+  });
+
   group('下次运行文案', () {
     test('中文绝对戳不写年份且含月日', () {
       const String iso = '2026-09-19T07:51:00Z';
@@ -322,6 +436,187 @@ void main() {
       expect(scheduleDraftIssue(seed.copyWith(title: long)), 'invalidTitle');
     });
 
+    // ---- 审计 round3 #90：坏 start 不得兜底成「立刻执行」----
+    test('一次性档 start 为空：timing 为 null，绝不兜底 after_seconds:0', () {
+      final ScheduleEditorDraft broken = seed.copyWith(start: '');
+      expect(scheduleTimingOf(broken), isNull);
+      expect(scheduleDraftIssue(broken), 'invalidStart');
+    });
+
+    test('一次性档 start 格式损坏：同样是 null + 禁用保存', () {
+      // 注意：Dart 的 DateTime.tryParse 对 '2026-13-45T99:99:99' 这类越界值会**宽松地**
+      // 归一（13 月 -> 次年 1 月），所以只列真正解析不出时刻的写法。越界但能归一的
+      // 输入仍会得到一个时刻，与内核 at.at 的 RFC3339 语义不冲突。
+      // 注意：Dart 的 tryParse 比 RFC3339 宽松（'2026-09-19' 会被当成当天 00:00，
+      // 越界数值也会被归一而不是失败）。这里只列**本页真的会产生**的坏形态：
+      // 清空日期后行上拼接出来的 'YYYY-MM-DDT'（scheduleStartAfterDatePick 的产物），
+      // 以及完全不合法的文本。
+      for (final String bad in <String>[
+        '',
+        'not-a-date',
+        'T09:00:00',
+        '2026-09-19T',
+        '  2026-09-19T09:00:00',
+      ]) {
+        final ScheduleEditorDraft broken = seed.copyWith(start: bad);
+        expect(scheduleTimingOf(broken), isNull, reason: 'start=$bad');
+        expect(scheduleDraftIssue(broken), 'invalidStart', reason: 'start=$bad');
+      }
+    });
+
+    test('合法 start 仍产出 kind=at 的 UTC 时刻', () {
+      final Map<String, Object?>? timing = scheduleTimingOf(seed);
+      expect(timing, isNotNull);
+      expect(timing!['kind'], 'at');
+      expect(DateTime.parse(timing['at']! as String).toUtc(),
+          DateTime.parse('2026-09-19T09:00:00').toUtc());
+    });
+
+    test('timing 不成形时不进 patch（不会写出 timing:null）', () {
+      final ScheduleEditorDraft broken = seed.copyWith(start: '');
+      final Map<String, Object?> patch = scheduleDraftPatch(broken, seed);
+      expect(patch.containsKey('timing'), isFalse);
+    });
+
+    // ---- 审计 round3 #91：按显式 kind 分支，daily 缺 time 不得退化 ----
+    test('daily 缺 time：仍是 daily 形状，不产生一次性 at', () {
+      const ScheduleEditorDraft daily = ScheduleEditorDraft(
+        title: '任务',
+        prompt: '内容',
+        kind: ScheduleTimingKind.daily,
+      );
+      final Map<String, Object?>? timing = scheduleTimingOf(daily);
+      expect(timing, isNull);
+      expect(scheduleDraftIssue(daily), 'invalidTime');
+    });
+
+    test('daily 有 time：产出 daily，且形状不受 start 影响', () {
+      final ScheduleEditorDraft daily = ScheduleEditorDraft(
+        title: '任务',
+        prompt: '内容',
+        kind: ScheduleTimingKind.daily,
+        dailyTime: '09:30',
+        // start 即使是合法时刻，daily 也必须走 daily 分支。
+        start: '2026-09-19T09:00:00',
+      );
+      expect(scheduleTimingOf(daily), <String, Object?>{
+        'kind': 'daily',
+        'time': '09:30',
+      });
+      expect(scheduleDraftIssue(daily), isNull);
+    });
+
+    test('daily 时间校验：非 HH:MM 一律 invalidTime', () {
+      for (final String bad in <String>['', '9:30', '25:00', '09:60', '0930', 'ab:cd']) {
+        final ScheduleEditorDraft d = ScheduleEditorDraft(
+          title: '任务',
+          prompt: '内容',
+          kind: ScheduleTimingKind.daily,
+          dailyTime: bad,
+        );
+        expect(scheduleTimingOf(d), isNull, reason: 'dailyTime=$bad');
+        expect(scheduleDraftIssue(d), 'invalidTime', reason: 'dailyTime=$bad');
+      }
+      expect(scheduleDailyClock('09:30'), '09:30');
+      // 带秒的写法归一成 HH:MM（内核每日规则只吃 HH:MM）。
+      expect(scheduleDailyClock('09:30:15'), '09:30');
+    });
+
+    test('daily 任务的记录缺 time：还原后仍是 daily，不变成一次性', () {
+      final ScheduleEditorDraft draft = scheduleDraftFromRecord(
+        const ScheduleRecordLike(
+          kind: 'daily',
+          title: '每日摘要',
+          prompt: '汇总',
+          scheduledAt: '2026-09-19T01:30:00Z',
+          targetKind: 'new_once',
+          targetSessionId: '',
+        ),
+      );
+      expect(draft.kind, ScheduleTimingKind.daily);
+      expect(draft.dailyTime, isEmpty);
+      // 关键：修复前这里会返回 {'kind':'at', ...}，把每日循环改写成单次任务。
+      expect(scheduleTimingOf(draft), isNull);
+      expect(scheduleDraftIssue(draft), 'invalidTime');
+    });
+
+    test('scheduledAt 解析失败的记录：还原后不可保存（不再兜底成立刻执行）', () {
+      // 报告 #90 的真实入口：scheduleDraftFromRecord 对坏 scheduledAt 产出 start: ''，
+      // 而页面保存按钮只看 scheduleDraftIssue —— 修复前它会放行并写出 after_seconds:0。
+      final ScheduleEditorDraft draft = scheduleDraftFromRecord(
+        const ScheduleRecordLike(
+          kind: 'at',
+          title: '一次性',
+          prompt: '跑一次',
+          scheduledAt: '',
+          targetKind: 'new_once',
+          targetSessionId: '',
+        ),
+      );
+      expect(draft.start, isEmpty);
+      expect(draft.kind, ScheduleTimingKind.once);
+      expect(scheduleTimingOf(draft), isNull);
+      expect(scheduleDraftIssue(draft), 'invalidStart');
+    });
+
+    test('非 daily 记录还原成 once', () {
+      final ScheduleEditorDraft draft = scheduleDraftFromRecord(
+        const ScheduleRecordLike(
+          kind: 'at',
+          title: '一次性',
+          prompt: '跑一次',
+          scheduledAt: '2026-09-19T01:30:00Z',
+          targetKind: 'new_once',
+          targetSessionId: '',
+        ),
+      );
+      expect(draft.kind, ScheduleTimingKind.once);
+      expect(scheduleTimingOf(draft)?['kind'], 'at');
+    });
+
+    test('daily 缺 time 时选时钟仍落在 dailyTime（不写进 start）', () {
+      final ScheduleEditorDraft draft = scheduleAfterTimePick(
+        const ScheduleEditorDraft(
+          title: '任务',
+          prompt: '内容',
+          kind: ScheduleTimingKind.daily,
+        ),
+        '14:20:00',
+      );
+      expect(draft.dailyTime, '14:20');
+      expect(draft.start, isEmpty);
+      expect(draft.kind, ScheduleTimingKind.daily);
+    });
+
+    test('时间行文案按 kind 分支：daily 缺 time 不偷用 start 的时钟', () {
+      expect(
+        scheduleTimeRowText(
+          start: '2026-09-19T09:00:00',
+          dailyTime: '',
+          kind: ScheduleTimingKind.daily,
+        ),
+        '',
+      );
+      expect(
+        scheduleTimeRowText(
+          start: '2026-09-19T09:00:00',
+          dailyTime: '09:30',
+          kind: ScheduleTimingKind.daily,
+        ),
+        '09:30:00',
+      );
+      expect(
+        scheduleTimeRowText(
+          start: '2026-09-19T09:00:00',
+          dailyTime: '',
+        ),
+        '09:00:00',
+      );
+      // daily 不给秒列。
+      expect(scheduleTimeRowShowsSeconds(dailyTime: '', kind: ScheduleTimingKind.daily), isFalse);
+      expect(scheduleTimeRowShowsSeconds(dailyTime: ''), isTrue);
+    });
+
     test('保存按钮的可点条件', () {
       expect(
         scheduleCanSave(
@@ -413,7 +708,11 @@ void main() {
     });
 
     test('选定时间：每日规则只留前 5 位，其余接在日期后面', () {
-      final ScheduleEditorDraft daily = seed.copyWith(dailyTime: '09:00');
+      // 审计 round3 #91：规则形状由显式 kind 决定，不再靠 dailyTime 是否为空。
+      final ScheduleEditorDraft daily = seed.copyWith(
+        dailyTime: '09:00',
+        kind: ScheduleTimingKind.daily,
+      );
       final a = scheduleAfterTimePick(daily, '10:30:00');
       expect(a.dailyTime, '10:30');
       final b = scheduleAfterTimePick(seed, '10:30:00');

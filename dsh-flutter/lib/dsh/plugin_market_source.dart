@@ -19,6 +19,7 @@ library;
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data' show BytesBuilder;
 
 import 'package:flutter/foundation.dart';
 
@@ -195,10 +196,33 @@ Map<String, Object?> _marketVersion(Object? value, String path) {
   final int dash = withoutBuild.indexOf('-');
   final String core = dash < 0 ? withoutBuild : withoutBuild.substring(0, dash);
   final String pre = dash < 0 ? '' : withoutBuild.substring(dash + 1);
+  // **不能用 int.parse**：`_semver` 正则允许任意位数的数字（如
+  // `99999999999999999999.0.0`），`int.parse` 会抛 FormatException 并绕过
+  // `readMarketIndex` 的 `on MarketIndexViolation`，整份索引读取以未处理异常结束。
+  // 这里用 BigInt 解析、按 2^53 上限夹住；缺段按 0 补；解析不了按 0 处理，
+  // 保证 compareSemver 是**全定义**的（只用于排序，不承担校验职责）。
+  final List<int> parsed = <int>[];
+  for (final String s in core.split('.').take(3)) {
+    parsed.add(_safeSemverNumber(s));
+  }
+  while (parsed.length < 3) {
+    parsed.add(0);
+  }
   return (
-    core: core.split('.').map((String s) => int.parse(s)).toList(growable: false),
+    core: parsed,
     pre: pre.isEmpty ? const <String>[] : pre.split('.'),
   );
+}
+
+/// 一段 semver 数字的安全解析：非数字 / 溢出 int 都按 0（排序用，不抛）。
+int _safeSemverNumber(String s) {
+  final String trimmed = s.trim();
+  if (trimmed.isEmpty || !RegExp(r'^\d+$').hasMatch(trimmed)) return 0;
+  final BigInt v = BigInt.parse(trimmed);
+  // BigInt.from 不是 const 构造，这里用局部值比较（每段调用一次，开销可忽略）。
+  final BigInt maxSafe = BigInt.from(9007199254740991);
+  if (v > maxSafe) return 9007199254740991;
+  return v.toInt();
 }
 
 /// 比较两个精确版本：>0 表示 [a] 更高。
@@ -394,23 +418,102 @@ Map<String, Object?> parseMarketIndex(Object? value, String indexUrl) {
 // 网络：索引文档与文件
 // ---------------------------------------------------------------------------
 
+/// 一次市场网络请求的取消令牌。
+///
+/// 取消语义（与 `CancelToken` 在其它 Dart 生态库里的约定一致）：
+///   * [cancel] 立即让 `fetchText` 抛 [MarketCancelled]（内部还会 `close(force:true)`
+///     正在用的 HttpClient，把 socket 直接断掉，不必等对端回包）；
+///   * 取消后再发起的 `fetchText` 也会立刻抛 [MarketCancelled]（不会偷偷继续跑）。
+///
+/// 为什么需要它：控制器 `dispose` 或新搜索替换旧请求时，只「丢弃结果」是不够的 ——
+/// 挂起的 socket 会一直占着连接、并把页面拖在 loading。
+class MarketCancelToken {
+  bool _cancelled = false;
+  final List<void Function()> _hooks = <void Function()>[];
+
+  bool get isCancelled => _cancelled;
+
+  /// 取消：执行全部注销钩子（关闭在途 client）并标记为已取消。可重复调用。
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    final List<void Function()> hooks = List<void Function()>.of(_hooks);
+    _hooks.clear();
+    for (final void Function() hook in hooks) {
+      // 钩子只做 close，不允许因它抛异常影响取消本身。
+      try {
+        hook();
+      } catch (_) {}
+    }
+  }
+
+  /// 登记一个「取消时要执行」的动作（用于关闭在途 socket）；已取消则立刻执行。
+  void onCancel(void Function() hook) {
+    if (_cancelled) {
+      try {
+        hook();
+      } catch (_) {}
+      return;
+    }
+    _hooks.add(hook);
+  }
+
+  /// 请求结束时注销钩子（正常完成后不该再被取消动作影响）。
+  void _detach(void Function() hook) => _hooks.remove(hook);
+
+  /// 已取消时抛异常（在请求的每个 await 前后检查）。
+  void throwIfCancelled() {
+    if (_cancelled) throw const MarketCancelled();
+  }
+}
+
+/// 请求被取消（不是失败）。调用方按「没有结果」处理，不展示给用户。
+class MarketCancelled implements Exception {
+  const MarketCancelled();
+
+  @override
+  String toString() => 'MarketCancelled';
+}
+
 /// 取回一份文本（原版 maxBytes 上限 128MB，index.ts:114）。
-Future<String> fetchText(String url, {int maxBytes = 128 * 1024 * 1024}) async {
-  final HttpClient client = HttpClient();
+Future<String> fetchText(
+  String url, {
+  int maxBytes = 128 * 1024 * 1024,
+  Duration connectionTimeout = const Duration(seconds: 10),
+  Duration readTimeout = const Duration(seconds: 30),
+  MarketCancelToken? cancelToken,
+}) async {
+  final Uri uri = Uri.parse(url);
+  cancelToken?.throwIfCancelled();
+  final HttpClient client = HttpClient()
+    ..connectionTimeout = connectionTimeout;
+  // 取消即强制关闭：socket 立刻断，挂起的 `getUrl`/`close`/流读全部以异常结束，
+  // 不必等 30s 读超时。钩子在 finally 里注销，正常完成时不会误关后续连接。
+  void closeNow() => client.close(force: true);
+  cancelToken?.onCancel(closeNow);
   try {
-    final HttpClientRequest req = await client.getUrl(Uri.parse(url));
+    // 每个可能挂住的 await 都套一个超时：索引服务器不回包时，市场页会永远停在
+    // loading，而页面 dispose 也没有取消通路（这里至少保证 30s 内必然失败）。
+    final HttpClientRequest req = await client.getUrl(uri).timeout(connectionTimeout);
     req.headers.set(HttpHeaders.acceptHeader, 'application/json, text/plain, */*');
-    final HttpClientResponse res = await req.close();
+    final HttpClientResponse res = await req.close().timeout(readTimeout);
+    cancelToken?.throwIfCancelled();
     if (res.statusCode < 200 || res.statusCode >= 300) {
-      throw HttpException('status ${res.statusCode}', uri: Uri.parse(url));
+      throw HttpException('status ${res.statusCode}', uri: uri);
     }
-    final List<int> bytes = <int>[];
-    await for (final List<int> chunk in res) {
-      bytes.addAll(chunk);
-      if (bytes.length > maxBytes) throw HttpException('body over the size limit', uri: Uri.parse(url));
+    // BytesBuilder(copy: false)：逐块搬入，不再对累积数组反复 realloc/copy
+    // （原来的 `List<int>` + `addAll` 在大响应上是 O(n²)）。
+    final BytesBuilder builder = BytesBuilder(copy: false);
+    await for (final List<int> chunk in res.timeout(readTimeout)) {
+      builder.add(chunk);
+      if (builder.length > maxBytes) {
+        throw HttpException('body over the size limit', uri: uri);
+      }
     }
-    return utf8.decode(bytes, allowMalformed: true);
+    cancelToken?.throwIfCancelled();
+    return utf8.decode(builder.takeBytes(), allowMalformed: true);
   } finally {
+    cancelToken?._detach(closeNow);
     client.close(force: true);
   }
 }
@@ -430,10 +533,16 @@ class MarketIndexRead {
 }
 
 /// 读并校验一份索引（index.ts:303-320）。
-Future<MarketIndexRead> readMarketIndex(String url) async {
+Future<MarketIndexRead> readMarketIndex(
+  String url, {
+  MarketCancelToken? cancelToken,
+}) async {
   Object? decoded;
   try {
-    decoded = jsonDecode(await fetchText(url));
+    decoded = jsonDecode(await fetchText(url, cancelToken: cancelToken));
+  } on MarketCancelled {
+    // 取消不是失败：原样上抛，让调用方按「没有结果」处理。
+    rethrow;
   } catch (_) {
     return const MarketIndexRead(failure: MarketSourceProblem.other);
   }
@@ -550,7 +659,10 @@ MarketPage searchMarketIndex(Map<String, Object?> index, String url, MarketPageQ
     });
   }
   final int start = query.offset.clamp(0, filtered.length);
-  final int end = (start + query.limit).clamp(0, filtered.length);
+  // limit 必须先夹到非负：负值时 `start + limit < start`，sublist 会抛 RangeError。
+  // 这是公共函数，调用方传什么都不能炸。
+  final int limit = query.limit < 0 ? 0 : query.limit;
+  final int end = (start + limit).clamp(start, filtered.length);
   final List<Map<String, Object?>> page = filtered.sublist(start, end);
   return MarketPage(
     url: url,
@@ -592,35 +704,63 @@ Future<String?> readMarketEntryDetail({
   required String name,
   required String version,
   String language = 'zh-CN',
+  MarketCancelToken? cancelToken,
 }) async {
   final Uri base = Uri.parse(indexUrl);
   final List<String> languages = detailLanguageChainOf(language);
   for (final String languageId in languages) {
     for (final String fileName in detailLocaleFileNameCandidates(languageId)) {
-      final String docPath;
-      try {
-        docPath = 'detail/$name/$version/locale/$fileName.json';
-        final String text = await fetchText(base.resolve(docPath).toString());
-        final Object? decoded = jsonDecode(text);
-        final Object? meta = decoded is Map ? decoded['meta'] : null;
-        final Object? detail = meta is Map ? meta['detail'] : null;
-        if (detail is String) {
-          return await fetchText(base.resolve('detail/$name/$version/$detail').toString());
-        }
-      } catch (_) {
-        continue;
-      }
-      break;
+      // 每个大小写候选**独立判断**：「该后缀名的 locale 文件存在且给出 detail」才算命中。
+      // 原来的 `break` 写在成功分支之后：只要首个候选拿到了 JSON（哪怕它没有 detail），
+      // 第二个大小写候选（zh-CN vs zh-cn）就永远不试。
+      final String docPath = 'detail/$name/$version/locale/$fileName.json';
+      final String? text =
+          await _tryFetchText(base.resolve(docPath).toString(), cancelToken);
+      if (text == null) continue;
+      final Object? decoded = _tryJsonDecode(text);
+      final Object? meta = decoded is Map ? decoded['meta'] : null;
+      final Object? detail = meta is Map ? meta['detail'] : null;
+      // locale 文件存在但没写 detail：与「文件不存在」同义，继续试下一个候选。
+      if (detail is! String || detail.isEmpty) continue;
+      final String? body = await _tryFetchText(
+        base.resolve('detail/$name/$version/$detail').toString(),
+        cancelToken,
+      );
+      // 文档本身拉取失败 -> 本候选作废，继续找；不能让整次读取以异常结尾。
+      if (body != null) return body;
+      continue;
     }
   }
   for (final String readme in const <String>['README.md', 'readme.md']) {
     try {
-      return await fetchText(base.resolve('detail/$name/$version/$readme').toString());
+      return await fetchText(
+        base.resolve('detail/$name/$version/$readme').toString(),
+        cancelToken: cancelToken,
+      );
     } catch (_) {
       continue;
     }
   }
   return null;
+}
+
+
+/// 取文本；任何失败（网络/状态码/超时/大小）都返回 null，不抛。
+Future<String?> _tryFetchText(String url, [MarketCancelToken? cancelToken]) async {
+  try {
+    return await fetchText(url, cancelToken: cancelToken);
+  } catch (_) {
+    return null;
+  }
+}
+
+/// 解析 JSON；坏 JSON 返回 null。
+Object? _tryJsonDecode(String text) {
+  try {
+    return jsonDecode(text);
+  } catch (_) {
+    return null;
+  }
 }
 
 /// 语言链（同 document.ts:16-22；与 ui/plugin_detail_document.dart 的 detailLanguageChain 等价，

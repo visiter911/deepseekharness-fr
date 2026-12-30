@@ -260,3 +260,67 @@ RUN_TEST(Untar_AlignmentPadMissingRejected) {
   ExpectRejected(tar, dest, "对齐补齐块缺失");
 }
 
+// ---------------------------------------------------------------------------
+// 审计 round2 #73：package.json 的 main / exports 入口不得逃出插件目录。
+//
+// 早先 NormalizeEntryPath 只剥 `./` 与开头 `/`，`"main": "../../../x.js"` 会被原样
+// 保留，随后拼 `plugin_root/` 再 is_regular_file / 读源码编译 —— 插件目录外的任意 .js
+// 都能当入口加载。现在入口过 SafeRelativePath（拒绝绝对路径/盘符/NUL/`..`/反斜杠），
+// 越界一律 kParse。
+namespace {
+
+/// 解析 package.json 文本；返回 Status（失败时 message 可直接断言）。
+dsh::Status ParseEntry(const std::string& text, std::string* entry) {
+  std::string name;
+  std::string version;
+  std::string platform;
+  std::string inject;
+  return dsh::pluginhost::ParsePackageJson(text, &name, &version, entry,
+                                                    &platform, &inject);
+}
+
+}  // namespace
+
+RUN_TEST(PackageJson_MainEscapeRejected) {
+  for (const char* bad : {"../../../DCIM/x.js", "../sibling/x.js", "/abs/x.js",
+                          "C:\\escape\\x.js", "lib/../../x.js", "lib\\x.js"}) {
+    std::string entry;
+    const dsh::Status st = ParseEntry(
+        std::string("{\"name\":\"pkg\",\"version\":\"1.0.0\",\"main\":\"") + bad +
+            "\"}",
+        &entry);
+    EXPECT_TRUE(!st);
+    EXPECT_TRUE(st.code() == dsh::ErrorCode::kParse);
+  }
+}
+
+RUN_TEST(PackageJson_ExportsClientEscapeRejected) {
+  // exports 里的客户端入口同样要过校验：越界时当作「没有客户端入口」。
+  for (const char* bad : {"../../../evil.js", "/tmp/evil.js", "lib/../evil.js"}) {
+    std::string entry;
+    const dsh::Status st = ParseEntry(
+        std::string("{\"name\":\"pkg\",\"version\":\"1.0.0\",\"dsh\":{\"client\":"
+                   "{\"platform\":\"web\"}},\"exports\":{\"./client\":\"") +
+            bad + "\"}}",
+        &entry);
+    // 越界 exports 被丢弃，退回约定入口 lib/client.js（两者都是安全的相对路径）。
+    EXPECT_TRUE(st);
+    EXPECT_EQ(entry, std::string("lib/client.js"));
+  }
+}
+
+RUN_TEST(PackageJson_LegitEntriesStillWork) {
+  // 正常写法必须不受影响：`./`、`/` 前导会被折叠，深层相对路径照旧接受。
+  for (const std::pair<const char*, const char*> c :
+       {std::make_pair("./dist/index.js", "dist/index.js"),
+        std::make_pair("./lib/deep/b.js", "lib/deep/b.js"),
+        std::make_pair("dist///index.js", "dist/index.js")}) {
+    std::string entry;
+    const dsh::Status st = ParseEntry(
+        std::string("{\"name\":\"pkg\",\"version\":\"1.0.0\",\"main\":\"") +
+            c.first + "\"}",
+        &entry);
+    EXPECT_TRUE(st);
+    EXPECT_EQ(entry, std::string(c.second));
+  }
+}

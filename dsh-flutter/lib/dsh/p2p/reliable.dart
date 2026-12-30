@@ -42,6 +42,18 @@ const int _kKindNack = 2;
 /// 底层「发一条 §8 明文帧」的能力（由会话层提供，测试可注入假实现）。
 typedef ReliableFrameSender = void Function(String plain);
 
+/// 最近**已完整交付**的消息记录：重复 DATA 只回 ACK，不再组包/交付。
+///
+/// 为什么需要它：发送方在收到部分 ACK 之前会一直重发未确认分片（见 maxRetries
+/// 的兜底）。若接收端交付后立刻把 `msgId` 从 pending 表里删掉，重传的 DATA 会
+/// 重新建 pending 并**二次交付**（实测：2.5MB 上传时 PC 同一外层 id 的 offset=0
+/// 收到两次，严格 offset 校验直接回 bad-offset）。
+class _Done {
+  _Done(this.total, this.at);
+  final int total;
+  DateTime at;
+}
+
 class _Pending {
   _Pending(this.msgId, this.total);
   final int msgId;
@@ -59,6 +71,11 @@ class ReliableChannel {
     this.mtu = kReliableMtu,
     this.ackTimeout = const Duration(seconds: 2),
     this.maxRetries = 4,
+    this.doneRetention = const Duration(seconds: 30),
+    this.maxDoneIds = 512,
+    this.onFailed,
+    this.maxIncoming = 64,
+    this.incomingTtl = const Duration(seconds: 60),
   });
 
   final ReliableFrameSender send;
@@ -67,8 +84,32 @@ class ReliableChannel {
   final Duration ackTimeout;
   final int maxRetries;
 
+  /// 已交付消息的「回执记忆」时限：期内同 msgId 的重传 DATA 只回 ACK。
+  ///
+  /// 至少要比发送方的重传窗口（maxRetries × ackTimeout）长，否则窗口尾巴上的
+  /// 重传又会被当成新消息。默认 30s ≈ 4 × 2s 的 3.75 倍。
+  final Duration doneRetention;
+
+  /// 记忆表容量上限（防极端情况下无界增长）；超出按时间淘汰最旧的。
+  final int maxDoneIds;
+
+  /// 一条消息超过 [maxRetries] 仍未被完全确认时的回调（#16）。
+  ///
+  /// 参数是 msgId。默认 null = 静默丢弃（旧行为），接线层应接上以便提前报错。
+  final void Function(int msgId)? onFailed;
+
+  /// 接收端同时重组的消息条数上限（#17）。超出时丢弃**最旧**的那条（并发攻击
+  /// 只要换 msgId 狂发就能把表灌满，必须有上限）。
+  final int maxIncoming;
+
+  /// 接收端单条 pending 的存活时限（#17）：超时仍不完整就放弃（不再无限 NACK）。
+  final Duration incomingTtl;
+
   int _nextMsgId = 1;
   final Map<int, _Pending> _incoming = <int, _Pending>{};
+
+  /// 最近已完整交付的 msgId → 记录（有时间限与容量上限，见 doneRetention）。
+  final Map<int, _Done> _done = <int, _Done>{};
   final Map<int, List<List<int>>> _outgoing = <int, List<List<int>>>{};
   final Map<int, DateTime> _outgoingAt = <int, DateTime>{};
   final Map<int, int> _retries = <int, int>{};
@@ -119,18 +160,41 @@ class ReliableChannel {
   Map<String, dynamic> toJson() => <String, dynamic>{
         'nextMsgId': _nextMsgId,
         'pending': _incoming.length,
+        'done': _done.length,
         'unacked': _outgoing.length,
         'delivered': delivered,
         'retransmits': retransmits,
       };
 
+  /// 在 `msgId` 上做一次「原子占用」：已交付记录（含刚过保的记录）里出现它
+  /// 就跳过，避免把一个刚完成、可能还有重传在路上的 id 又分给新消息。
   int _allocMsgId() {
     for (int i = 0; i < 65536; i++) {
       final int id = _nextMsgId;
       _nextMsgId = id >= 0xFFFF ? 1 : id + 1;
-      if (!_outgoing.containsKey(id) && !_incoming.containsKey(id)) return id;
+      if (!_outgoing.containsKey(id) &&
+          !_incoming.containsKey(id) &&
+          !_done.containsKey(id)) {
+        return id;
+      }
     }
     throw StateError('msgId 用尽');
+  }
+
+  /// 记录一条已交付消息（有容量上限：超出按时间淘汰最旧的）。
+  void _rememberDone(int msgId, int total) {
+    _done[msgId] = _Done(total, DateTime.now());
+    while (_done.length > maxDoneIds) {
+      int oldestId = _done.keys.first;
+      DateTime oldestAt = _done[oldestId]!.at;
+      for (final MapEntry<int, _Done> e in _done.entries) {
+        if (e.value.at.isBefore(oldestAt)) {
+          oldestAt = e.value.at;
+          oldestId = e.key;
+        }
+      }
+      _done.remove(oldestId);
+    }
   }
 
   void _emitAll(int msgId, List<List<int>> parts) {
@@ -168,7 +232,14 @@ class ReliableChannel {
       final List<List<int>>? parts = _outgoing[msgId];
       if (parts == null) return;
       if (kind == _kKindAck) {
-        _acked[msgId]?.add(idx);
+        // #15：ACK 的 idx 必须落在 [0, parts.length) —— 否则伪造者只要发
+        // parts.length 个**不同**的越界 idx，`_acked.length >= parts.length`
+        // 就会成立，未送达的消息被当作全确认丢弃（数据静默丢失）。
+        if (idx < parts.length) {
+          _acked[msgId]?.add(idx);
+        } else {
+          return;
+        }
         if ((_acked[msgId]?.length ?? 0) >= parts.length) {
           _outgoing.remove(msgId);
           _outgoingAt.remove(msgId);
@@ -183,6 +254,15 @@ class ReliableChannel {
     }
     if (kind != _kKindData || total == 0 || idx >= total) return;
 
+    // #17：接收端重组必须有界。`total` 是帧里的 2 字节字段（最大 65535），
+    // 合法值也能谎报 —— 只要 msgId/idx 合法就会建表并吃内存。这里要求
+    // 「total 对应的最大字节数」不超过单条消息上限，并限制并发 pending 条数。
+    final int maxPartBytes = mtu > _kHeaderBytes ? mtu - _kHeaderBytes : 0;
+    if (maxPartBytes <= 0) return;
+    // base64 膨胀 4/3：每片载荷 ≤ floor((mtu-8)/4)*3 字节（与发送端口径一致）。
+    final int perPart = (maxPartBytes ~/ 4) * 3;
+    if (total * perPart > kReliableMaxMessageBytes) return;
+
     List<int> payload;
     if (body.isEmpty) {
       payload = const <int>[];
@@ -194,9 +274,33 @@ class ReliableChannel {
       }
     }
 
-    // 收到就回 ACK（分片级确认）。
+    // 收到就回 ACK（分片级确认）。重复 DATA 也回 —— 发送方要靠它清掉 ACK。
     send(_encode(_kKindAck, msgId, idx, total, const <int>[]));
 
+    // 这条消息**已经完整交付过**：只回 ACK，不重建 pending、不二次交付。
+    // （重传的 DATA 在发送方清掉 ACK 之前还会陆续到，交付后立刻删记录就会重复）
+    final _Done? done = _done[msgId];
+    if (done != null) {
+      done.at = DateTime.now();
+      return;
+    }
+
+    final _Pending? existing = _incoming[msgId];
+    if (existing != null && existing.total != total) {
+      // 同一 msgId 上 total 变了 = 伪造或 msgId 回绕冲突：丢弃重建，别让它撑大表。
+      _incoming.remove(msgId);
+    } else if (existing == null && _incoming.length >= maxIncoming) {
+      // 并发 pending 已达上限：淘汰最久没有进展的那条（#17 有界）。
+      int oldestId = _incoming.keys.first;
+      DateTime oldestAt = _incoming[oldestId]!.lastActivity;
+      for (final MapEntry<int, _Pending> e in _incoming.entries) {
+        if (e.value.lastActivity.isBefore(oldestAt)) {
+          oldestAt = e.value.lastActivity;
+          oldestId = e.key;
+        }
+      }
+      _incoming.remove(oldestId);
+    }
     final _Pending pending =
         _incoming.putIfAbsent(msgId, () => _Pending(msgId, total));
     pending.lastActivity = DateTime.now();
@@ -204,6 +308,9 @@ class ReliableChannel {
     pending.parts.putIfAbsent(idx, () => payload);
     if (pending.have == pending.total) {
       _incoming.remove(msgId);
+      // 记下「已完成」：期内同 msgId 的重传只回 ACK（见守护注释与 _Done）。
+      _rememberDone(msgId, pending.total);
+      _ensureTick();
       final List<int> all = <int>[];
       for (int i = 0; i < pending.total; i++) {
         all.addAll(pending.parts[i] ?? const <int>[]);
@@ -227,12 +334,16 @@ class ReliableChannel {
         final int n = (_retries[msgId] ?? 0) + 1;
         final List<List<int>> parts = _outgoing[msgId]!;
         final Set<int> acked = _acked[msgId] ?? <int>{};
-        if (n > maxRetries && acked.isEmpty) {
-          // 一片都没确认：彻底失败，交给上层（RPC 按 reqId 报超时）。
+        // #16：**只要**超过重试上限就放弃 —— 早先是「一片都没确认才放弃」，
+        // 只要有一片被 ACK 过，余下分片就会以 ackTimeout 间隔**无限重发**
+        // （没有总次数/总时长上限，也从不通知上层）。现在整条消息按次数上限
+        // 终止，并通过 onFailed 通知上层（RPC 可以立刻报错而不是等超时）。
+        if (n > maxRetries) {
           _outgoing.remove(msgId);
           _outgoingAt.remove(msgId);
           _retries.remove(msgId);
           _acked.remove(msgId);
+          onFailed?.call(msgId);
           continue;
         }
         _retries[msgId] = n;
@@ -243,8 +354,14 @@ class ReliableChannel {
           send(_encode(_kKindData, msgId, i, parts.length, parts[i]));
         }
       }
-      // 接收端兜底：超时仍缺片就发 NACK。
-      for (final _Pending p in _incoming.values) {
+      // 接收端兜底：超时仍缺片就发 NACK；超过 TTL 仍未收齐则**放弃**（#17：
+      // 否则一条永远缺片的消息会被无限 NACK，且一直占着 pending 表）。
+      for (final int msgId in _incoming.keys.toList()) {
+        final _Pending p = _incoming[msgId]!;
+        if (now.difference(p.lastActivity) >= incomingTtl) {
+          _incoming.remove(msgId);
+          continue;
+        }
         if (now.difference(p.lastActivity) < ackTimeout) continue;
         for (int i = 0; i < p.total; i++) {
           if (!p.parts.containsKey(i)) {
@@ -253,7 +370,12 @@ class ReliableChannel {
         }
         p.lastActivity = now;
       }
-      if (_outgoing.isEmpty && _incoming.isEmpty) {
+      // 已完成记录有时间限：过期就丢，并在记录清空后照常停表。
+      if (_done.isNotEmpty) {
+        _done.removeWhere((int id, _Done d) =>
+            now.difference(d.at) >= doneRetention);
+      }
+      if (_outgoing.isEmpty && _incoming.isEmpty && _done.isEmpty) {
         t.cancel();
         _tick = null;
       }
@@ -266,5 +388,9 @@ class ReliableChannel {
     _tick = null;
     _outgoing.clear();
     _incoming.clear();
+    _done.clear();
   }
+
+  /// 诊断：当前记住的「已交付」msgId 数（测试断言用）。
+  int get doneRecords => _done.length;
 }

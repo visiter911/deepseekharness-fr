@@ -86,6 +86,12 @@ class RunningAnimation {
   /// 起始时刻（引擎内部时钟）。
   final Duration startedAt;
 
+  /// 是否在播完后用 fill-mode 把末帧保持在元素上（forwards / both）。
+  ///
+  /// fill-mode: backwards 保持的是**首帧**，播完后不再介入，所以不算 held。
+  bool get holdsEndFrame =>
+      spec.fillMode == CssFillMode.forwards || spec.fillMode == CssFillMode.both;
+
   /// 是否已经播完（无限循环永远 false）。
   bool finishedAt(Duration now) {
     if (spec.isInfinite) {
@@ -111,7 +117,17 @@ class ElementAnimationState {
   final List<RunningAnimation> animations = <RunningAnimation>[];
 
   /// 该元素是否有未完成的工作（宿主据此决定是否继续 tick）。
+  ///
+  /// 只剩「fill-mode 保住的末帧」时，这份补丁不需要再 tick（元素已经收敛），
+  /// 但它仍留在 [animations] 里、由 [StyleAnimationEngine.update] 继续应用 ——
+  /// 宿主以 [StyleAnimationEngine.isAnimating] 为准，那里把 held 末帧排除在外。
   bool get isAnimating => transitions.isNotEmpty || animations.isNotEmpty;
+
+  /// 是否还有过渡/动画**真的在跑**（held 末帧不算）。引擎的 tick 驱动与
+  /// 收敛时长都以它为准。
+  bool hasLiveWork(Duration now) =>
+      transitions.any((ActiveTransition t) => !t.finishedAt(now)) ||
+      animations.any((RunningAnimation a) => !a.finishedAt(now));
 }
 
 /// 样式动画引擎：所有元素的过渡/关键帧动画都由它统一驱动。
@@ -137,8 +153,9 @@ class StyleAnimationEngine {
   final Map<Object, ElementAnimationState> _states =
       <Object, ElementAnimationState>{};
 
-  /// 引擎是否还有活要干（有未完成的过渡或动画）。
-  bool get isAnimating => _states.values.any((s) => s.isAnimating);
+  /// 引擎是否还有活要干（有未完成的过渡或动画；fill-mode 保住的末帧不算）。
+  bool get isAnimating =>
+      _states.values.any((ElementAnimationState s) => s.hasLiveWork(_now));
 
   /// 还有多久能全部收敛；有无限循环动画时返回 null。
   Duration? get remaining {
@@ -156,6 +173,10 @@ class StyleAnimationEngine {
         }
       }
       for (final RunningAnimation animation in state.animations) {
+        if (animation.finishedAt(_now)) {
+          // 留住的是末帧而不是在跑：不再对收敛时间作贡献。
+          continue;
+        }
         if (animation.spec.isInfinite) {
           return null;
         }
@@ -194,7 +215,12 @@ class StyleAnimationEngine {
   void _prune() {
     for (final ElementAnimationState state in _states.values) {
       state.transitions.removeWhere((t) => t.finishedAt(_now));
-      state.animations.removeWhere((a) => a.finishedAt(_now));
+      // 过渡结束后由目标声明接管；关键帧动画只有 fill-mode: none / backwards
+      // 才在播完后离开列表 —— forwards / both 的末帧要留在 update() 里继续应用
+      // （CSS 语义），否则播完这一帧、下一次 tick 就被摘掉，元素弹回基础样式。
+      state.animations.removeWhere(
+        (RunningAnimation a) => a.finishedAt(_now) && !a.holdsEndFrame,
+      );
     }
   }
 
@@ -237,11 +263,11 @@ class StyleAnimationEngine {
         sample.patch.forEach((String property, String value) {
           rendered[property] = value;
         });
-      } else if (sample.finished &&
-          (animation.spec.fillMode == CssFillMode.forwards ||
-              animation.spec.fillMode == CssFillMode.both)) {
-        // 结束后由 fill-mode 保持末帧：sample 已给出 active=false，
-        // 这里补一次末帧值（stop 在 active 判定之外）。
+      } else if (sample.finished && animation.holdsEndFrame) {
+        // 结束后由 fill-mode（forwards / both）保持末帧：sample 已给出
+        // active=false，这里补一次末帧值（stop 在 active 判定之外）。
+        // 该实例在 _prune 里被保留，所以这条补丁每帧都会重新应用，
+        // 元素不会在播完的下一个 tick 弹回基础样式（审计 #59）。
         final AnimationSample last = sampleAnimation(
           animation: animation.spec,
           keyframes: animation.keyframes,
@@ -311,6 +337,14 @@ class StyleAnimationEngine {
       if (before == entry.value) {
         continue;
       }
+      // 该属性上一段过渡还在跑：这一段的起点取**当前插值**（CSS Transitions
+      // §启动过渡的「当前值」规则），否则从上一段的终点（还没走到）起算，
+      // 画面会先跳一下再走。
+      final ActiveTransition? running = latest[property];
+      final String? origin =
+          running != null && !running.finishedAt(_now)
+              ? running.valueAt(_now) ?? before
+              : before;
       final CssTransition? spec = byProperty[property] ??
           (all == null
               ? null
@@ -325,7 +359,7 @@ class StyleAnimationEngine {
       }
       latest[property] = ActiveTransition(
         property: property,
-        from: before,
+        from: origin,
         to: entry.value,
         spec: spec,
         startedAt: _now,

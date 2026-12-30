@@ -298,13 +298,28 @@ CascadeResult cascadeDeclarations({
   }
 
   // 第一遍：只收集自定义属性，供第二遍解析 var()。
+  //
+  // 审计 #97：自定义属性也要走 !important 的两层语义。旧实现直接按 matched 顺序
+  // 覆盖到一个表里，于是低 specificity 的 `:root { --bg: black !important }` 会被
+  // 后面任意一条 `.card { --bg: white }` 覆盖掉 —— 与普通属性的行为不一致。
+  // 这里同样分 normal / important 两槽，important 胜者最后压上去。
+  final Map<String, String> customNormal = <String, String>{};
+  final Map<String, String> customImportant = <String, String>{};
   for (final MatchedDeclaration entry in matched) {
     entry.declarations.forEach((String name, String value) {
-      if (name.startsWith('--')) {
-        custom[name] = value;
+      if (!name.startsWith('--')) {
+        return;
+      }
+      final bool importantFlag = entry.rule.importantProperties.contains(name);
+      if (importantFlag) {
+        customImportant[name] = value;
+      } else {
+        customNormal[name] = value;
       }
     });
   }
+  custom.addAll(customNormal);
+  custom.addAll(customImportant);
   final Map<String, String> resolvedCustom = _resolveCustomProperties(custom);
 
   // 第二遍：普通属性按层叠顺序展开简写并做变量替换。
@@ -312,42 +327,87 @@ CascadeResult cascadeDeclarations({
   final Map<String, String> important = <String, String>{};
   final Set<String> unsupported = <String>{};
 
-  for (final MatchedDeclaration entry in matched) {
-    final bool isImportantRule = entry.rule.importantProperties.isNotEmpty;
-    entry.declarations.forEach((String name, String rawValue) {
-      if (name.startsWith('--')) {
-        return;
+  // 审计 #99：层序**优先于** specificity（CSS Cascade 5）。
+  //
+  // normal 层：未分层赢过所有分层；分层内层序**大者**（后声明）胜。
+  // important 层：顺序整体反转 —— 层序**小者**（先声明）胜，且分层重要规则赢过
+  //   未分层重要规则。
+  // 本循环按「后者覆盖前者」写入 Map，所以排序方向就是权重方向。
+  final List<MatchedDeclaration> normalOrdered = List<MatchedDeclaration>.of(matched)
+    ..sort((MatchedDeclaration a, MatchedDeclaration b) {
+      if (a.layered != b.layered) {
+        // 未分层排在后面（覆盖分层）。
+        return a.layered ? -1 : 1;
       }
-      final bool importantFlag = isImportantRule && entry.rule.importantProperties.contains(name);
-      final String? resolved = resolveVars(rawValue, resolvedCustom);
-      if (resolved == null) {
-        return;
+      if (a.layered && a.layerRank != b.layerRank) {
+        return a.layerRank.compareTo(b.layerRank);
       }
-      final Map<String, String> expanded = <String, String>{};
-      final bool ok = expandDeclaration(name, resolved, expanded);
-      if (!ok) {
-        if (!_handledProperty(name)) {
-          unsupported.add(name);
-        }
-        // 本层不建模的属性仍然原样留在长属性表里：grid-* / pointer-events /
-        // -webkit-line-clamp 这些值对上层（布局与渲染）有参考价值，
-        // 丢掉反而让调用方无从判断。
-        if (importantFlag) {
-          important[name] = resolved;
-        } else {
-          normal[name] = resolved;
-        }
-        return;
-      }
-      expanded.forEach((String longhand, String value) {
-        if (importantFlag) {
-          important[longhand] = value;
-        } else {
-          normal[longhand] = value;
-        }
-      });
+      final int bySpec = a.specificity.compareTo(b.specificity);
+      if (bySpec != 0) return bySpec;
+      return a.sourceIndex.compareTo(b.sourceIndex);
     });
+  final List<MatchedDeclaration> importantOrdered = List<MatchedDeclaration>.of(matched)
+    ..sort((MatchedDeclaration a, MatchedDeclaration b) {
+      // 分层重要规则赢过未分层重要规则 -> 未分层排在**前面**（先写，后被覆盖）。
+      if (a.layered != b.layered) {
+        return a.layered ? 1 : -1;
+      }
+      if (a.layered && a.layerRank != b.layerRank) {
+        // 反转：层序小者胜 -> 排在后面。
+        return b.layerRank.compareTo(a.layerRank);
+      }
+      final int bySpec = a.specificity.compareTo(b.specificity);
+      if (bySpec != 0) return bySpec;
+      return a.sourceIndex.compareTo(b.sourceIndex);
+    });
+
+  // 审计 #99：normal 与 important 两个层各按自己的层序排好后再写入 ——
+  // 同一个循环里两种都写会让 important 的写入顺序被 normal 的顺序绑架。
+  void applyPass(List<MatchedDeclaration> ordered, bool wantImportant) {
+    for (final MatchedDeclaration entry in ordered) {
+      // 审计 #96/#97：印章直接查该属性名，不再依赖「本规则有任何 important」。
+      final Set<String> ruleImportant = entry.rule.importantProperties;
+      entry.declarations.forEach((String name, String rawValue) {
+        if (name.startsWith('--')) {
+          return;
+        }
+        final bool importantFlag = ruleImportant.contains(name);
+        if (importantFlag != wantImportant) {
+          return;
+        }
+        final String? resolved = resolveVars(rawValue, resolvedCustom);
+        if (resolved == null) {
+          return;
+        }
+        final Map<String, String> expanded = <String, String>{};
+        final bool ok = expandDeclaration(name, resolved, expanded);
+        if (!ok) {
+          if (!_handledProperty(name)) {
+            unsupported.add(name);
+          }
+          // 本层不建模的属性仍然原样留在长属性表里：grid-* / pointer-events /
+          // -webkit-line-clamp 这些值对上层（布局与渲染）有参考价值，
+          // 丢掉反而让调用方无从判断。
+          if (wantImportant) {
+            important[name] = resolved;
+          } else {
+            normal[name] = resolved;
+          }
+          return;
+        }
+        expanded.forEach((String longhand, String value) {
+          if (wantImportant) {
+            important[longhand] = value;
+          } else {
+            normal[longhand] = value;
+          }
+        });
+      });
+    }
   }
+
+  applyPass(normalOrdered, false);
+  applyPass(importantOrdered, true);
 
   final Map<String, String> declarations = <String, String>{};
   declarations.addAll(normal);
@@ -387,10 +447,18 @@ CascadeResult cascadeDeclarations({
 }
 
 bool _ruleActive(CssRule rule, MediaContext media, double? containerWidth, double? containerHeight) {
-  final CssAtRule? atRule = rule.atRule;
-  if (atRule == null) {
-    return true;
+  // 审计 #95：嵌套分组规则要逐层判定 —— 外层 @media 与内层 @supports 必须**都**成立。
+  // 旧实现只看 rule.atRule（最内层），外层条件被静默丢弃。
+  for (final CssAtRule atRule in rule.atRules) {
+    if (!_singleAtRuleActive(atRule, media, containerWidth, containerHeight)) {
+      return false;
+    }
   }
+  return true;
+}
+
+bool _singleAtRuleActive(CssAtRule atRule, MediaContext media, double? containerWidth,
+    double? containerHeight) {
   switch (atRule.name) {
     case 'media':
       return evaluateMedia(atRule.prelude, media);
@@ -475,15 +543,20 @@ String? _resolveVarsWith(
   bool Function(String name) exists,
 ) {
   String rest = value;
-  int guard = 0;
+  // 审计 #98：防死循环不能按「替换次数」计 —— 一条值里合法地并排写 65 个
+  // 不同 var()（`box-shadow: var(--c1) ... var(--c65)`、长 gradient）会被
+  // 旧实现的 `guard > 64` 整条丢弃。真正的循环是**同一个引用被反复展开**
+  // （`--a: var(--a)` 或 `--a: var(--b); --b: var(--a)`），所以这里只检测
+  // 「同一次解析里，某个 var 展开的结果仍然含 var() 且回到同一名字」。
+  //
+  // 深度上限仍然保留一个**宽松**的天花板，防止病态输入把栈撑爆；
+  // 但它只对「展开后仍含 var()」的链式步骤计数，不惩罚并列的兄弟引用。
+  final Set<String> expanding = <String>{};
+  int chainDepth = 0;
   while (true) {
     final int start = _indexOfVar(rest);
     if (start < 0) {
       return rest;
-    }
-    guard++;
-    if (guard > 64) {
-      return null;
     }
     final int openParen = rest.indexOf('(', start);
     int depth = 0;
@@ -508,7 +581,12 @@ String? _resolveVarsWith(
     final String? fallback = parts.length > 1 ? parts.sublist(1).join(',').trim() : null;
     String? replacement;
     if (name.isNotEmpty && exists(name)) {
+      // 同一名字在**这一层**再次被展开 = 循环引用，交给上层判失败。
+      if (!expanding.add(name)) {
+        return null;
+      }
       replacement = lookup(name);
+      expanding.remove(name);
     }
     if (replacement == null) {
       if (fallback == null) {
@@ -519,6 +597,13 @@ String? _resolveVarsWith(
         return null;
       }
       replacement = fallbackResolved;
+    }
+    // 只有「替换进来后还含 var()」才推进链式深度 —— 那才是嵌套展开。
+    if (_indexOfVar(replacement) >= 0) {
+      chainDepth++;
+      if (chainDepth > 64) {
+        return null;
+      }
     }
     rest = rest.substring(0, start) + replacement + rest.substring(close + 1);
   }
@@ -673,12 +758,87 @@ const Set<String> knownShorthands = <String>{
 bool _handledProperty(String name) =>
     knownLonghands.contains(name) || knownShorthands.contains(name);
 
+/// CSS 全局关键字（CSS Cascade 4 §7）：对**任何**属性都合法，包括简写。
+const Set<String> _globalKeywords = <String>{
+  'inherit',
+  'initial',
+  'unset',
+  'revert',
+  'revert-layer',
+};
+
+/// 简写 -> 它覆盖的 longhand 集合（只列本仓库建模过的简写）。
+///
+/// 审计 #109：简写遇到全局关键字时，规范要求**每个 longhand 各自**取该关键字
+/// （`border: inherit` == `border-*-width/style/color: inherit`）。旧实现把
+/// `inherit` 丢进具体展开函数，那些函数认不出它就一个字段都不写，整条声明消失。
+const Map<String, List<String>> _shorthandLonghands = <String, List<String>>{
+  'padding': <String>['padding-top', 'padding-right', 'padding-bottom', 'padding-left'],
+  'margin': <String>['margin-top', 'margin-right', 'margin-bottom', 'margin-left'],
+  'inset': <String>['top', 'right', 'bottom', 'left'],
+  'inset-inline': <String>['left', 'right'],
+  'inset-block': <String>['top', 'bottom'],
+  'padding-inline': <String>['padding-left', 'padding-right'],
+  'padding-block': <String>['padding-top', 'padding-bottom'],
+  'margin-inline': <String>['margin-left', 'margin-right'],
+  'margin-block': <String>['margin-top', 'margin-bottom'],
+  'border-radius': <String>[
+    'border-top-left-radius',
+    'border-top-right-radius',
+    'border-bottom-right-radius',
+    'border-bottom-left-radius',
+  ],
+  'border': <String>[
+    'border-top-width', 'border-right-width', 'border-bottom-width', 'border-left-width',
+    'border-top-style', 'border-right-style', 'border-bottom-style', 'border-left-style',
+    'border-top-color', 'border-right-color', 'border-bottom-color', 'border-left-color',
+  ],
+  'border-inline': <String>[
+    'border-left-width', 'border-right-width',
+    'border-left-style', 'border-right-style',
+    'border-left-color', 'border-right-color',
+  ],
+  'border-block': <String>[
+    'border-top-width', 'border-bottom-width',
+    'border-top-style', 'border-bottom-style',
+    'border-top-color', 'border-bottom-color',
+  ],
+  'background': <String>[
+    'background-color', 'background-image', 'background-repeat',
+    'background-position', 'background-size', 'background-attachment',
+  ],
+  'font': <String>[
+    'font-style', 'font-variant', 'font-weight', 'font-stretch',
+    'font-size', 'line-height', 'font-family',
+  ],
+  'flex': <String>['flex-grow', 'flex-shrink', 'flex-basis'],
+  'gap': <String>['row-gap', 'column-gap'],
+  'overflow': <String>['overflow-x', 'overflow-y'],
+};
+
 /// 把一条声明展开成长属性；写入 [out]。返回 false 表示该属性本层不处理。
 bool expandDeclaration(String name, String value, Map<String, String> out) {
   final String property = name.trim().toLowerCase();
   final String text = value.trim();
   if (text.isEmpty) {
     return false;
+  }
+  // 审计 #109：全局关键字优先处理 —— 长属性直接写值；简写则把关键字铺到每个
+  // longhand 上（规范就是这么定义的），而不是交给各展开函数去「认不出」。
+  if (_globalKeywords.contains(text.toLowerCase())) {
+    final String keyword = text.toLowerCase();
+    if (knownLonghands.contains(property)) {
+      out[property] = keyword;
+      return true;
+    }
+    final List<String>? longhands = _shorthandLonghands[property];
+    if (longhands != null) {
+      for (final String longhand in longhands) {
+        out[longhand] = keyword;
+      }
+      return true;
+    }
+    return _handledProperty(property) ? false : false;
   }
   if (knownLonghands.contains(property)) {
     out[property] = text;
@@ -694,10 +854,10 @@ bool expandDeclaration(String name, String value, Map<String, String> out) {
       _expandFour('', parts, out, const <String>['top', 'right', 'bottom', 'left']);
       return true;
     case 'inset-inline':
-      _expandFour('', parts, out, const <String>['left', 'right']);
+      _expandSymmetricPair('', parts, out, 'left', 'right');
       return true;
     case 'inset-block':
-      _expandFour('', parts, out, const <String>['top', 'bottom']);
+      _expandSymmetricPair('', parts, out, 'top', 'bottom');
       return true;
     case 'border-radius':
       _expandRadius(parts, out);
@@ -736,16 +896,16 @@ bool expandDeclaration(String name, String value, Map<String, String> out) {
       out['overflow-y'] = parts.length > 1 ? parts[1] : parts[0];
       return true;
     case 'padding-inline':
-      _expandFour('padding-', parts, out, const <String>['left', 'right']);
+      _expandSymmetricPair('padding-', parts, out, 'left', 'right');
       return true;
     case 'padding-block':
-      _expandFour('padding-', parts, out, const <String>['top', 'bottom']);
+      _expandSymmetricPair('padding-', parts, out, 'top', 'bottom');
       return true;
     case 'margin-inline':
-      _expandFour('margin-', parts, out, const <String>['left', 'right']);
+      _expandSymmetricPair('margin-', parts, out, 'left', 'right');
       return true;
     case 'margin-block':
-      _expandFour('margin-', parts, out, const <String>['top', 'bottom']);
+      _expandSymmetricPair('margin-', parts, out, 'top', 'bottom');
       return true;
     case 'outline':
       // outline 不参与盒模型，只记宽度/样式/颜色三个长属性。
@@ -764,6 +924,31 @@ bool expandDeclaration(String name, String value, Map<String, String> out) {
     default:
       return false;
   }
+}
+
+/// 二值对称简写（`padding-inline: 10px 20px` 之类）：审计 #105。
+///
+/// 语义是 `start end`（第二个缺省等于第一个），映射到
+/// `(left, right)`（inline 轴）或 `(top, bottom)`（block 轴）。
+///
+/// **不能**复用 [_expandFour]：四方向模板里 `left` 的缺省取的是 `right`，
+/// 而 inline 简写的 `left`(start) 缺省应当取**第一个**值 —— 复用它会把
+/// `10px 20px` 展开成 left=right=20px（`margin-inline: 0 auto` 两个都成 auto，
+/// 水平居中彻底失效），`padding-block: 10px 20px` 更会整个丢掉第二个值。
+void _expandSymmetricPair(
+  String prefix,
+  List<String> parts,
+  Map<String, String> out,
+  String startSide,
+  String endSide,
+) {
+  if (parts.isEmpty) {
+    return;
+  }
+  final String start = parts[0];
+  final String end = parts.length > 1 ? parts[1] : start;
+  out[prefix + startSide] = start;
+  out[prefix + endSide] = end;
 }
 
 void _expandFour(
@@ -793,32 +978,69 @@ void _expandFour(
   }
 }
 
+/// `border-radius` 展开，含斜杠椭圆语法（审计 #107）。
+///
+/// 规范（CSS Backgrounds 3 §border-radius）：`[h1 h2 h3 h4] / [v1 v2 v3 v4]`，
+/// 斜杠两侧各自按「1/2/3/4 值」规则补全，每个角得到 `(h, v)` 两个半径。
+///
+/// 旧实现两处都错：
+///   * `10px/20px`（无空格）把 split 后两段全塞进 horizontal 数组 → 变成了
+///     `tr = 20px` 这种「第二个角」的错位；
+///   * `10px / 20px`（有空格）遇到独立的 '/' 直接 break → 垂直半径整个丢失。
+///
+/// 本仓库的圆角渲染层只消费单值半径，所以这里输出 `h`（水平半径）作为长属性值，
+/// 并在值里保留垂直半径（`h v`）以便将来支持椭圆角时无损。
 void _expandRadius(List<String> parts, Map<String, String> out) {
   if (parts.isEmpty) {
     return;
   }
-  final List<String> horizontal = <String>[];
+  // 先把 `10px/20px` 这种紧贴写法拆成「左段 / 独立斜杠 / 右段」，
+  // 这样后面统一按顶层 '/' 分段（否则两段会被当成两个水平半径）。
+  final List<String> tokens = <String>[];
   for (final String part in parts) {
-    if (part == '/') {
-      break;
+    if (part.contains('/') && part != '/') {
+      final List<String> pieces = part.split('/');
+      for (int i = 0; i < pieces.length; i++) {
+        if (i > 0) tokens.add('/');
+        final String t = pieces[i].trim();
+        if (t.isNotEmpty) tokens.add(t);
+      }
+      continue;
     }
-    if (part.contains('/')) {
-      horizontal.addAll(part.split('/'));
-      break;
-    }
-    horizontal.add(part);
+    tokens.add(part);
   }
-  if (horizontal.isEmpty) {
+
+  final int slashIndex = tokens.indexOf('/');
+  final List<String> hRaw =
+      slashIndex < 0 ? tokens : tokens.sublist(0, slashIndex);
+  final List<String> vRaw =
+      slashIndex < 0 ? const <String>[] : tokens.sublist(slashIndex + 1);
+  if (hRaw.isEmpty) {
     return;
   }
-  final String tl = horizontal[0];
-  final String tr = horizontal.length > 1 ? horizontal[1] : tl;
-  final String br = horizontal.length > 2 ? horizontal[2] : tl;
-  final String bl = horizontal.length > 3 ? horizontal[3] : tr;
-  out['border-top-left-radius'] = tl;
-  out['border-top-right-radius'] = tr;
-  out['border-bottom-right-radius'] = br;
-  out['border-bottom-left-radius'] = bl;
+
+  // 四角补全规则：1 值全同；2 值 (tl+br, tr+bl)；3 值 (tl, tr+bl, br)；4 值各角。
+  List<String> expandFour(List<String> v) {
+    if (v.isEmpty) return const <String>[];
+    final String a = v[0];
+    final String b = v.length > 1 ? v[1] : a;
+    final String c = v.length > 2 ? v[2] : a;
+    final String d = v.length > 3 ? v[3] : b;
+    return <String>[a, b, c, d];
+  }
+
+  final List<String> h = expandFour(hRaw);
+  final List<String> v = expandFour(vRaw);
+  const List<String> corners = <String>[
+    'border-top-left-radius',
+    'border-top-right-radius',
+    'border-bottom-right-radius',
+    'border-bottom-left-radius',
+  ];
+  for (int i = 0; i < 4; i++) {
+    // 无垂直段时是单值圆角；有垂直段时写成 `h v`（保持信息，渲染层可只取 h）。
+    out[corners[i]] = v.isEmpty ? h[i] : '${h[i]} ${v[i]}';
+  }
 }
 
 void _expandBorderSide(String property, List<String> parts, Map<String, String> out) {
@@ -991,9 +1213,22 @@ void _expandFlex(List<String> parts, Map<String, String> out) {
   if (parts.length == 2) {
     final CssNumber? first = tryParseNumber(parts[0]);
     if (first != null && !first.isPercent) {
+      // 审计 #106：两值形式要按**第二项的类型**分派（CSS Flexbox 3 §flex 简写）：
+      //   第二项是无单位数字 -> (grow, shrink)，basis 取 0%；
+      //   第二项是 length/百分比/auto/calc -> (grow, basis)，shrink 取 1。
+      // 旧实现无条件按 (grow, shrink, 0%) 展开，于是 `flex: 1 20px` 得到
+      // `flex-shrink: 20px`、`flex: 0 auto` 得到 `flex-shrink: auto` —— 都是非法值，
+      // 下游 `_numberOrNull` 解析失败后退回默认 shrink，与浏览器不符。
+      final CssNumber? second = tryParseNumber(parts[1]);
+      if (second != null && !second.isPercent) {
+        out['flex-grow'] = parts[0];
+        out['flex-shrink'] = parts[1];
+        out['flex-basis'] = '0%';
+        return;
+      }
       out['flex-grow'] = parts[0];
-      out['flex-shrink'] = parts[1];
-      out['flex-basis'] = '0%';
+      out['flex-shrink'] = '1';
+      out['flex-basis'] = parts[1];
       return;
     }
     out['flex-grow'] = parts[0];
@@ -1028,38 +1263,70 @@ void _expandBackground(List<String> parts, Map<String, String> out) {
 }
 
 void _expandFont(List<String> parts, Map<String, String> out) {
+  // 审计 #108 第 2 点：`16px / 1.5 Arial` 里的 '/' 是**独立 token**，旧实现只在
+  // 同一个 part 内找 '/'，这种写法识别不出，于是 line-height 与 family 全错位。
+  // 先把 size `/` line-height 规范成「size（独立 /）line-height」再解析。
+  final List<String> tokens = <String>[];
+  for (int i = 0; i < parts.length; i++) {
+    final String part = parts[i];
+    final int slash = part.indexOf('/');
+    if (slash > 0 && part.length > 1) {
+      tokens.add(part.substring(0, slash));
+      tokens.add('/');
+      if (slash + 1 < part.length) tokens.add(part.substring(slash + 1));
+      continue;
+    }
+    tokens.add(part);
+  }
+
   String? family;
   int familyStart = -1;
   String? size;
   String? lineHeight;
-  for (int i = 0; i < parts.length; i++) {
-    final String part = parts[i];
-    final int slash = part.indexOf('/');
-    if (slash > 0) {
-      final String sizePart = part.substring(0, slash);
-      if (CssDimension.parse(sizePart) != null) {
-        size = sizePart;
-        lineHeight = part.substring(slash + 1);
-        familyStart = i + 1;
-        break;
-      }
+  for (int i = 0; i < tokens.length; i++) {
+    final String part = tokens[i];
+    if (part == '/') {
+      continue;
     }
     if (CssDimension.parse(part) != null && tryParseNumber(part) == null) {
       size = part;
-      familyStart = i + 1;
+      // 紧随其后的独立 '/' 表示 line-height。
+      int next = i + 1;
+      if (next < tokens.length && tokens[next] == '/') {
+        next++;
+      }
+      if (next > i + 1 && next < tokens.length) {
+        lineHeight = tokens[next];
+        familyStart = next + 1;
+      } else {
+        familyStart = i + 1;
+      }
       break;
     }
   }
   if (size == null) {
     return;
   }
-  if (familyStart >= 0 && familyStart < parts.length) {
-    family = parts.sublist(familyStart).join(' ');
+  if (familyStart >= 0 && familyStart < tokens.length) {
+    family = tokens.sublist(familyStart).join(' ');
   }
-  for (int i = 0; i < parts.length && i < familyStart; i++) {
-    final String part = parts[i];
+  for (int i = 0; i < tokens.length && i < familyStart; i++) {
+    final String part = tokens[i];
     final String lowered = part.toLowerCase();
-    if (lowered == 'normal' || lowered == 'italic' || lowered == 'oblique') {
+    if (lowered == '/') {
+      continue;
+    }
+    if (lowered == 'italic' || lowered == 'oblique') {
+      // 审计 #108 第 1 点：旧实现把 italic/oblique 与 normal 一起 `continue` 丢掉，
+      // 于是 `font: italic 14px Arial` 的斜体样式完全丢失。
+      out['font-style'] = lowered;
+      continue;
+    }
+    if (lowered.startsWith('oblique ')) {
+      out['font-style'] = lowered;
+      continue;
+    }
+    if (lowered == 'normal') {
       continue;
     }
     if (lowered == 'bold' || lowered == 'bolder' || lowered == 'lighter') {
@@ -1071,10 +1338,13 @@ void _expandFont(List<String> parts, Map<String, String> out) {
       out['font-weight'] = part;
     }
   }
+  // 审计 #108 第 3 点：font 简写会把未指定的子属性重置为 initial（不是「保持旧值」）。
+  // `font: 12px Arial` 之前层叠过的 `font-weight: bold` 必须回到 normal，
+  // 行高回到 normal —— 旧实现不写这些键，旧值就残留下来。
+  out.putIfAbsent('font-style', () => 'normal');
+  out.putIfAbsent('font-weight', () => 'normal');
+  out['line-height'] = lineHeight ?? 'normal';
   out['font-size'] = size;
-  if (lineHeight != null) {
-    out['line-height'] = lineHeight;
-  }
   if (family != null && family.isNotEmpty) {
     out['font-family'] = family;
   }

@@ -159,7 +159,9 @@ class StepsEasing extends CssEasing {
     final double clamped = t.clamp(0.0, 1.0);
     switch (jump) {
       case StepsJump.start:
-        return (clamped * count).ceil() / count;
+        // jump-start：t=0 时立刻跳到第一档 1/n（不是 0）。与 CSS 的
+        // 「current step = floor(t*n) + 1，钳到 n」同一口径。
+        return ((clamped * count).floor() + 1).clamp(1, count) / count;
       case StepsJump.end:
         return (clamped * count).floor() / count;
       case StepsJump.none:

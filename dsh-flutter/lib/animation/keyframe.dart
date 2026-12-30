@@ -110,11 +110,14 @@ class KeyframeTrack {
       return stops.last.$2;
     }
     for (int i = 1; i < stops.length; i++) {
-      final (double offset, String value, String? timing) = stops[i];
+      final (double offset, String value, String? _) = stops[i];
       if (progress > offset) {
         continue;
       }
-      final (double previousOffset, String previousValue, String? _) = stops[i - 1];
+      // 帧级 animation-timing-function 作用于「从该帧到下一帧」，所以这一段的
+      // 缓动取**起始帧**（stops[i-1]）上的声明，而不是结束帧的。
+      final (double previousOffset, String previousValue, String? timing) =
+          stops[i - 1];
       final double span = offset - previousOffset;
       if (span <= 0) {
         return value;

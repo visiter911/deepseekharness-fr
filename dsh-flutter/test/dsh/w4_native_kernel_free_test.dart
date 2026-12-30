@@ -58,18 +58,58 @@ void main() {
       expect(calls, 0);
     });
 
-    test('失败路径：take 放掉字符串后，release 不会再放第二次', () {
+    test('失败路径：takeErrOut 之后再 releaseErrOut 不会再放第二次（#1 双重 free）', () {
       final Pointer<Pointer<Utf8>> cell = calloc<Pointer<Utf8>>();
       final Pointer<Utf8> err = 'only once'.toNativeUtf8();
       cell.value = err;
       final List<Pointer<Utf8>> seen = <Pointer<Utf8>>[];
       void free(Pointer<Utf8> s) => seen.add(s);
-      // 模拟 failure 分支：立即取值并释放。
-      expect(takeNativeString(err, free), 'only once');
-      cell.value = nullptr;
+      // 真实调用点就是这样：take 自己把 *cell 置空，调用方不需要（也不会）手工清空。
+      expect(takeErrOut(cell, free), 'only once');
+      expect(cell.value, nullptr, reason: 'take 之后 *cell 必须已被清空');
       releaseErrOut(cell, free);
       expect(seen, hasLength(1), reason: '同一个指针只能放一次');
       expect(seen.single, err);
+      malloc.free(err);
+    });
+  });
+
+  group('takeErrOut（取走即清空，杜绝双重 free）', () {
+    test('取走错误串后 *cell 立刻是 nullptr', () {
+      final Pointer<Pointer<Utf8>> cell = calloc<Pointer<Utf8>>();
+      final Pointer<Utf8> err = 'boom'.toNativeUtf8();
+      cell.value = err;
+      expect(takeErrOut(cell, (Pointer<Utf8> _) {}), 'boom');
+      expect(cell.value, nullptr);
+      malloc.free(err);
+      calloc.free(cell);
+    });
+
+    test('C 侧没写错误（*cell 为空）时返回 null 且不调释放器', () {
+      final Pointer<Pointer<Utf8>> cell = calloc<Pointer<Utf8>>();
+      var calls = 0;
+      expect(takeErrOut(cell, (Pointer<Utf8> _) => calls++), isNull);
+      expect(calls, 0);
+      calloc.free(cell);
+    });
+
+    test('容器的指针本身为 nullptr 时返回 null（防御）', () {
+      var calls = 0;
+      expect(takeErrOut(nullptr, (Pointer<Utf8> _) => calls++), isNull);
+      expect(calls, 0);
+    });
+
+    test('释放器抛异常时 *cell 仍已清空（异常不会导致后续二次 free）', () {
+      final Pointer<Pointer<Utf8>> cell = calloc<Pointer<Utf8>>();
+      final Pointer<Utf8> err = 'x'.toNativeUtf8();
+      cell.value = err;
+      expect(
+        () => takeErrOut(cell, (Pointer<Utf8> _) => throw StateError('free boom')),
+        throwsStateError,
+      );
+      expect(cell.value, nullptr);
+      releaseErrOut(cell, (Pointer<Utf8> _) {});
+
       malloc.free(err);
     });
   });

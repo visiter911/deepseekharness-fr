@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:dsh_flutter/dsh/client.dart';
@@ -110,6 +111,54 @@ Map<String, dynamic> renderResponse(String pluginId) => <String, dynamic>{
       'hookOverflow': false,
     };
 
+
+/// 可挂起 `plugin/slots` 的假客户端：用来验证换 slot 期间旧响应/旧状态不会串台。
+class GatedClient extends FakeClient {
+  final Map<String, Completer<Map<String, dynamic>>> gates =
+      <String, Completer<Map<String, dynamic>>>{};
+
+  @override
+  Future<Map<String, dynamic>> rpc(
+    String endpoint,
+    Map<String, dynamic> args,
+  ) {
+    final Completer<Map<String, dynamic>>? gate = gates[endpoint];
+    if (gate != null) {
+      calls.add((endpoint, args));
+      return gate.future;
+    }
+    return super.rpc(endpoint, args);
+  }
+}
+
+Map<String, dynamic> _slotCatalog(String slotName, String entryId) =>
+    <String, dynamic>{
+      'plugins': <Object?>[
+        <String, dynamic>{
+          'id': 'ui-goal',
+          'slots': <Object?>[
+            <String, dynamic>{
+              'name': slotName,
+              'id': entryId,
+              'order': 10,
+              'hasComponent': true,
+            },
+          ],
+          'stylesheets': <Object?>[],
+        },
+      ],
+    };
+
+Widget _slotHost(String slotName, DshClient client) => MaterialApp(
+      home: Scaffold(
+        body: PluginSlotHost(
+          slotName: slotName,
+          client: client,
+          context: const <String, dynamic>{'sessionId': 'sid-1'},
+          fallback: const Text('fallback 占位'),
+        ),
+      ),
+    );
 void main() {
   // 资源内容预先同步读进内存：testWidgets 跑在 FakeAsync 里，真的
   // File.readAsString（真 IO）永远等不到回调，pump 再多帧也拿不到清单。
@@ -421,4 +470,115 @@ void main() {
     expect(find.textContaining('插件样式未完全生效'), findsOneWidget);
     expect(find.textContaining('stylesheets 为空'), findsOneWidget);
   });
+
+  testWidgets('换 slotName：旧 entries 立即清掉（新结果回来之前不渲染旧内容）',
+      (WidgetTester tester) async {
+    final GatedClient client = GatedClient();
+    client.scripts['plugin/render'] = <Map<String, dynamic>>[
+      renderResponse('ui-goal'),
+      renderResponse('ui-goal'),
+    ];
+    client.scripts['plugin/slots'] = <Map<String, dynamic>>[
+      _slotCatalog('slot.a', 'goal-a'),
+    ];
+
+    await tester.pumpWidget(_slotHost('slot.a', client));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byType(PluginHostView), findsOneWidget);
+
+    // 换到 slot.b：让它的 plugin/slots 挂起（新结果暂时回不来）。
+    final Completer<Map<String, dynamic>> gate =
+        Completer<Map<String, dynamic>>();
+    client.gates['plugin/slots'] = gate;
+    await tester.pumpWidget(_slotHost('slot.b', client));
+    await tester.pump();
+    // 旧 slot 的 entries 不能继续画：先落 fallback，而不是还显示 slot.a 的插件。
+    expect(find.byType(PluginHostView), findsNothing);
+    expect(find.text('fallback 占位'), findsOneWidget);
+
+    gate.complete(_slotCatalog('slot.b', 'goal-b'));
+    for (int k = 0; k < 8; k++) {
+      await tester.pump();
+    }
+    expect(find.byType(PluginHostView), findsOneWidget);
+  });
+
+  testWidgets('换 slotName：旧的在途响应回来被 generation 丢弃', (WidgetTester tester) async {
+    final GatedClient client = GatedClient();
+    client.scripts['plugin/render'] = <Map<String, dynamic>>[
+      renderResponse('ui-goal'),
+    ];
+    final Completer<Map<String, dynamic>> first =
+        Completer<Map<String, dynamic>>();
+    client.gates['plugin/slots'] = first;
+
+    await tester.pumpWidget(_slotHost('slot.a', client));
+    await tester.pump();
+    expect(
+      client.calls.where(((String, Map<String, dynamic>) c) => c.$1 == 'plugin/slots').length,
+      1,
+    );
+
+    // 第一发还没回来就换成 slot.b（第二发另给一个挂起 gate）。
+    final Completer<Map<String, dynamic>> second =
+        Completer<Map<String, dynamic>>();
+    client.gates['plugin/slots'] = second;
+    await tester.pumpWidget(_slotHost('slot.b', client));
+    await tester.pump();
+    expect(
+      client.calls.where(((String, Map<String, dynamic>) c) => c.$1 == 'plugin/slots').length,
+      2,
+    );
+
+    // 旧 slot.a 的响应现在才回来：代数已变，必须丢弃，不能落到 slot.b 上。
+    first.complete(_slotCatalog('slot.a', 'goal-a'));
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+    expect(find.byType(PluginHostView), findsNothing,
+        reason: '旧 slot 的在途响应不能落到新 slot 上');
+    expect(find.text('fallback 占位'), findsOneWidget);
+
+    second.complete(_slotCatalog('slot.b', 'goal-b'));
+    for (int k = 0; k < 8; k++) {
+      await tester.pump();
+    }
+    expect(find.byType(PluginHostView), findsOneWidget);
+  });
+
+  testWidgets('换 slotName：空清单重试计数重置（新 slot 从 1s 重新退避）',
+      (WidgetTester tester) async {
+    final FakeClient client = FakeClient();
+    client.scripts['plugin/slots'] = <Map<String, dynamic>>[
+      <String, dynamic>{'plugins': <Object?>[]},
+      <String, dynamic>{'plugins': <Object?>[]},
+      <String, dynamic>{'plugins': <Object?>[]},
+    ];
+
+    await tester.pumpWidget(_slotHost('slot.a', client));
+    await tester.pump();
+    await tester.pump();
+    expect(
+      client.calls.where(((String, Map<String, dynamic>) c) => c.$1 == 'plugin/slots').length,
+      1,
+    );
+    // slot.a 的空清单已排了 1s 的重试定时器；趁它没响就换 slot。
+    await tester.pumpWidget(_slotHost('slot.b', client));
+    await tester.pump();
+    await tester.pump();
+    expect(
+      client.calls.where(((String, Map<String, dynamic>) c) => c.$1 == 'plugin/slots').length,
+      2,
+    );
+    // 计数若没重置，这次重试是第 2 次（2s）；重置后是第 1 次（1s）。
+    await tester.pump(const Duration(milliseconds: 1100));
+    await tester.pump();
+    expect(
+      client.calls.where(((String, Map<String, dynamic>) c) => c.$1 == 'plugin/slots').length,
+      3,
+      reason: '新 slot 的重试预算应从头算（1s 后重试）',
+    );
+  });
+
 }

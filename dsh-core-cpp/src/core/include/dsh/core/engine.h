@@ -28,6 +28,7 @@
 #include "dsh/autoresume/storage.h"
 // BuildCompactionDeps 的签名用到 dsh::CompactSpec / dsh::CompactionDeps。
 #include "dsh/session/compaction.h"
+#include "dsh/auxiliary/auxiliary_title.h"
 #include "dsh/core/json.h"
 #include "dsh/core/status.h"
 #include "dsh/plugins/inventory.h"
@@ -307,6 +308,57 @@ class Engine final {
   /// @returns true = 这次真的写了日志（剪枝或摘要），调用方据此重建 history_。
   bool AutoCompactAtStepBoundary(SessionRuntime* session);
 
+  /// 子代理继承创建者环境 id（0.4 environment/change）：
+  /// 会话头 origin=subagent 时，沿 parentSession 逐级向上，取创建者日志里**最后一条**
+  /// `environment/change` 的 id。找不到（或不是子代理）返回空串 = 不写、不报错。
+  std::string InheritedEnvironmentId(SessionRuntime* session);
+
+  // ---- 0.4 会话标题 LLM 提供方（原版 session-title-first-prompt-llm）----
+  //
+  // 触发条件（上游 sessionTitle 服务 + first-prompt 提供方）：
+  //   * 全新会话、非 fork、无父会话、非 subagent；
+  //   * **恰有一条**合格的人类 user 消息（source.kind=='user' 且规范化后非空）；
+  //   * 已有 fallback 标题**不阻止**被 LLM 标题替换（上游是后写覆盖）。
+  // 行为：在后台线程跑一次，**不阻塞**主 agent；较新的请求取代旧的工作；
+  // 失败只警告、保留 fallback、不重试（本内核没有 refresh 机制，见汇报）。
+  void MaybeGenerateSessionTitle(SessionRuntime* session);
+
+  /// 该会话是否已经在做标题生成（诊断/测试用）。
+  bool TitleRequestInFlight(const std::string& session_id);
+
+  /// 标题请求的启发式：设置层没配 models/providers 时的目录兜底。
+  /// 返回空串 = 不认这个模型（上游 llm.isModelInCatalog 失败）。
+  std::string TitleCatalogProvider(const std::string& model) const;
+
+  /// 一次标题生成用的路由与推理等级（设置解析结果）。
+  struct TitleRoute {
+    std::string provider;
+    std::string model;
+    std::string base_url;
+    std::string api_key;
+    std::string protocol;
+    std::string thinking_format;
+    std::string idle_provider;
+    std::string effort;
+    std::int64_t context_window = 0;
+  };
+  /// 解析本次标题请求的路由（失败时 Status 的 code 描述原因）。
+  Status ResolveTitleRoute(const std::string& primary_provider,
+                             const std::string& primary_model, TitleRoute* out) const;
+  /// gateway 目录：provider 存在且列出了该 model。
+  bool TitleModelInCatalog(const std::string& provider, const std::string& model) const;
+
+  // ---- 0.4 image_search：两种「内核侧」图片输入解析 ----
+  /// 取该会话**最近一条 user/message** 里的**最后一张** image 附件，读回字节并转 base64。
+  /// @param base64_out 成功时写入纯 base64（无 data: 前缀）。
+  /// @param error 失败时写入人读原因（无图 / 读不到 / 校验不过 / 超 32 MiB）。
+  Status LatestUserImageBase64(const std::string& session_id, std::string* base64_out,
+                               std::string* error);
+  /// 读本地绝对路径图片文件并转 base64（<= 32 MiB）。
+  /// @param error 失败时写入人读原因（非绝对路径 / 不存在 / 过大 / 读取失败）。
+  Status ReadLocalImageBase64(const std::string& path, std::string* base64_out,
+                              std::string* error);
+
   /// 构造压缩事务的依赖注入（读日志 / append / summarize / 取消位 / 预算）。
   ///
   /// 手动端点 `session/compact` 与自动路径**共用这一份**：两条路径的语义相同，
@@ -337,7 +389,23 @@ class Engine final {
                            const std::string& stream_id, const Json& args);
 
   /// 追加一条持久事件：写盘 + 折叠 + 广播给 followers。
+  ///
+  /// **锁契约（重要）**：本函数**不取 `mu_`**，前提是**调用方已持 `mu_`**。
+  /// 全部 20+ 个调用点（`session_ops` 的 archive/title、`endpoints.cc:999` 的
+  /// 标题、`engine.cc` 的 loop emit / schedule / session 事件、`team`/`agent_ops`
+  /// 的宏）都在 `mu_` 临界区内调用它，语义是「持锁者把一批变更一次性折进日志」。
+  ///
+  /// [AppendEventLocked] 是同一实现的**自解释别名**：与 L2 的
+  /// [InboxSpliceLocked] 配对使用，从名字上就能看出「调用方已持锁」，
+  /// 避免有人误以为它内部会自己加锁而再包一层 `lock_guard(mu_)`（那会自死锁，
+  /// 因为 `mu_` 是非递归 `std::mutex`）。
   void AppendEvent(SessionRuntime* session, SessionEvent event);
+
+  /// 与 `AppendEvent` **同一实现**（别名），仅用于在调用点显式表达「已持锁」。
+  /// 内部会断言式地复用 `AppendEvent`（不新增加锁逻辑）。
+  void AppendEventLocked(SessionRuntime* session, SessionEvent event) {
+    AppendEvent(session, std::move(event));
+  }
 
   // ---- 会话自动续跑（rc2 session-auto-resume 的内核等价物）----
   //
@@ -428,6 +496,8 @@ class Engine final {
   /// 向所有 workspace/follow 订阅者投递一个 upsert。
   /// 新建工作区后必须推，否则客户端清单不会更新（只有 baseline 是全量）。
   void BroadcastWorkspaceUpsert(const WorkspaceView* workspace);
+  /// 0.4：把任意 workspace/follow 增量（value 已是 {type,...}）发给所有 workspace 流。
+  void BroadcastWorkspaceValue(Json value);
 
   // ---- 会话 ----
   SessionRuntime* FindSession(const std::string& session_id);
@@ -457,6 +527,9 @@ class Engine final {
 
   /// 跑一轮对话（在后台线程上）。
   void RunPrompt(SessionRuntime* session, const std::string& text);
+  /// 0.4 rc.1 inbox driver 线程：调用方必须已用 SessionRunGate::TryAcquireExclusive 占住
+  /// 该会话的闸（本函数开的线程退出时 Release）。线程内循环消费 inbox 直到没有待发消息。
+  void SpawnInboxDriver(SessionRuntime* session);
 
   // ---- 端点 handler（签名受 wire::Router 约束：自由函数 + void*） ----
   static Status SessionList(const Json& args, Json* value, void* user);
@@ -464,6 +537,45 @@ class Engine final {
   static Status SessionMessages(const Json& args, Json* value, void* user);
   static Status SessionPrompt(const Json& args, Json* value, void* user);
   static Status SessionCancel(const Json& args, Json* value, void* user);
+
+  // ---- 0.4 rc.1 inbox（agent/inbox/spliced）：next-turn / next-step 两队列 ----
+  /// 在会话 inbox 的一个队列上落盘一次 agent/inbox/spliced（原版 ReactLoopInbox.mutate 的落盘半边）。
+  /// @param target "next-turn" | "next-step"。
+  /// @param start  <0 = 追加到末尾（append）；否则按原版 splice 归一化（越界夹取）。
+  /// @param delete_count 要移除的条数（0 = 纯插入）。
+  /// @param discard_removed true = outcome:'canceled'（公开 splice/remove/replace）；false = claim。
+  /// @param removed 输出被移除的消息（可空）。
+  /// @returns 落盘事件 seq；0 = 会话不存在或参数非法。
+  std::int64_t InboxSplice(const std::string& session_id, const std::string& target,
+                           std::int64_t start, std::int64_t delete_count,
+                           const std::vector<Json>& inserted, bool discard_removed,
+                           std::vector<Json>* removed = nullptr);
+
+  /// **调用方已持 `mu_`** 时用的 InboxSplice（L2 的原子临界区基础）。
+  ///
+  /// 为什么要有它：`session/updateQueue` 的「按 itemId 定位」与「按定位结果 splice」
+  /// 必须在同一把锁里完成，否则中间会被 driver 的 `InboxClaim` 或并发的队列请求
+  /// 把条目移走 —— 保存下来的 index 失效，可能删/改到**另一条消息**，或让 remove
+  /// 在长度变短时被夹成 0 条而静默「成功」。
+  ///
+  /// 前置条件：调用方已持 `mu_`（本函数不自取锁，也不做 FindSession 之外的校验）。
+  /// 与 [AppendEvent] 的约定一致（它也假定调用方持锁）。
+  /// @returns 落盘事件 seq；0 = 会话不存在或参数非法。
+  std::int64_t InboxSpliceLocked(SessionRuntime* session, const std::string& target,
+                                 std::int64_t start, std::int64_t delete_count,
+                                 const std::vector<Json>& inserted, bool discard_removed,
+                                 std::vector<Json>* removed = nullptr);
+  /// 领取本 step 的消息（原版 ReactLoopInbox.claim）：next-step 全部 + (turn_start 时) next-turn 第一条；
+  /// 落盘无 outcome 的 splice（removed 进 claim.pending），返回被领走的消息（next-step → next-turn 顺序）。
+  std::vector<Json> InboxClaim(const std::string& session_id, bool turn_start);
+  bool InboxHasPending(const std::string& session_id);
+  bool InboxHasNextStep(const std::string& session_id);
+  /// inbox 的 wire 视图（{next-turn, next-step}）；会话不存在返回空对象。
+  Json InboxWire(const std::string& session_id);
+  /// session/updateQueue（原版 commands.ts:481-545）：edit / remove / steer。
+  static Status SessionUpdateQueue(const Json& args, Json* value, void* user);
+  /// session/resumeQueue（原版 commands.ts:553-563）：唤醒空闲 driver 消费已有队列。
+  static Status SessionResumeQueue(const Json& args, Json* value, void* user);
   /// 手动压缩一个空闲会话（原版 ctx.compaction.compactNow，task-101 S2）。
   ///
   /// args 扁平 {sessionId, sourceCommandId?}：
@@ -492,6 +604,77 @@ class Engine final {
   static Status SessionSetReasoning(const Json& args, Json* value, void* user);
   static Status WorkspaceCreate(const Json& args, Json* value, void* user);
   static Status WorkspaceList(const Json& args, Json* value, void* user);
+  /// 0.4 workspace/follow（**流式**端点，走 HandleStreamOpen）：
+  ///   * 首帧 baseline = {items:[WorkspaceView(含 defaultEnvironmentId)], environments:[EnvironmentView]}；
+  ///   * 增量 `upsert`（新建/改名）、`environment`（updateEnvironment 后）、
+  ///     `remove`（workspace/delete 后，带 workspaceId）、
+  ///     `environmentRemoved`（紧随 `remove`，带 environmentId）。
+  /// 客户端按 defaultEnvironmentId 关联 environments；先主体后附属的顺序与 upsert 通路一致。
+  static Status WorkspaceFollow(const Json& args, Json* value, void* user);
+  /// 0.4 workspace/edit：改名（标题允许与其它工作区同名）。
+  static Status WorkspaceEdit(const Json& args, Json* value, void* user);
+  /// 0.4 workspace/updateEnvironment：替换某环境的资源（{kind:'dir',path} 有序非空）。
+  static Status WorkspaceUpdateEnvironment(const Json& args, Json* value, void* user);
+  /// 0.4 workspace/delete：只删工作区注册与其环境（**不删目录、不删会话**），
+  /// 返回 {deleted:true}；未知 id -> workspace/not-found（kWorkspaceNotFound）。
+  /// 成功后落盘 workspaces.json，并向 workspace/follow 推 remove + environmentRemoved。
+  static Status WorkspaceDelete(const Json& args, Json* value, void* user);
+
+  /// 0.4 workspace/checkResources：报告哪些资源在当前 Host 上不可用。
+  static Status WorkspaceCheckResources(const Json& args, Json* value, void* user);
+
+  // ---- 0.4 rc.1：注册表级置顶 / 归档（原版 workspace-controller/src/index.ts:230-243）----
+  // 端点名与参数逐字照上游：@Remote('pinSession') / @Remote('unpinSession')，
+  // 请求体 {sessionId}，返回 {pinnedSessionIds}（完整集合，最近的在前）。
+
+  /// workspace/pinSession：把一个**已知且未归档**的会话加入置顶集合。
+  /// 会话不存在 -> session/not-found（原版 commands.ts:284-286）；
+  /// 已归档 -> gateway/bad-request（原版 :287-289）。
+  static Status WorkspacePinSession(const Json& args, Json* value, void* user);
+
+  /// workspace/unpinSession：从置顶集合移除，幂等（不在集合里也算成功）。
+  static Status WorkspaceUnpinSession(const Json& args, Json* value, void* user);
+
+  /// workspace/archiveSession：加入归档集合并**同时**清掉置顶；
+  /// 已归档时幂等成功。会话存在性由端点校验（本内核没有 activity 瀑布，
+  /// 因此不做原版 stopActivity / session-active 那一支，见端点注释）。
+  static Status WorkspaceArchiveSession(const Json& args, Json* value, void* user);
+
+  /// workspace/unarchiveSession：移出归档集合，不恢复置顶。
+  static Status WorkspaceUnarchiveSession(const Json& args, Json* value, void* user);
+
+  /// 会话是否存在（活跃运行期缓存**或**会话持久化里）。置顶/归档的存在性探测。
+  ///
+  /// 锁序纪律与 `SessionOriginUnlisted` 一致：热路径在函数内部持 `mu_`，冷路径
+  /// **释放锁之后**才 `ReadHeader` 读盘（读盘进 SessionStore 自己的锁，两把锁绝不嵌套）。
+  /// 因此调用方**不得**持 `mu_` 调用它。
+  bool SessionExistsForRegistry(const std::string& session_id);
+
+  /// 把会话的归档事件同步到**注册表级**归档集合（原版 archiveSession 的同一件写入）。
+  ///
+  /// `session/archive` 与 `session/unarchive`（Flutter 走的路）写的是会话事件流；
+  /// `workspace/follow` 的 baseline 与 `pinned`/`archived` 增量读的是 WorkspaceStore 的
+  /// 集合。只写事件流会让 baseline 的归档集合恒空，且置顶过的会话被归档后仍留在 pinned。
+  ///
+  /// @param archived true=归档（同一次写入里清掉置顶），false=取消归档（不恢复置顶）。
+  /// @note 调用方**不得**持 `mu_`：本函数会进 `WorkspaceStore::mutex_` 并落盘。
+  ///   成功时已向 workspace/follow 推 `archived` / `pinned` 增量。
+  Status SyncWorkspaceArchiveRegistry(const std::string& session_id, bool archived);
+
+  /// 把工作区注册表落盘到 `<home>/workspaces.json` —— 端点层唯一的落盘入口。
+  ///
+  /// 为什么是**成员方法**而不是 `endpoints.cc` 里的自由函数：它要读 `workspaces_` 与
+  /// `config_.home_dir`，两者都是 Engine 的私有成员，自由函数无权访问（Android/arm64
+  /// 的 clang 上这是硬错误，见 `apk_build_l1l11.log`）。做成成员方法后私有访问天然合法，
+  /// 且成员函数在类内声明，**不受「定义前后」的可见性影响** —— 早先那份自由函数定义在
+  /// 三个调用点之后，MSVC 恰好容忍、clang 直接报 use of undeclared identifier。
+  ///
+  /// 所有 workspace 写端点（edit / updateEnvironment / delete / pin / unpin / archive /
+  /// unarchive）都必须调用它并**检查返回值**：落盘失败要让调用方回滚并如实报错，
+  /// 不允许静默吞掉（审计 L6）。
+  /// @returns SaveTo 的错误（kIo）；调用方不得忽略。
+  Status SaveWorkspaces();
+
   static Status DirectoryList(const Json& args, Json* value, void* user);
   static Status EventsResult(const Json& args, Json* value, void* user);
   static Status PluginSetEnabled(const Json& args, Json* value, void* user);
@@ -544,6 +727,25 @@ class Engine final {
   std::mutex mu_;  ///< 保护下面全部容器
   std::map<std::string, std::unique_ptr<SessionRuntime>> sessions_;
 
+  /// 会话 id -> 标题生成世代号（0.4 会话标题 LLM）：每派发一次 +1，
+  /// 后台线程在**写事件前**比对，发现不是自己那一代就放弃 —— 这就是
+  /// 「较新的请求取代旧的工作」（上游 supersede）。**自己带锁**，不借用 mu_：
+  /// 后台线程判定时绝不能等待主线程持锁的窗口。
+  std::mutex title_mu_;
+  std::map<std::string, std::uint64_t> title_generation_;
+
+  /// in-flight 标题线程计数与握手（与 plugin_load_mu_/cv 同一套「detached 线程」做法）。
+  /// **为什么不 join**：std::thread 一旦 detach 就 join 不了，所以沿用本文件已有的
+  /// 「运行标志 + 条件变量」握手：线程进入时 +1、退出时 -1 并 notify，Stop() 先等它清零。
+  /// **Stop() 是无限等待到 0，没有超时分支**：标题请求带 60s idle 超时
+  /// （request.idle_timeout_ms = auxiliary::kTitleTimeoutMs）＋ on_delta 里的 60s 累计
+  /// 超时，所以线程一定会有限时间退出（最坏约 120s，不是严格的 socket deadline）。
+  /// 其余路径（解析失败/输入超限/输出不合格）都是立即返回，所以这里不会挂死关机。
+  /// 计数只在 title_threads_mu_ 内加减，且**只在 mu_ / title_mu_ 之外**做，锁不成环。
+  std::mutex title_threads_mu_;
+  std::condition_variable title_threads_cv_;
+  std::size_t title_threads_running_ = 0;
+
   /// connection_key → (streamId → sink)：用于断连清理。
   std::map<std::string, std::map<std::string, StreamSink*>> connection_streams_;
   /// 每条连接上 $events 流的 streamId（一条连接最多一个）。
@@ -551,6 +753,28 @@ class Engine final {
   std::string event_client_id_;
 
   std::unique_ptr<SessionStore> store_;
+
+  // ---- L7：session/search 的可搜索文本缓存 ----
+  //
+  // 旧实现每次搜索对**每个候选会话** store_->ReadAll（整份 JSONL 读盘 + 解析）+
+  // BuildSessionSearchTexts（重新抽字段）。会话几百个、单日志几 MB 时，每次输入
+  // 搜索词都要全盘重扫一遍。这里缓存「提取后的可搜索文本」，用
+  // (sessionId, folder.cursor()) 做失效键：游标是折叠器的权威进度，日志只追加，
+  // 所以游标变了就说明有新事件 —— 直接重算该条目（不做增量续读，见实现注释）。
+  //
+  // 锁纪律：search_mu_ 只保护这张表，**绝不**在持 mu_ 时取它、也不在持它时取 mu_。
+  // 搜索流程因此是「mu_ 内取快照 → 放锁 → search_mu_ 内查缓存 → 放锁 → 读盘/匹配」。
+  struct SearchCacheEntry {
+    std::int64_t cursor = -1;
+    std::vector<Json> texts;  // 已抽取的可搜索文本（BuildSessionSearchTexts 的产物）
+  };
+  mutable std::mutex search_mu_;
+  std::map<std::string, SearchCacheEntry> search_cache_;
+  /// 缓存条数上限。**淘汰策略是按 `sessionId` 字典序丢弃第一条**（`erase(begin())`），
+  /// 不是严格 LRU、也不是「游标最旧优先」—— 实现与这句注释必须一致。
+  /// 对搜索场景够用（上限 256 远大于常见会话数），但不是最优淘汰。
+  static constexpr std::size_t kSearchCacheMaxEntries = 256;
+
   std::unique_ptr<settings::SettingsStore> settings_;
   std::unique_ptr<schedule::ScheduleStore> schedules_;
   std::unique_ptr<schedule::Scheduler> scheduler_;
@@ -580,6 +804,13 @@ class Engine final {
     std::function<void(const std::string&)> send;
   };
   std::map<std::string, AutoResumeWatcher> auto_resume_watchers_;
+
+  // ---- 0.4 摘要失败暂停（maxPressureFailures）----
+  // 连续失败达到阈值即暂停压力摘要；成功或模型路由变化清零（原版 noteFailure/noteSuccess）。
+  mutable std::mutex compaction_pause_mu_;
+  dsh::CompactionPauseGate compaction_pause_gate_;  // 策略在 session 层（可单测）
+  /// 0.4 request-finish 截断重发计数（每 session 一条；成功即清零，原版 overflowRetries）。
+  std::map<std::string, std::int64_t> overflow_retries_;
 
   // ---- 子代理（原版 dsh-subagent / dsh-tool-subagent）S1-a ----
   //

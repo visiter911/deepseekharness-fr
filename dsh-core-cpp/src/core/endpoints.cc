@@ -48,6 +48,7 @@
 // service：skill-catalog.ts:35-91；结果 schema 见 dsh-api-remotes/lib/client.js 的
 // "skills/list" 条目）。实现在 src/skills/skill_tool.cc。
 #include "dsh/skills/skills.h"
+#include "dsh/session/title.h"
 #include "dsh/workspace/workspace.h"
 
 namespace dsh {
@@ -245,6 +246,12 @@ void Engine::RegisterEndpoints() {
   router_.Register("session/messages", &Engine::SessionMessages, this, ArgsShape::kRequest);
   router_.Register("session/prompt", &Engine::SessionPrompt, this, ArgsShape::kRequest);
   router_.Register("session/cancel", &Engine::SessionCancel, this, ArgsShape::kRequest);
+  // 0.4 rc.1 inbox 队列操作（原版 @Remote('updateQueue') / @Remote('resumeQueue')，
+  // api/session-controller/src/index.ts:358-370）。请求体经 kRequest 剥壳：
+  //   updateQueue {sessionId, itemId, action:{kind:'edit'|'remove'|'steer', content?}}
+  //   resumeQueue {sessionId}
+  router_.Register("session/updateQueue", &Engine::SessionUpdateQueue, this, ArgsShape::kRequest);
+  router_.Register("session/resumeQueue", &Engine::SessionResumeQueue, this, ArgsShape::kRequest);
   // session/compact：手动压缩（原版 ctx.compaction.compactNow / 命令 /compact）。
   // args 扁平 {sessionId, sourceCommandId?}：本内核的手动压缩在 HTTP 线程同步跑完
   // （摘要是一次秒级往返），所以不复用 prompt 的「后台线程 + 立即返回」模式 ——
@@ -269,6 +276,26 @@ void Engine::RegisterEndpoints() {
   // workspace
   router_.Register("workspace/create", &Engine::WorkspaceCreate, this, ArgsShape::kRequest);
   router_.Register("workspace/list", &Engine::WorkspaceList, this, ArgsShape::kFlat);
+  // 0.4：工作区环境（多目录）/ 改名 / 资源可用性。
+  // workspace/follow 是**流式**端点（server.cc 的 open 帧直接走 HandleStreamOpen），
+  // 不是一元 RPC：不要在这里注册成 kFlat，否则与流式语义冲突。
+  // （保留 Engine::WorkspaceFollow 仅供单测/诊断拿到同一份 baseline。）
+  router_.Register("workspace/edit", &Engine::WorkspaceEdit, this, ArgsShape::kFlat);
+  router_.Register("workspace/updateEnvironment", &Engine::WorkspaceUpdateEnvironment, this,
+                    ArgsShape::kFlat);
+  router_.Register("workspace/checkResources", &Engine::WorkspaceCheckResources, this,
+                    ArgsShape::kFlat);
+  router_.Register("workspace/delete", &Engine::WorkspaceDelete, this, ArgsShape::kFlat);
+  // 0.4 rc.1：注册表级置顶 / 归档（原版 workspace-controller/src/index.ts:230-243
+  // 的 @Remote('pinSession') / @Remote('unpinSession')，外加 archive/unarchive 两个
+  // 会话归档命令；请求体都是 {sessionId}）。
+  router_.Register("workspace/pinSession", &Engine::WorkspacePinSession, this, ArgsShape::kFlat);
+  router_.Register("workspace/unpinSession", &Engine::WorkspaceUnpinSession, this,
+                    ArgsShape::kFlat);
+  router_.Register("workspace/archiveSession", &Engine::WorkspaceArchiveSession, this,
+                    ArgsShape::kFlat);
+  router_.Register("workspace/unarchiveSession", &Engine::WorkspaceUnarchiveSession, this,
+                    ArgsShape::kFlat);
   // 目录选择器：本实现走 browse 后端，可直接列目录。
   router_.Register("directoryPicker/list", &Engine::DirectoryList, this, ArgsShape::kFlat);
   // 事件回执
@@ -580,6 +607,16 @@ void Engine::RegisterEndpoints() {
       {"session/selectModel", "session-model"},
       {"workspace/create", "workspace-controller"},
       {"workspace/list", "workspace-controller"},
+    {"workspace/follow", "workspace-controller"},
+    {"workspace/edit", "workspace-controller"},
+    {"workspace/updateEnvironment", "workspace-controller"},
+    {"workspace/checkResources", "workspace-controller"},
+    {"workspace/delete", "workspace-controller"},
+    // 0.4 rc.1：置顶 / 归档同属 workspace-controller（原版同一个 plugin 的 @Remote）。
+    {"workspace/pinSession", "workspace-controller"},
+    {"workspace/unpinSession", "workspace-controller"},
+    {"workspace/archiveSession", "workspace-controller"},
+    {"workspace/unarchiveSession", "workspace-controller"},
       {"directoryPicker/list", "directory-picker"},
       {"$events/result", "remote-events"},
       {"settings/describe", "settings-controller"},
@@ -942,29 +979,14 @@ Status Engine::SessionPrompt(const Json& args, Json* value, void* user) {
     const std::string session_origin = session->folder.header().origin;
     if (!session->folder.has_title() && session_origin != "subagent") {
       // 标题用正文；纯附件（没有 text）时给一个固定词，别让侧栏只剩 session-id。
+      // 占位词也要走同一套规范化（上游：任何进 session/title 的文本都先 clean）。
       std::string title = text.empty() ? std::string("附件") : text;
-      // 换行/多余空白折成单空格，避免侧栏行高被撑开。
-      std::string flat;
-      flat.reserve(title.size());
-      bool prev_space = false;
-      for (char c : title) {
-        const bool is_space = (c == ' ' || c == '\n' || c == '\r' || c == '\t');
-        if (is_space) {
-          if (!prev_space && !flat.empty()) flat.push_back(' ');
-          prev_space = true;
-        } else {
-          flat.push_back(c);
-          prev_space = false;
-        }
-      }
-      while (!flat.empty() && flat.back() == ' ') flat.pop_back();
-      constexpr std::size_t kMaxTitleChars = 24;
-      if (flat.size() > kMaxTitleChars) {
-        // 按 UTF-8 字符边界截断，别把多字节字符切一半。
-        std::size_t cut = kMaxTitleChars;
-        while (cut > 0 && (static_cast<unsigned char>(flat[cut]) & 0xC0) == 0x80) --cut;
-        flat = flat.substr(0, cut) + "…";
-      }
+      // 0.4 fallback 口径（原版 normalize.ts:fallbackSessionTitle）：
+      //   clean（去控制序列/控制字符/方向性字符 + 空白折叠）-> 取前 5 个词 ->
+      //   按 40 字节截断 -> trimEnd；**不添加省略号**。CJK 无空格时整段算一个词，
+      //   按字节截断且不切码点。
+      const std::string flat = dsh::FallbackSessionTitle(
+          title, dsh::kSessionTitleFallbackMaxWords, dsh::kSessionTitleFallbackMaxBytes);
       if (!flat.empty()) {
         SessionEvent title_event;
         title_event.type = "session/title";
@@ -979,7 +1001,60 @@ Status Engine::SessionPrompt(const Json& args, Json* value, void* user) {
     }
   }
 
-  // 真正跑模型放到后台线程，prompt 立即返回。
+  // ---- 0.4 会话标题 LLM 在这里**不**触发 ----
+  //
+  // 曾经在这里调过 Engine::MaybeGenerateSessionTitle，但那是个**死调用**：
+  // 本入口明确不写 user/message（它要到 AgentLoop 首个 step 的 CommitUserMessage
+  // 才落盘，见上面那段注释「这里**不写** user/message」），所以此刻日志里
+  // 一条合格人类消息都没有，条件 `eligible == 1` 永不成立 —— 标题 LLM 从不触发
+  //（Android probe 实测：session/title-llm-request 与 provider 标题都没出现）。
+  // ---- 0.4 rc.1 inbox：mode 决定投递路径（原版 commands.ts:406-407）----
+  //
+  //   * mode == "steer" → 追加到 next-step（下一 step 注入；空闲时唤醒 driver 起一轮）；
+  //   * mode == "queue" → 追加到 next-turn（每条起一轮；忙时排队到当前 driver 的 turn 边界）；
+  //   * mode 缺省（或其它值）→ 保持本内核旧行为：立即起轮（不经过 inbox，即使忙也并发）。
+  //     上游 type 里 mode 是必填 'queue'|'steer'；Flutter 恒发 'queue'，旧调用方不带 mode
+  //     时沿用旧路径，保证既有「立即 prompt」语义与测试不回归。
+  const std::string mode = args.get_string("mode");
+  const bool queue_mode = (mode == "queue" || mode == "steer");
+
+  // 带附件 / 队列消息本体：完整块数组（text + image/file）作为 UserMessage 交给
+  // inbox 或 RunPrompt（与原版 createUserMessage 同形：{id, role, content, source}）。
+  Json pending_message;
+  if (has_attachment || queue_mode) {
+    JsonObject message;
+    message.emplace_back("id", Json(std::string("user-") + RandomUuidV4()));
+    message.emplace_back("role", Json(std::string("user")));
+    message.emplace_back("content", Json(std::move(kept_blocks)));
+    message.emplace_back("source", Json(JsonObject{{std::string("kind"),
+                                                Json(std::string("user"))}}));
+    pending_message = Json(JsonObject(std::move(message)));
+  }
+
+  if (queue_mode) {
+    // 0.4 rc.1 inbox：mode=='queue' → next-turn（每条起一轮）；mode=='steer' → next-step
+    // （下一步注入；空闲时唤醒 driver 起一轮，与原版 agent.steer/followup 的
+    // send(message, target, wakeup=true) 一致）。
+    // 忙（SessionRunGate 已被 driver 占住）时只入队，不并发起轮；当前 driver 在
+    // turn 边界消费（engine.cc RunPrompt 末尾的 inbox 消费块）。
+    const std::string target = mode == "steer" ? "next-step" : "next-turn";
+    const std::int64_t seq =
+        e->InboxSplice(session_id, target, -1, 0, std::vector<Json>{pending_message}, true);
+    if (seq == 0) {
+      return Status::Error(ErrorCode::kGatewayInternal, "failed to enqueue prompt into inbox");
+    }
+    // 空闲 → 独占闸占住 driver 槽再开线程；忙 → 不抢闸（避免并发 driver）。
+    if (questions::SessionRunGate::Instance().TryAcquireExclusive(session_id)) {
+      e->SpawnInboxDriver(session);
+    }
+    Json out(JsonObject{});
+    out["accepted"] = Json(true);
+    out["requestId"] = Json(args.get_string("requestId"));
+    *value = std::move(out);
+    return Status();
+  }
+
+  // ---- legacy（mode 缺省或未知）：真正跑模型放到后台线程，prompt 立即返回。 ----
   //
   // 线程入口先记一次 SessionRunGate（计数 +1），退出释放。为什么要它：
   // userQuestions/answer（endpoints.cc 的 UserQuestionsAnswerRpc）必须知道
@@ -991,16 +1066,6 @@ Status Engine::SessionPrompt(const Json& args, Json* value, void* user) {
   // RunPrompt：与目标续跑同一条路 —— 本线程先设 t_pending_user_message，再同线程
   // 调 RunPrompt，由 AgentLoop 在首个 step 的 system/message 之后落盘 user/message
   // （原版 system -> user 时序不变）。
-  Json pending_message;
-  if (has_attachment) {
-    JsonObject message;
-    message.emplace_back("id", Json(std::string("user-") + RandomUuidV4()));
-    message.emplace_back("role", Json(std::string("user")));
-    message.emplace_back("content", Json(std::move(kept_blocks)));
-    message.emplace_back("source", Json(JsonObject{{std::string("kind"),
-                                                Json(std::string("user"))}}));
-    pending_message = Json(JsonObject(std::move(message)));
-  }
   // 正文为空（纯附件）时给 RunPrompt 一个占位串：它只用于
   // 「pending 为空时拼最小形状」的分支，带附件时 pending 恒非空，占位不会被写进日志。
   const std::string prompt_text = text.empty() ? std::string("附件") : text;
@@ -1586,7 +1651,7 @@ Status Engine::WorkspaceCreate(const Json& args, Json* value, void* user) {
   // 新建后必须推送，否则客户端菜单看不到它（baseline 只在开流时发一次）。
   e->BroadcastWorkspaceUpsert(&view);
   Json out(JsonObject{});
-  out["workspace"] = view.ToJson();
+  out["workspace"] = view.ToJson(e->workspaces_->MainDirectory(view.workspace_id));
   out["created"] = Json(created);
   *value = std::move(out);
   return Status();
@@ -1596,9 +1661,537 @@ Status Engine::WorkspaceList(const Json& args, Json* value, void* user) {
   (void)args;
   Engine* e = Eng(user);
   JsonArray items;
-  for (const auto& ws : e->workspaces_->All()) items.push_back(ws.ToJson());
+  for (const auto& ws : e->workspaces_->All()) {
+    items.push_back(ws.ToJson(e->workspaces_->MainDirectory(ws.workspace_id)));
+  }
   Json out(JsonObject{});
   out["items"] = Json(std::move(items));
+  *value = std::move(out);
+  return Status();
+}
+
+// ---------------------------------------------------------------- workspace 0.4
+
+Status Engine::WorkspaceFollow(const Json& args, Json* value, void* user) {
+  (void)args;
+  Engine* e = Eng(user);
+  if (value == nullptr) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "workspace/follow needs an output slot");
+  }
+  // 0.4 WorkspaceBaseline：items（WorkspaceView，含必填 defaultEnvironmentId）
+  // + environments（每个 item 一条 EnvironmentView，必填）。
+  JsonArray items;
+  for (const auto& ws : e->workspaces_->All()) {
+    items.push_back(ws.ToJson(e->workspaces_->MainDirectory(ws.workspace_id)));
+  }
+  JsonArray environment_list;
+  for (const auto& kv : e->workspaces_->AllEnvironments()) {
+    environment_list.push_back(kv.second.ToJson());
+  }
+  JsonArray archived_list;
+  for (const std::string& id : e->workspaces_->ArchivedSessionIds()) archived_list.emplace_back(id);
+  JsonArray pinned_list;
+  for (const std::string& id : e->workspaces_->PinnedSessionIds()) pinned_list.emplace_back(id);
+  JsonObject baseline;
+  baseline.emplace_back("items", Json(std::move(items)));
+  baseline.emplace_back("environments", Json(std::move(environment_list)));
+  // 0.4 rc.1：baseline 也带注册表级两个集合（原版 workspace-controller/src/feed.ts:135）。
+  // 置顶数组最近的在前；两者默认空数组，客户端不按「缺失」猜测。
+  baseline.emplace_back("archivedSessionIds", Json(std::move(archived_list)));
+  baseline.emplace_back("pinnedSessionIds", Json(std::move(pinned_list)));
+  Json out(JsonObject{});
+  out["baseline"] = Json(std::move(baseline));
+  *value = std::move(out);
+  return Status();
+}
+
+Status Engine::WorkspaceEdit(const Json& args, Json* value, void* user) {
+  Engine* e = Eng(user);
+  if (value == nullptr) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "workspace/edit needs an output slot");
+  }
+  // 参数壳：本端点是 **kFlat**（endpoints.cc 注册处 ArgsShape::kFlat）。
+  //
+  // 这里**不要**再写 `args.find("request")` 之类的兼容分支（审计 L1）：Router::Dispatch
+  // 对 kFlat 在**进入 handler 之前**就把带 `request`/`_request` 键的请求拒掉了
+  // （wire/router.cc:32-40），handler 里那段永远执行不到 —— 只会误导后来的人以为
+  // 「两种壳都认」，而客户端真发 `{request:{...}}` 时 100% 失败。
+  const std::string workspace_id = args.get_string("workspaceId");
+  const std::string title = args.get_string("title");
+  if (workspace_id.empty()) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "workspaceId is required");
+  }
+  // 改名前的标题：落盘失败时要靠它把内存改回去（见下）。
+  const auto before = e->workspaces_->Get(workspace_id);
+  dsh::WorkspaceView updated;
+  const Status renamed = e->workspaces_->Rename(workspace_id, title, &updated);
+  if (!renamed.ok()) return renamed;
+  // 落盘失败必须被看见（审计 L6）：早先这里丢弃 SaveTo 的返回值，磁盘满/权限不足时
+  // 接口照样回 {workspace} 并广播 upsert，内存与 UI 都显示成功，重启后静默回滚。
+  // 现在优先**回滚内存**（改名可逆：把旧标题写回去），失败时内存与磁盘都还是旧值；
+  // 回滚本身再失败就只能如实报错并说明「内存已改」——绝不谎报成功。
+  const Status saved = e->SaveWorkspaces();
+  if (!saved.ok()) {
+    if (before.has_value()) {
+      const Status restored = e->workspaces_->Rename(workspace_id, before->title, nullptr);
+      if (restored.ok()) return saved;
+    }
+    return Status::Error(saved.code(),
+                         saved.message() + " (memory already updated; disk not saved)");
+  }
+  // 广播与返回都**重新读一次**当前内存值，而不是用 `Rename` 当场返回的那个 `updated`
+  // （复审 M3）。
+  //
+  // 陈旧窗口在哪：`updated` 是 Rename 那一刻的拷贝，之后到 `BroadcastWorkspaceUpsert`
+  // 之间隔着一次真实落盘（save_mutex 排队 + 磁盘 IO，毫秒级）。若另一个并发请求在这段
+  // 时间里改了同一个工作区（例如同时 updateEnvironment 改了主目录），它的改动会先进
+  // 内存、先落盘（save_mutex 先到先得），而本请求随后广播的仍是**旧拷贝** —— 客户端
+  // 收到一条陈旧 upsert，offset 到落后状态，直到下一次事件才自愈。
+  //
+  // 修法（低成本、不需要跨 store 与 Engine 的额外锁）：落盘成功后按 id 重读一次内存，
+  // 广播与返回都用「此刻的真实值」。这样即使中间被并发改动，广播出去的是最新状态，
+  // 不会把旧值推给客户端。
+  //
+  // 仍然存在的边界（登记在报告里，不在本次返工范围）：重读到广播之间还有一个极短的
+  // 窗口（同进程内微秒级，且广播在锁外）。要做到**零窗口**需要把「读内存 + 发广播」
+  // 放进同一把覆盖 workspace store 与 connection_streams_ 的锁里，那会引入
+  // WorkspaceStore ↔ Engine::mu_ 的新锁边（本引擎刻意不建立这种嵌套）。权衡后选择
+  // 「重读」：把窗口从「整个落盘耗时」压到「一次 getter 到一次帧序列化」。
+  const dsh::WorkspaceView broadcast_view =
+      e->workspaces_->Get(workspace_id).value_or(updated);
+  e->BroadcastWorkspaceUpsert(&broadcast_view);
+  Json out(JsonObject{});
+  out["workspace"] =
+      broadcast_view.ToJson(e->workspaces_->MainDirectory(broadcast_view.workspace_id));
+  *value = std::move(out);
+  return Status();
+}
+
+Status Engine::WorkspaceUpdateEnvironment(const Json& args, Json* value, void* user) {
+  Engine* e = Eng(user);
+  if (value == nullptr) {
+    return Status::Error(ErrorCode::kArgumentsInvalid,
+                         "workspace/updateEnvironment needs an output slot");
+  }
+  // 参数壳：本端点是 **kFlat**。同理，不要在这里写 `request` 兼容分支：
+  // Router 在进 handler 之前就把带包装键的请求拒了（wire/router.cc:32-40），
+  // 那段是永远走不到的死代码（审计 L1）。
+  const std::string environment_id = args.get_string("environmentId");
+  const Json* resources_json = args.find("resources");
+  if (environment_id.empty()) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "environmentId is required");
+  }
+  if (resources_json == nullptr || !resources_json->is_array()) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "resources must be an array");
+  }
+  std::vector<dsh::EnvironmentResource> resources;
+  for (const Json& item : resources_json->array()) {
+    resources.push_back(dsh::EnvironmentResource{item.get_string("kind"), item.get_string("path")});
+  }
+  // 改动前的资源：落盘失败时用它们把内存改回去（SetResources 可逆）。
+  std::vector<dsh::EnvironmentResource> previous_resources;
+  for (const auto& kv : e->workspaces_->AllEnvironments()) {
+    if (kv.first == environment_id) previous_resources = kv.second.resources;
+  }
+  dsh::EnvironmentView updated;
+  const Status replaced = e->workspaces_->SetResources(environment_id, resources, &updated);
+  if (!replaced.ok()) return replaced;
+  // 落盘失败必须被看见（审计 L6）：早先这里丢弃返回值，接口照样回 {environment} 并
+  // 广播 environment 增量，客户端显示已保存，重启后静默回滚。现在优先回滚内存。
+  const Status saved = e->SaveWorkspaces();
+  if (!saved.ok()) {
+    const Status restored =
+        e->workspaces_->SetResources(environment_id, previous_resources, nullptr);
+    if (restored.ok()) return saved;
+    return Status::Error(saved.code(),
+                         saved.message() + " (memory already updated; disk not saved)");
+  }
+  // 增量 environment（WorkspaceFollowIncrement.environment）：客户端按
+  // environmentId 覆盖本地那份 EnvironmentView。
+  {
+    Json increment(JsonObject{});
+    increment["type"] = Json(std::string("environment"));
+    increment["environment"] = updated.ToJson();
+    e->BroadcastWorkspaceValue(std::move(increment));
+  }
+  Json out(JsonObject{});
+  out["environment"] = updated.ToJson();
+  *value = std::move(out);
+  return Status();
+}
+
+Status Engine::WorkspaceDelete(const Json& args, Json* value, void* user) {
+  Engine* e = Eng(user);
+  if (value == nullptr) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "workspace/delete needs an output slot");
+  }
+  // 参数壳：本端点是 **kFlat**，请求形如 {workspaceId}。
+  // 不要写 `request` 兼容分支：Router 对 kFlat 在进 handler 前就拒掉包装键
+  // （wire/router.cc:32-40），那种分支永远走不到（审计 L1）。
+  const std::string workspace_id = args.get_string("workspaceId");
+  if (workspace_id.empty()) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "workspaceId is required");
+  }
+  // 事务式删除（复审 M2）：先取登记快照，再删，落盘失败就把内存恢复回去。
+  //
+  // 早先这里是「Remove -> SaveTo -> 失败直接 return」：内存已经删了、磁盘没删，
+  // 于是本次进程里工作区消失、重启后又回来（半状态）。现在要么两边都删、要么两边都留。
+  //
+  // 为什么先快照再删（而不是删了再想办法）：`Remove` 会把工作区连同默认环境一起丢弃，
+  // 事后没有别的地方能重建它的 created_at / session_ids 顺序 / 环境资源列表。
+  dsh::WorkspaceView snapshot_workspace;
+  dsh::EnvironmentView snapshot_environment;
+  std::size_t snapshot_index = 0;
+  const Status snapshotted = e->workspaces_->SnapshotForRestore(
+      workspace_id, &snapshot_workspace, &snapshot_environment, &snapshot_index);
+  if (!snapshotted.ok()) return snapshotted;  // 未知 id -> workspace/not-found
+  // 只删注册与环境；目录/会话/日志一律不动（原版 delete）。
+  std::string removed_environment_id;
+  const Status removed = e->workspaces_->Remove(workspace_id, &removed_environment_id);
+  if (!removed.ok()) return removed;
+  // 落盘（删除必须持久化，否则重启后工作区又回来）。
+  const Status saved = e->SaveWorkspaces();
+  if (!saved.ok()) {
+    // 回滚内存：内存与磁盘都回到「没删过」的状态，再如实报错。
+    const Status restored = e->workspaces_->RestoreDeleted(
+        snapshot_workspace, snapshot_environment, snapshot_index);
+    if (restored.ok()) return saved;
+    // 回滚都失败：只能如实说明两边不一致，绝不谎报成功。
+    return Status::Error(saved.code(),
+                         saved.message() + " (workspace removed in memory but disk save failed,"
+                         " and rollback also failed: " + restored.message() + ")");
+  }
+  // follow 增量：先推 workspace 的 remove，再推 environmentRemoved
+  // （客户端按 defaultEnvironmentId 关联，顺序与 upsert 通路的「先主体后附属」一致）。
+  {
+    Json increment(JsonObject{});
+    increment["type"] = Json(std::string("remove"));
+    increment["workspaceId"] = Json(workspace_id);
+    e->BroadcastWorkspaceValue(std::move(increment));
+  }
+  if (!removed_environment_id.empty()) {
+    Json increment(JsonObject{});
+    increment["type"] = Json(std::string("environmentRemoved"));
+    increment["environmentId"] = Json(removed_environment_id);
+    e->BroadcastWorkspaceValue(std::move(increment));
+  }
+  Json out(JsonObject{});
+  out["deleted"] = Json(true);
+  *value = std::move(out);
+  return Status();
+}
+
+// ------------------------------------ 0.4 rc.1 workspace 置顶 / 归档
+
+namespace {
+
+/// 取 `{sessionId}`（扁平壳）。
+///
+/// pin/unpin/archive/unarchive 四个端点共用这一份，壳的口径只改这里就不会分叉。
+/// 它们全部注册为 **kFlat**，所以这里**不认** `{request:{sessionId}}`：Router 对 kFlat
+/// 在进 handler 之前就把包装键拒了（wire/router.cc:32-40），写了也是永远走不到的死分支
+/// （审计 L1 要清理的就是这类）。
+std::string SessionIdArg(const Json& args) { return args.get_string("sessionId"); }
+
+/// 把置顶集合写成端点返回值 {pinnedSessionIds:[...]}（最近的在前，原版 WorkspacePinValue）。
+void FillPinValue(const std::vector<std::string>& pinned, Json* value) {
+  JsonArray ids;
+  ids.reserve(pinned.size());
+  for (const std::string& id : pinned) ids.emplace_back(id);
+  Json out(JsonObject{});
+  out["pinnedSessionIds"] = Json(std::move(ids));
+  *value = std::move(out);
+}
+
+}  // namespace
+
+/// 把工作区注册表落盘到 `<home>/workspaces.json`（端点层唯一的落盘入口）。
+///
+/// 审计 L6 之后就靠这一处拼路径：早先每个 handler 各自写一遍表达式，其中 edit /
+/// updateEnvironment 还把返回值直接丢掉，落盘失败被静默吞掉。集中成一个方法后，
+/// 「必须检查返回值」在调用点一眼可见。
+///
+/// **必须是成员方法**：这里读的是 `workspaces_` 与 `config_.home_dir`（Engine 的私有
+/// 成员），自由函数无权访问。早先它是本文件里一个自由函数，MSVC 放过了，Android/arm64
+/// 的 clang 直接报 `'workspaces_' is a private member of 'dsh::Engine'`（见
+/// `apk_build_l1l11.log`）。
+/// @returns SaveTo 的错误（kIo），调用方**不得忽略**。
+Status Engine::SaveWorkspaces() {
+  if (workspaces_ == nullptr) return Status();
+  return workspaces_->SaveTo(
+      (std::filesystem::path(config_.home_dir) / "workspaces.json").string());
+}
+
+/// 把「会话自己的归档事件」同步到注册表级归档集合（原版的同一件 durable 写入）。
+///
+/// 为什么需要这一步：`session/archive` / `session/unarchive` 写的是**会话事件流**
+/// （折叠器据此决定列表显隐），而 `workspace/follow` 的 baseline 与 `pinned`/`archived`
+/// 增量读的是 **WorkspaceStore 的注册表集合**。两份存储必须一起动：
+///   * 只写事件流 -> baseline.archivedSessionIds 恒空；
+///   * 置顶过的会话被归档后仍留在 pinned -> 客户端把它钉在最前。
+///
+/// **锁纪律（本函数的核心约束）**：调用方**不得**持 `Engine::mu_`。这里会进
+/// `WorkspaceStore::mutex_` 并落盘，与 `Engine::mu_` 之间绝不留嵌套边 —— 本引擎所有
+/// workspace 端点也都在 mu_ 之外调 store，口径一致。
+///
+/// 归档清置顶是**一次**写入（store 的 ArchiveSession 内部同时改两个集合），不是两次。
+/// @param archived true=归档（清置顶），false=取消归档（不恢复置顶）。
+/// @returns store 或落盘失败时的错误；成功时已向 workspace/follow 推增量。
+Status Engine::SyncWorkspaceArchiveRegistry(const std::string& session_id, bool archived) {
+  if (workspaces_ == nullptr || session_id.empty()) return Status();
+  const std::vector<std::string> pinned_before = workspaces_->PinnedSessionIds();
+  const std::vector<std::string> archived_before = workspaces_->ArchivedSessionIds();
+  const Status changed = archived ? workspaces_->ArchiveSession(session_id)
+                                : workspaces_->UnarchiveSession(session_id);
+  if (!changed.ok()) return changed;
+  const std::vector<std::string> pinned_after = workspaces_->PinnedSessionIds();
+  const std::vector<std::string> archived_after = workspaces_->ArchivedSessionIds();
+  // 集合没变（已归档再归档 / 未归档再取消）：不落盘、不推送，与 feed「与上次不同才发」同口径。
+  if (pinned_after == pinned_before && archived_after == archived_before) return Status();
+  const Status saved = workspaces_->SaveTo(
+      (std::filesystem::path(config_.home_dir) / "workspaces.json").string());
+  if (!saved.ok()) return saved;
+  if (archived_after != archived_before) {
+    Json increment(JsonObject{});
+    increment["type"] = Json(std::string("archived"));
+    JsonArray ids;
+    for (const std::string& id : archived_after) ids.emplace_back(id);
+    increment["archivedSessionIds"] = Json(std::move(ids));
+    BroadcastWorkspaceValue(std::move(increment));
+  }
+  if (pinned_after != pinned_before) {
+    Json increment(JsonObject{});
+    increment["type"] = Json(std::string("pinned"));
+    JsonArray ids;
+    for (const std::string& id : pinned_after) ids.emplace_back(id);
+    increment["pinnedSessionIds"] = Json(std::move(ids));
+    BroadcastWorkspaceValue(std::move(increment));
+  }
+  return Status();
+}
+
+/// 会话是否存在（活跃运行期缓存**或**会话持久化里）。
+///
+/// 锁序纪律与 `SessionOriginUnlisted`（本文件 :700-716）完全一致：
+///   * 热路径在**本函数内部**持 mu_ 查 `sessions_`，调用方不再负责加锁；
+///   * 冷路径**释放锁之后**才 `ReadHeader` 读盘 —— 读盘会进 SessionStore 自己的锁，
+///     `SessionStore::mu_` 与 `Engine::mu_` 绝不嵌套（否则 session/list 那次自死锁重演）。
+/// 原版 `archiveSession`/`pinSession` 的注释都写明「live sessions and session persistence」：
+/// 归档/置顶认的是**持久化里的会话**，不是「当前挂在内存里的」那一个。
+bool Engine::SessionExistsForRegistry(const std::string& session_id) {
+  if (session_id.empty()) return false;
+  {
+    const std::lock_guard<std::mutex> lock(mu_);
+    if (sessions_.find(session_id) != sessions_.end()) return true;
+  }
+  // 到这里 mu_ 已释放：下面的读盘安全。
+  if (store_ == nullptr) return false;
+  SessionHeader header;
+  bool has_header = false;
+  const Status st = store_->ReadHeader(session_id, &header, &has_header);
+  // 日志不存在 -> kSessionNotFound（没有 header 的旧日志也算存在，见 ReadHeader 约定）。
+  return st.ok();
+}
+
+Status Engine::WorkspacePinSession(const Json& args, Json* value, void* user) {
+  Engine* e = Eng(user);
+  if (value == nullptr) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "workspace/pinSession needs an output slot");
+  }
+  const std::string session_id = SessionIdArg(args);
+  if (session_id.empty()) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "sessionId is required");
+  }
+  // 原版 pinSession(index.ts:694-711)：先认会话存在（:703-706 -> WorkspaceUnknownSessionError），
+  // 再进 store 的「已归档则拒绝」。存在性探测放在 store 之外，因为它要读盘、
+  // 而 store 的方法只持自己的短锁；顺序必须是「先存在性、后归档判断」，
+  // 否则一个不存在的 id 会先被归档集合拒成 bad-request（与原版码不符）。
+  if (!e->SessionExistsForRegistry(session_id)) {
+    return Status::Error(ErrorCode::kSessionNotFound, "no such session: " + session_id);
+  }
+  std::vector<std::string> pinned;
+  const Status pin = e->workspaces_->PinSession(session_id, &pinned);
+  if (!pin.ok()) return pin;  // 已归档 -> kWorkspaceArchivedSessionPin（wire: gateway/bad-request）
+  const Status saved = e->workspaces_->SaveTo(
+      (std::filesystem::path(e->config_.home_dir) / "workspaces.json").string());
+  if (!saved.ok()) return saved;
+  // feed.ts:180-183：集合变化推 {type:'pinned', pinnedSessionIds}。
+  {
+    Json increment(JsonObject{});
+    increment["type"] = Json(std::string("pinned"));
+    JsonArray ids;
+    for (const std::string& id : pinned) ids.emplace_back(id);
+    increment["pinnedSessionIds"] = Json(std::move(ids));
+    e->BroadcastWorkspaceValue(std::move(increment));
+  }
+  FillPinValue(pinned, value);
+  return Status();
+}
+
+Status Engine::WorkspaceUnpinSession(const Json& args, Json* value, void* user) {
+  Engine* e = Eng(user);
+  if (value == nullptr) {
+    return Status::Error(ErrorCode::kArgumentsInvalid,
+                         "workspace/unpinSession needs an output slot");
+  }
+  const std::string session_id = SessionIdArg(args);
+  if (session_id.empty()) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "sessionId is required");
+  }
+  // 原版 unpinSession(index.ts:721-732)：**不做**存在性探测，也不把「本来没置顶」当错误
+  // （:726 —— 与并发归档的竞态输了也不算失败）。所以这里一路成功。
+  std::vector<std::string> pinned;
+  const Status unpin = e->workspaces_->UnpinSession(session_id, &pinned);
+  if (!unpin.ok()) return unpin;
+  const Status saved = e->workspaces_->SaveTo(
+      (std::filesystem::path(e->config_.home_dir) / "workspaces.json").string());
+  if (!saved.ok()) return saved;
+  {
+    Json increment(JsonObject{});
+    increment["type"] = Json(std::string("pinned"));
+    JsonArray ids;
+    for (const std::string& id : pinned) ids.emplace_back(id);
+    increment["pinnedSessionIds"] = Json(std::move(ids));
+    e->BroadcastWorkspaceValue(std::move(increment));
+  }
+  FillPinValue(pinned, value);
+  return Status();
+}
+
+Status Engine::WorkspaceArchiveSession(const Json& args, Json* value, void* user) {
+  Engine* e = Eng(user);
+  if (value == nullptr) {
+    return Status::Error(ErrorCode::kArgumentsInvalid,
+                         "workspace/archiveSession needs an output slot");
+  }
+  const std::string session_id = SessionIdArg(args);
+  if (session_id.empty()) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "sessionId is required");
+  }
+  const std::vector<std::string> before = e->workspaces_->PinnedSessionIds();
+  const std::vector<std::string> archived_before = e->workspaces_->ArchivedSessionIds();
+  bool already_archived = false;
+  for (const std::string& id : archived_before) {
+    if (id == session_id) { already_archived = true; break; }
+  }
+  // 原版 archiveSession(index.ts:589-612)：**已归档则直接返回，不写、不探测**（:593）。
+  // 因此存在性探测只在「真的要入档」之前做 —— 顺序与原版逐条对齐。
+  if (!already_archived && !e->SessionExistsForRegistry(session_id)) {
+    return Status::Error(ErrorCode::kSessionNotFound, "no such session: " + session_id);
+  }
+  // 有意偏离（必须写在这里，免得后来者当成漏实现）：
+  //   原版在没有 `stopActivity` 时先问 `workspace/session-activity` 瀑布，有活动就抛
+  //   WorkspaceActiveSessionError -> RemoteError('workspace/session-active')，并在请求里带
+  //   `stopActivity:true` 时先让 `workspace/session-stop` 提供者停掉工作。
+  //   本内核**没有** activity 瀑布，也没有可停的 provider 集合（Engine 里没有会话活动
+  //   订阅表），所以这一支不实现：archiveSession 一律当作「直接入档」。
+  //   后果：带 stopActivity 的请求也能成功，但**不会**真的去停该会话正在跑的工作；
+  //   客户端若依赖 session-active 来先停后归档，会看到归档直接成功。
+  //   这一支若要补齐，前提是先在引擎里长出活动/停止两级提供者，属于另一件事。
+  const Status archived = e->workspaces_->ArchiveSession(session_id);
+  if (!archived.ok()) return archived;
+  const Status saved = e->workspaces_->SaveTo(
+      (std::filesystem::path(e->config_.home_dir) / "workspaces.json").string());
+  if (!saved.ok()) return saved;
+  // 增量：先推 archived（集合新增），再推 pinned（归档清掉置顶时集合变了，feed.ts:180-183
+  // 只在「与上次不同」时发；这里同一次写入里两个集合可能同时变，所以两条都按实际变化发）。
+  if (!already_archived) {
+    Json increment(JsonObject{});
+    increment["type"] = Json(std::string("archived"));
+    JsonArray ids;
+    for (const std::string& id : e->workspaces_->ArchivedSessionIds()) ids.emplace_back(id);
+    increment["archivedSessionIds"] = Json(std::move(ids));
+    e->BroadcastWorkspaceValue(std::move(increment));
+  }
+  const std::vector<std::string> pinned_after = e->workspaces_->PinnedSessionIds();
+  if (pinned_after != before) {
+    Json increment(JsonObject{});
+    increment["type"] = Json(std::string("pinned"));
+    JsonArray ids;
+    for (const std::string& id : pinned_after) ids.emplace_back(id);
+    increment["pinnedSessionIds"] = Json(std::move(ids));
+    e->BroadcastWorkspaceValue(std::move(increment));
+  }
+  Json out(JsonObject{});
+  JsonArray ids;
+  for (const std::string& id : e->workspaces_->ArchivedSessionIds()) ids.emplace_back(id);
+  out["archivedSessionIds"] = Json(std::move(ids));
+  *value = std::move(out);
+  return Status();
+}
+
+Status Engine::WorkspaceUnarchiveSession(const Json& args, Json* value, void* user) {
+  Engine* e = Eng(user);
+  if (value == nullptr) {
+    return Status::Error(ErrorCode::kArgumentsInvalid,
+                         "workspace/unarchiveSession needs an output slot");
+  }
+  const std::string session_id = SessionIdArg(args);
+  if (session_id.empty()) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "sessionId is required");
+  }
+  // 原版 unarchiveSession(index.ts:664-676)：不在集合里直接返回；**不做存在性探测**
+  // （README:150 —— 从集合里删 id 不可能引入未知 id）；**不恢复置顶**（:671-674 只动
+  // archived 集合；置顶早在归档那一刻就被清掉了）。
+  const std::vector<std::string> before = e->workspaces_->ArchivedSessionIds();
+  const Status un = e->workspaces_->UnarchiveSession(session_id);
+  if (!un.ok()) return un;
+  const std::vector<std::string> after = e->workspaces_->ArchivedSessionIds();
+  if (after == before) {
+    // 幂等：没变化就不落盘、不推送（省一次写盘，也与 feed「与上次不同才发」同口径）。
+    Json out(JsonObject{});
+    JsonArray ids;
+    for (const std::string& id : after) ids.emplace_back(id);
+    out["archivedSessionIds"] = Json(std::move(ids));
+    *value = std::move(out);
+    return Status();
+  }
+  const Status saved = e->workspaces_->SaveTo(
+      (std::filesystem::path(e->config_.home_dir) / "workspaces.json").string());
+  if (!saved.ok()) return saved;
+  {
+    Json increment(JsonObject{});
+    increment["type"] = Json(std::string("archived"));
+    JsonArray ids;
+    for (const std::string& id : after) ids.emplace_back(id);
+    increment["archivedSessionIds"] = Json(std::move(ids));
+    e->BroadcastWorkspaceValue(std::move(increment));
+  }
+  Json out(JsonObject{});
+  JsonArray ids;
+  for (const std::string& id : after) ids.emplace_back(id);
+  out["archivedSessionIds"] = Json(std::move(ids));
+  *value = std::move(out);
+  return Status();
+}
+
+Status Engine::WorkspaceCheckResources(const Json& args, Json* value, void* user) {
+  (void)user;
+  if (value == nullptr) {
+    return Status::Error(ErrorCode::kArgumentsInvalid,
+                         "workspace/checkResources needs an output slot");
+  }
+  // 参数壳 kFlat：请求形如 {resources:[...]}。不写 `request` 兼容分支（理由同上，审计 L1）。
+  const Json* resources_json = args.find("resources");
+  if (resources_json == nullptr || !resources_json->is_array()) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "resources must be an array");
+  }
+  JsonArray unavailable;
+  for (const Json& item : resources_json->array()) {
+    const std::string kind = item.get_string("kind");
+    const std::string path = item.get_string("path");
+    std::error_code ec;
+    const bool available = kind == "dir" && !path.empty() &&
+                           std::filesystem::is_directory(std::filesystem::path(path), ec) && !ec;
+    if (!available) {
+      Json entry(JsonObject{});
+      entry["kind"] = Json(kind);
+      entry["path"] = Json(path);
+      unavailable.push_back(std::move(entry));
+    }
+  }
+  Json out(JsonObject{});
+  out["unavailable"] = Json(std::move(unavailable));
   *value = std::move(out);
   return Status();
 }

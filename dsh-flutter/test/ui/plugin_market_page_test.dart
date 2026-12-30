@@ -1,3 +1,5 @@
+import 'package:dsh_flutter/dsh/plugin_market_source.dart'
+    show MarketCancelToken;
 import 'package:dsh_flutter/ui/plugin_market_page.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -30,7 +32,9 @@ class _FakeSource implements PluginMarketSource {
   int listCalls = 0;
 
   @override
-  Future<List<MarketIndexSummary>> listIndexes() async {
+  Future<List<MarketIndexSummary>> listIndexes({
+    MarketCancelToken? cancelToken,
+  }) async {
     listCalls++;
     final Object? error = listError;
     if (error != null) throw error;
@@ -38,7 +42,10 @@ class _FakeSource implements PluginMarketSource {
   }
 
   @override
-  Future<MarketPageResult> search(MarketPageRequest request) async {
+  Future<MarketPageResult> search(
+    MarketPageRequest request, {
+    MarketCancelToken? cancelToken,
+  }) async {
     searchCalls.add(request);
     if (pages.isNotEmpty) {
       final int at =

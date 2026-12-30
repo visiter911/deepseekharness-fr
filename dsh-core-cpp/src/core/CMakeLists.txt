@@ -36,6 +36,11 @@ set_source_files_properties(
   ${CMAKE_CURRENT_SOURCE_DIR}/../pluginhost/install_rpc.cc
   PROPERTIES COMPILE_DEFINITIONS DSH_INSTALL_RPC_CORE
 )
+# engine.cc 的会话标题提供方用 dsh::auxiliary（路线解析/提示词/输出解析）。
+target_link_libraries(dsh_core_engine PUBLIC dsh_auxiliary)
+# P3：fork 继承切点（subagent::ComputeForkCut 的实现住在 src/subagent）。
+target_link_libraries(dsh_core_engine PUBLIC dsh_subagentfork)
+
 target_include_directories(dsh_core_engine PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/../../include
   ${CMAKE_CURRENT_SOURCE_DIR}/include

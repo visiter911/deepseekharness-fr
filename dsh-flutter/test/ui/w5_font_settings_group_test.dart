@@ -248,6 +248,10 @@ void main() {
       await tester.pump(const Duration(milliseconds: 16));
       final Map<String, dynamic> args = fake.lastArgs('settings/update')!;
       expect((args['patch'] as Map<String, dynamic>)['code_family'], '"Sarasa Mono SC", monospace');
+      // 保存后的（归一化）值同步进输入框。
+      final TextEditingController ctl =
+          tester.widget<TextField>(find.byType(TextField).at(1)).controller!;
+      expect(ctl.text, '"Sarasa Mono SC", monospace');
     });
 
     testWidgets('留空字体族 = 写空串（回内置字体栈）', (WidgetTester tester) async {
@@ -266,6 +270,43 @@ void main() {
       await tester.pump(const Duration(milliseconds: 16));
       final Map<String, dynamic> args = fake.lastArgs('settings/update')!;
       expect((args['patch'] as Map<String, dynamic>)['code_family'], '');
+    });
+
+    testWidgets('审计 #28：字体族 controller 跨重建复用（文本/光标/焦点保留，不新建）', (
+      WidgetTester tester,
+    ) async {
+      await _pump(tester);
+      await tester.tap(find.bySemanticsLabel(FontRowCopy.more));
+      await tester.pump();
+      final TextEditingController before =
+          tester.widget<TextField>(find.byType(TextField).at(1)).controller!;
+      // 输入尚未提交的文本，并把光标放到中间。
+      await tester.enterText(find.byType(TextField).at(1), 'JetBrains Mono');
+      await tester.pump();
+      before.selection = const TextSelection.collapsed(offset: 3);
+      await tester.pump();
+      expect(before.text, 'JetBrains Mono');
+      // 触发组内 build 重跑（MediaQuery 变化 → _rowFrame 依赖宽度 → rebuild），不点别的控件、
+      // 不改变任何服务端值。旧实现每次 build 都新建 controller（输入会被服务端值顶掉）。
+      tester.view.physicalSize = const Size(420, 1300);
+      await tester.pump();
+      final TextEditingController after =
+          tester.widget<TextField>(find.byType(TextField).at(1)).controller!;
+      expect(identical(after, before), isTrue, reason: '重建不得新建 controller');
+      expect(after.text, 'JetBrains Mono', reason: '未提交的输入不能被重建抹掉');
+      expect(after.selection.baseOffset, 3, reason: '光标位置保留');
+      // 同一个 TextField 元素/焦点保持：主焦点仍在该输入框上。
+      final BuildContext fieldContext =
+          tester.element(find.byType(TextField).at(1));
+      expect(Focus.of(fieldContext).hasFocus, isTrue, reason: '重建后焦点保留');
+      // 三个 role 各自一个 controller（互不复用）。
+      final TextEditingController textCtl =
+          tester.widget<TextField>(find.byType(TextField).at(0)).controller!;
+      final TextEditingController terminalCtl =
+          tester.widget<TextField>(find.byType(TextField).at(2)).controller!;
+      expect(identical(textCtl, before), isFalse);
+      expect(identical(terminalCtl, before), isFalse);
+      expect(identical(textCtl, terminalCtl), isFalse);
     });
 
     testWidgets('只读部署：点箭头不发写请求，输入框 readOnly', (WidgetTester tester) async {

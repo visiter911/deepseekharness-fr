@@ -14,6 +14,7 @@ import 'settings/plugin_inventory_section.dart';
 import 'settings/shell_section.dart';
 import 'settings/subagent_section.dart';
 import 'settings/general_section.dart';
+import 'settings/compaction_section.dart';
 import 'settings/image_section.dart';
 import 'settings/models_section.dart';
 import 'settings/plugins_section.dart';
@@ -68,6 +69,9 @@ class _SettingsPageState extends State<SettingsPage> {
     // 图像生成是「模型能力的延伸」：generate_image 的端点与落盘参数，
     // 配的是内核原生工具怎么跑，不属于插件管理这类管理项，所以紧跟模型之后。
     ('image', '图像生成', Icons.image_outlined),
+    // 上下文压缩：内核设置层 compaction namespace（原版 dsh-compaction-basic 0.4）。
+    // 与「图像生成」同属内核运行时策略，紧跟其后；页面读写 settings/describe + update。
+    ('compaction', '上下文压缩', Icons.compress_outlined),
     ('plugins', '插件管理', Icons.tune_outlined),
     // 原版 dsh-client-ui-settings-plugin-inventory 是 plugins 分区的第一个 tab
     // （PluginsSettingsSection.tsx:53-57 的「内置插件」标题与 order 10），紧跟「插件管理」。
@@ -641,6 +645,7 @@ class _SettingsPageState extends State<SettingsPage> {
       'general' => GeneralSection(pal: pal, client: widget.client),
       'models' => ModelsSection(pal: pal, client: widget.client),
       'image' => ImageSection(pal: pal, client: widget.client),
+      'compaction' => CompactionSection(pal: pal, client: widget.client),
       // 「打开插件页」：原版 `PluginsSettingsLink.tsx` 是 `close() + openPlugins()`，
       // 即关掉设置再打开插件页。这里两层都要做 —— 只 pop 不再 push 会回到
       // 聊天页（用户看到的是「点了没反应」），只 push 不 pop 则设置页留在下面。

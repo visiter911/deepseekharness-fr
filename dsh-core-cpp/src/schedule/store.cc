@@ -313,6 +313,14 @@ Status Invalid(std::string detail) {
                        "schedule/input-invalid: " + std::move(detail));
 }
 
+// invalid_rule 子码：原版 storedCreate / validateTarget / adopt 的输入错误都带它，
+// 客户端按这个子码分辨「规则/目标写错了」而不是笼统的参数错误。
+Status InvalidRule(std::string detail) {
+  return Status::Error(ErrorCode::kArgumentsInvalid,
+                       "schedule/input-invalid: invalid_rule: " + std::move(detail),
+                       "{\"code\":\"invalid_rule\"}");
+}
+
 Json JsonArrayOfStrings(const std::vector<std::string>& values) {
   JsonArray array;
   array.reserve(values.size());
@@ -334,13 +342,41 @@ Json JsonArrayOfInts(const std::vector<int>& values) {
 //   原版 dsh-schedule/src/storage.ts:87  读取旧记录（无 target 字段）时同样落成 { kind: 'new_once', sessionId: defaultSessionId(...) }
 // 也就是说「没写 target」在原版是 new_once。wire 兜底与缺省必须同一个值，否则
 // 缺省建出来的任务在 list/view 里显示成另一种投递语义。
+// 创建目标的 wire 形状（原版 storage.ts:createSpecOf / publicTarget）：
+//   workspace -> { workspaceId, agentPreset? }
+//   directory -> { cwd, agentPreset? }
+//   none      -> { agentPreset? }
+// session 档不出 create（原版 targetSchema：session 只有 kind + sessionId）。
+Json CreateToJson(const CreateTarget& create) {
+  JsonObject out;
+  out.reserve(2);
+  switch (create.kind) {
+    case CreateDestinationKind::workspace:
+      out.emplace_back("workspaceId", Json(create.workspace_id));
+      break;
+    case CreateDestinationKind::directory:
+      out.emplace_back("cwd", Json(create.cwd));
+      break;
+    case CreateDestinationKind::none:
+      break;
+  }
+  if (!create.agent_preset.empty()) {
+    out.emplace_back("agentPreset", Json(create.agent_preset));
+  }
+  return Json(std::move(out));
+}
+
 Json TargetToJson(const Task& task) {
   JsonObject target;
-  target.reserve(2);
+  target.reserve(3);
   target.emplace_back("kind", Json(task.target_kind.empty() ? std::string("new_once")
                                                             : task.target_kind));
   if (!task.target_session_id.empty()) {
     target.emplace_back("sessionId", Json(task.target_session_id));
+  }
+  // 域 v3：new_once / new 带 create（原版 publicTarget 对非 session 目标都带）。
+  if (task.target_kind != "session") {
+    target.emplace_back("create", CreateToJson(task.target_create));
   }
   return Json(std::move(target));
 }
@@ -358,16 +394,114 @@ std::string LegacyDefaultSessionId(const std::string& task_id) {
   return "session-schedule-" + Sha256Hex(Bytes(task_id));
 }
 
-// 校验并解析 request.target。
+// 解析并校验 target.create（原版 index.ts:175-185 的 storedCreate）。
 //
-// 缺省值依据原版 dsh-schedule/src/index.ts:389：
-//   const target = await this.resolveTarget(request.target ?? { kind: 'new_once' }, signal)
-// 即「请求里没有 target」时原版用 new_once（同一个新会话承接后续所有触发），
-// 不是 new（每次触发新开一个会话）。storage.ts:87 对缺 target 的旧记录也是 new_once。
-// 注意：这里只决定「字段缺失时」的缺省；request 显式给了 target 就原样保留
-// （旧版本用 new 默认值建好的记录里 target 是显式落盘的，读回仍是 new）。
+// 规则逐字照抄：
+//   * 出现空串 -> invalid_rule（workspaceId / cwd / agentPreset 都必须非空）；
+//   * workspaceId 与 cwd 同时出现 -> invalid_rule（一个目标至多带两者之一）；
+//   * 都缺 -> destination kind:'default'（这里表现为 none）；
+//   * workspaceId 是否存在由调用方在装配层注入查表后校验。
+Status ParseCreate(const Json* value, CreateTarget* out) {
+  out->kind = CreateDestinationKind::none;
+  out->workspace_id.clear();
+  out->cwd.clear();
+  out->agent_preset.clear();
+  out->legacy_directory = false;
+  if (value == nullptr || value->is_null()) return Status();
+  if (!value->is_object()) return Invalid("'create' must be an object");
+  const Json* workspace = value->find("workspaceId");
+  const Json* cwd = value->find("cwd");
+  if (workspace != nullptr && !workspace->is_null() && !workspace->is_string()) {
+    return InvalidRule("'target.create.workspaceId' must be a string");
+  }
+  if (cwd != nullptr && !cwd->is_null() && !cwd->is_string()) {
+    return InvalidRule("'target.create.cwd' must be a string");
+  }
+  const bool has_workspace = workspace != nullptr && !workspace->is_null();
+  const bool has_cwd = cwd != nullptr && !cwd->is_null();
+  if (has_workspace && has_cwd) {
+    return InvalidRule("target create accepts workspaceId or cwd, not both");
+  }
+  if (has_workspace && workspace->as_string().empty()) {
+    return InvalidRule(
+        "target create workspaceId, cwd, and agentPreset must be non-empty when present");
+  }
+  if (has_cwd && cwd->as_string().empty()) {
+    return InvalidRule(
+        "target create workspaceId, cwd, and agentPreset must be non-empty when present");
+  }
+  if (has_workspace) {
+    out->kind = CreateDestinationKind::workspace;
+    out->workspace_id = workspace->as_string();
+  } else if (has_cwd) {
+    out->kind = CreateDestinationKind::directory;
+    out->cwd = cwd->as_string();
+  }
+  const Json* preset = value->find("agentPreset");
+  if (preset != nullptr && !preset->is_null()) {
+    if (!preset->is_string() || preset->as_string().empty()) {
+      return InvalidRule(
+          "target create workspaceId, cwd, and agentPreset must be non-empty when present");
+    }
+    out->agent_preset = preset->as_string();
+  }
+  return Status();
+}
+
+// 读回落盘记录的 create（v1/v2 只有 cwd?/agentPreset?，v3 才有 destination）。
+// 旧行的 cwd 是「当时用来指工作区的目录」，标记 legacy_directory 交启动迁移处理
+// （原版 storage.ts:legacyDirectoryOf）；v3 写入的 directory 不标。
+Status ParseStoredCreate(const Json& create, std::size_t index, bool legacy, CreateTarget* out) {
+  out->kind = CreateDestinationKind::none;
+  out->workspace_id.clear();
+  out->cwd.clear();
+  out->agent_preset.clear();
+  out->legacy_directory = false;
+  if (!create.is_object()) {
+    return Status::Error(ErrorCode::kParse, "schedule record #" + std::to_string(index) +
+                         " has a non-object 'create'");
+  }
+  if (!legacy) {
+    const Json* destination = create.find("destination");
+    if (destination != nullptr && !destination->is_null() && destination->is_object()) {
+      const std::string kind = destination->get_string("kind");
+      if (kind == "workspace") {
+        out->kind = CreateDestinationKind::workspace;
+        out->workspace_id = destination->get_string("workspaceId");
+        if (out->workspace_id.empty()) {
+          return Status::Error(ErrorCode::kParse,
+                               "schedule record #" + std::to_string(index) +
+                                   " names a workspace destination without workspaceId");
+        }
+      } else if (kind == "directory") {
+        out->kind = CreateDestinationKind::directory;
+        out->cwd = destination->get_string("cwd");
+        if (out->cwd.empty()) {
+          return Status::Error(ErrorCode::kParse,
+                               "schedule record #" + std::to_string(index) +
+                                   " names a directory destination without cwd");
+        }
+      }
+    }
+  }
+  // 旧行（以及 v3 的 default）用 cwd 键表示目录；旧行同时登记为待迁移。
+  if (out->kind == CreateDestinationKind::none) {
+    const Json* cwd = create.find("cwd");
+    if (cwd != nullptr && cwd->is_string() && !cwd->as_string().empty()) {
+      out->kind = CreateDestinationKind::directory;
+      out->cwd = cwd->as_string();
+      out->legacy_directory = legacy;
+    }
+  }
+  const Json* preset = create.find("agentPreset");
+  if (preset != nullptr && preset->is_string()) out->agent_preset = preset->as_string();
+  return Status();
+}
+
 Status ParseTarget(const Json* value, std::string* kind, std::string* session_id,
-                   std::vector<std::string>* involved) {
+                   CreateTarget* create, std::vector<std::string>* involved,
+                   const std::function<bool(const std::string&)>& workspace_exists) {
+  *create = CreateTarget{};
   if (value == nullptr || value->is_null()) {
     // 缺省 new_once：原版 index.ts:389 之后马上进 resolveTarget 的
     // case 'new_once'（:633-635），在**创建时**就预留 sessionId；
@@ -386,6 +520,16 @@ Status ParseTarget(const Json* value, std::string* kind, std::string* session_id
   *kind = target_kind;
   session_id->clear();
   involved->clear();
+  if (target_kind != "session") {
+    // 原版 validateTarget（index.ts:736-745）：arming 时校验 workspace 存在，
+    // 不存在就 invalid_rule；投递阶段的 workspace/not-found 由装配层报。
+    Status create_status = ParseCreate(value->find("create"), create);
+    if (!create_status.ok()) return create_status;
+    if (create->kind == CreateDestinationKind::workspace && workspace_exists &&
+        !workspace_exists(create->workspace_id)) {
+      return InvalidRule("target project '" + create->workspace_id + "' does not exist");
+    }
+  }
   if (target_kind == "session") {
     const std::string bound = value->get_string("sessionId");
     if (bound.empty()) return Invalid("target session has no sessionId");
@@ -393,11 +537,9 @@ Status ParseTarget(const Json* value, std::string* kind, std::string* session_id
     involved->push_back(bound);
   } else if (target_kind == "new_once") {
     // 原版 index.ts:633-635：new_once 的预留 id 由 Host 生成
-    // （`session-${randomUUID()}`），resolveTarget 不读调用方给的 sessionId。
+    // （session-<uuid>），resolveTarget 不读调用方给的 sessionId。
     // 但「读旧记录后编辑」必须先认已经落盘的那个 id，否则每次 edit 都会换预留号，
     // 之前投递过的会话就被丢下了 —— 所以请求里给了 sessionId 就沿用，没给才现生成。
-    // 原版 edit 显式传 patch.target 时会重新生成，那是「用户主动改投递目的地」
-    // 的语义；本内核也只有显式传 target 才走到这里，两者不冲突。
     const std::string reserved = value->get_string("sessionId");
     *session_id = reserved.empty() ? ReserveSessionId() : reserved;
     involved->push_back(*session_id);
@@ -551,6 +693,19 @@ std::string RenderSessionTitle(const Task& task, std::int64_t now_ms) {
   return task.title + " \xC2\xB7 " + stamp;
 }
 
+// ------------------------------------------------- CanonicalScheduleDirectory
+
+std::string CanonicalScheduleDirectory(const std::string& directory) {
+  if (directory.empty()) return std::string();
+  const auto* bytes = reinterpret_cast<const char8_t*>(directory.data());
+  const fs::path given(std::u8string(bytes, directory.size()));
+  std::error_code ec;
+  const fs::path normalized = fs::weakly_canonical(given, ec);
+  const fs::path chosen = ec ? given.lexically_normal() : normalized;
+  const std::u8string text = chosen.u8string();
+  return std::string(reinterpret_cast<const char*>(text.data()), text.size());
+}
+
 // ------------------------------------------------------------- PlanDelivery
 
 DeliveryPlan PlanDelivery(const Task& task) {
@@ -571,10 +726,14 @@ DeliveryPlan PlanDelivery(const Task& task) {
     plan.session_id = task.target_session_id.empty() ? ReserveSessionId() : task.target_session_id;
     plan.create_if_missing = true;
     plan.bind_after_delivery = true;
+    // 建会话用的目标（workspace / directory / default）随计划交给装配层：
+    // 原版 createAgent(sessionId, target.create) 就是拿这份值去 session/create。
+    plan.create = task.target_create;
     return plan;
   }
   // 其余（含 'new' 与未知值）：每次一个新会话。
   plan.session_id = ReserveSessionId();
+  plan.create = task.target_create;
   plan.create_if_missing = true;
   return plan;
 }
@@ -616,6 +775,18 @@ Status ScheduleStore::Load() {
   if (!status.ok()) return status;
   if (!document.is_object()) {
     return Status::Error(ErrorCode::kParse, "schedule file is not a JSON object: '" + file_path + "'");
+  }
+  // 版本闸（原版 storage.ts: name:'schedule', version:3, compatibleVersions:[1,2]；
+  // 子系统文档：unsupported versions reject before tasks activate）。
+  // 缺 version 视为 v1：本内核早期写的文件就是 {version:1, tasks:[...]}。
+  const Json* version = document.find("version");
+  const std::int64_t file_version =
+      version == nullptr ? std::int64_t{1} : version->as_int64(0);
+  if (file_version < 1 || file_version > 3) {
+    return Status::Error(ErrorCode::kParse,
+                         "version-mismatch: schedule file claims version " +
+                             std::to_string(file_version) + " (this Host reads 1..3): '" +
+                             file_path + "'");
   }
   const Json* records = document.find("tasks");
   if (records == nullptr || !records->is_array()) {
@@ -666,6 +837,14 @@ Status ScheduleStore::Load() {
     if (target != nullptr && target->is_object()) {
       task.target_kind = target->get_string("kind");
       task.target_session_id = target->get_string("sessionId");
+      // 域 v3：create 的形态随文件版本而定 —— v1/v2 的 cwd 是「指工作区的目录」，
+      // v3 才有 destination（原版 storage.ts:legacyDirectoryOf）。
+      const Json* create = target->find("create");
+      if (create != nullptr && !create->is_null()) {
+        Status create_status =
+            ParseStoredCreate(*create, index, file_version < 3, &task.target_create);
+        if (!create_status.ok()) return create_status;
+      }
     }
     // 缺 target 字段的旧记录按原版 dsh-schedule/src/storage.ts:84-90 的规则补：
     //   savedTarget === undefined -> { kind: 'new_once', sessionId: defaultSessionId(record.id) }
@@ -710,25 +889,37 @@ Status ScheduleStore::Load() {
   return Status();
 }
 
+// 已持锁的写盘：**调用方已持有 mutex_**，快照直接拷（不再加锁 → 不会重入）。
+Status ScheduleStore::WriteLockedNoRelock() const {
+  std::vector<Task> snapshot(tasks_);
+  return WriteSnapshot(snapshot);
+}
+
+// 锁外入口：取一次快照（这是 mutex_ 唯一的加锁点），再交给 WriteSnapshot。
 Status ScheduleStore::WriteLocked() const {
-  // 先拷贝一份任务副本，再在**锁外**做序列化与写盘（1.9.21 审查高 #3 的连带项）。
-  //
-  // 原实现持 mutex_ 一路写文件：写盘是几毫秒到几十毫秒的系统调用，期间任何
-  // 其它线程的 schedule/create、list、Find 以及 tick 全被挡住。而 Task 按值
-  // 语义之后，快照与表之间已无共享，锁外写盘不会破坏"内存是权威"的语义：
-  // 下一次成功写盘会把积压的变更一起写下去（见 scheduler.cc 的注释）。
   std::vector<Task> snapshot;
   {
     const std::lock_guard<std::mutex> lock(mutex_);
     snapshot = tasks_;
   }
+  return WriteSnapshot(snapshot);
+}
+
+Status ScheduleStore::WriteSnapshot(const std::vector<Task>& snapshot) const {
+  // 只做序列化与写盘，锁外执行（1.9.21 审查高 #3 的连带项）。
+  //
+  // 原实现持 mutex_ 一路写文件：写盘是几毫秒到几十毫秒的系统调用，期间任何
+  // 其它线程的 schedule/create、list、Find 以及 tick 全被挡住。而 Task 按值
+  // 语义之后，快照与表之间已无共享，锁外写盘不会破坏"内存是权威"的语义：
+  // 下一次成功写盘会把积压的变更一起写下去（见 scheduler.cc 的注释）。
   const std::string file_path = FilePath();
   JsonArray records;
   records.reserve(snapshot.size());
   for (const Task& task : snapshot) records.emplace_back(task.ToJson());
   JsonObject root;
   root.reserve(2);
-  root.emplace_back("version", Json(std::int64_t{1}));
+  // 域 v3：写 3；读 1/2 照旧接受（旧行的 create 只有 cwd，见 ParseStoredCreate）。
+  root.emplace_back("version", Json(std::int64_t{3}));
   root.emplace_back("tasks", Json(std::move(records)));
   const std::string text = Json(std::move(root)).dump();
 
@@ -788,7 +979,8 @@ Status ScheduleStore::WriteLocked() const {
 }
 
 Status ScheduleStore::Save() const {
-  const std::lock_guard<std::mutex> lock(mutex_);
+  // 锁外调用：交给持锁版。WriteLocked() 里的 lock_guard 是 mutex_ 的**唯一**加锁点，
+  // 这里再包一层就会重入非递归 mutex（std::system_error → terminate → 0xC0000409）。
   return WriteLocked();
 }
 
@@ -921,7 +1113,8 @@ Status ScheduleStore::Create(const Json& request, Task* out) {
   }
 
   Status status = ParseTarget(request.find("target"), &task.target_kind,
-                              &task.target_session_id, &task.involved_session_ids);
+                              &task.target_session_id, &task.target_create,
+                              &task.involved_session_ids, workspace_exists_);
   if (!status.ok()) return status;
 
   task.id = "schedule-" + RandomUuidV4();
@@ -931,7 +1124,7 @@ Status ScheduleStore::Create(const Json& request, Task* out) {
 
   const std::lock_guard<std::mutex> lock(mutex_);
   tasks_.push_back(task);
-  status = WriteLocked();
+  status = WriteLockedNoRelock();
   if (!status.ok()) {
     tasks_.pop_back();  // 落盘失败就回滚，内存与文件保持一致
     return status;
@@ -982,7 +1175,7 @@ Status ScheduleStore::Edit(const Json& request, Json* result) {
   if (action == "delete") {
     Task removed = tasks_[index];
     tasks_.erase(tasks_.begin() + static_cast<std::ptrdiff_t>(index));
-    Status status = WriteLocked();
+    Status status = WriteLockedNoRelock();
     if (!status.ok()) {
       tasks_.insert(tasks_.begin() + static_cast<std::ptrdiff_t>(index), std::move(removed));
       return status;
@@ -1020,7 +1213,7 @@ Status ScheduleStore::Edit(const Json& request, Json* result) {
     // 「旧集合 + 新目标的 sessionId」的并集（保持首次出现顺序），不是把旧集合丢掉。
     std::vector<std::string> replaced;
     Status status = ParseTarget(target, &updated.target_kind, &updated.target_session_id,
-                                &replaced);
+                                &updated.target_create, &replaced, workspace_exists_);
     if (!status.ok()) return status;
     for (const std::string& session : replaced) {
       if (std::find(updated.involved_session_ids.begin(), updated.involved_session_ids.end(),
@@ -1046,10 +1239,10 @@ Status ScheduleStore::Edit(const Json& request, Json* result) {
 
   const Task previous = tasks_[index];
   tasks_[index] = updated;
-  Status status = WriteLocked();
-  if (!status.ok()) {
+  Status written = WriteLockedNoRelock();
+  if (!written.ok()) {
     tasks_[index] = previous;  // 落盘失败就回滚，内存与文件保持一致
-    return status;
+    return written;
   }
   *result = updated.ToJson();
   return Status();
@@ -1077,7 +1270,7 @@ Status ScheduleStore::Advance(const std::string& id, std::int64_t now_ms) {
       task.scheduled_at_ms = NextOccurrenceMs(task, now_ms);
     }
     task.updated_at_ms = now_ms;
-    Status status = WriteLocked();
+    Status status = WriteLockedNoRelock();
     if (!status.ok()) task = previous;  // 落盘失败就回滚，内存与文件保持一致
     return status;
   }
@@ -1105,7 +1298,7 @@ Status ScheduleStore::BindDeliveredSession(const std::string& id, const std::str
     // updatedAt 做的增量刷新会漏掉这次变更（毫秒粒度下同一次投递很容易相等）。
     const std::int64_t now = NowMs();
     task.updated_at_ms = now > task.updated_at_ms ? now : task.updated_at_ms + 1;
-    Status status = WriteLocked();
+    Status status = WriteLockedNoRelock();
     if (!status.ok()) task = previous;  // 落盘失败就回滚，内存不能领先于文件
     return status;
   }
@@ -1125,11 +1318,74 @@ Status ScheduleStore::SetStatus(const std::string& id, const std::string& status
       task.scheduled_at_ms = NextOccurrenceMs(task, NowMs());
     }
     task.updated_at_ms = NowMs();
-    Status written = WriteLocked();
+    Status written = WriteLockedNoRelock();
     if (!written.ok()) task = previous;  // 同上，内存不能领先于文件
     return written;
   }
   return Status::Error(ErrorCode::kNotFound, "schedule not found: '" + id + "'");
+}
+
+void ScheduleStore::SetWorkspaceExists(std::function<bool(const std::string&)> exists) {
+  workspace_exists_ = std::move(exists);
+}
+
+bool ScheduleStore::AdoptLegacyDirectoryTargets(
+    const std::function<std::string(const std::string&)>& sole_main_directory) {
+  // 原版 workspace-targets.ts:adoptWorkspaceTargets：逐条任务单独决定
+  // （一个目录改不成不影响别的任务），只处理旧版本用目录指工作区的 new_once/new；
+  // v3 写入的 directory 不参与（legacy_directory 只在读 v1/v2 时为 true）。
+  if (!sole_main_directory) return false;
+  std::vector<Task> snapshot;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    snapshot = tasks_;
+  }
+  std::vector<std::string> adopted;
+  for (const Task& task : snapshot) {
+    if (task.target_kind != "new_once" && task.target_kind != "new") continue;
+    if (task.target_create.kind != CreateDestinationKind::directory) continue;
+    if (!task.target_create.legacy_directory) continue;
+    std::string workspace_id;
+    try {
+      workspace_id = sole_main_directory(task.target_create.cwd);
+    } catch (...) {
+      // 目录无法检查：保持原样，下次投递前再试（原版只记一条 warn）。
+      continue;
+    }
+    if (workspace_id.empty()) continue;
+    // 四元组：id / 新 workspaceId / agentPreset / 旧目录（末项用于并发校验）。
+    adopted.push_back(task.id);
+    adopted.push_back(workspace_id);
+    adopted.push_back(task.target_create.agent_preset);
+    adopted.push_back(task.target_create.cwd);
+  }
+  if (adopted.empty()) return false;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    for (std::size_t i = 0; i + 3 < adopted.size(); i += 4) {
+      for (Task& candidate : tasks_) {
+        if (candidate.id != adopted[i]) continue;
+        // 只在目标仍是同一条旧目录时才改写：并发编辑换了目标就不动。
+        if (candidate.target_create.kind != CreateDestinationKind::directory ||
+            !candidate.target_create.legacy_directory ||
+            candidate.target_create.cwd != adopted[i + 3]) {
+          break;
+        }
+        CreateTarget next;
+        next.kind = CreateDestinationKind::workspace;
+        next.workspace_id = adopted[i + 1];
+        next.agent_preset = adopted[i + 2];
+        next.legacy_directory = false;
+        candidate.target_create = next;
+        // 原版不改 updatedAt：迁移只换目标的记录形态，不是用户编辑。
+        break;
+      }
+    }
+  }
+  // 落盘失败也算成功返回：内存已是新形态，下一次成功写盘会带上它；
+  // 事件由调用方发（原版 adoptTargets 的 finally 里 emitChanged）。
+  WriteLocked();
+  return true;
 }
 
 }  // namespace dsh::schedule

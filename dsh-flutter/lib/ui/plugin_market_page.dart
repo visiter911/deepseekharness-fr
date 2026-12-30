@@ -27,6 +27,7 @@ import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../dsh/icons.dart';
+import '../dsh/plugin_market_source.dart' show MarketCancelToken;
 import '../dsh/theme.dart';
 import 'menu.dart';
 import 'motion.dart';
@@ -824,12 +825,25 @@ class MarketInstallFailure {
 ///
 /// 本机内核没有 plugin-market-index 服务，所以这四件事必须由调用方注入；
 /// 本页自己不发网络请求，也不内置任何索引 URL。
+/// 数据源报告「这次请求被取消了」。
+///
+/// 与失败区分：取消后控制器**不 patch、不 notify**，页面保持原状。
+class MarketSourceCancelled implements Exception {
+  const MarketSourceCancelled();
+}
+
 abstract class PluginMarketSource {
   /// 已配置的索引源列表（原版 listIndexes）。
-  Future<List<MarketIndexSummary>> listIndexes();
+  ///
+  /// [cancelToken] 可选：实现了取消的数据源应在取消时抛 [MarketSourceCancelled]；
+  /// 不实现也不影响既有调用方（默认忽略即可）。
+  Future<List<MarketIndexSummary>> listIndexes({MarketCancelToken? cancelToken});
 
   /// 读取一页（原版 search(url, query)）。
-  Future<MarketPageResult> search(MarketPageRequest request);
+  Future<MarketPageResult> search(
+    MarketPageRequest request, {
+    MarketCancelToken? cancelToken,
+  });
 
   /// 保存索引源列表（原版 setIndexes(urls)）。
   Future<MarketSourceFailure?> setIndexes(List<String> urls);
@@ -984,6 +998,9 @@ const int kMarketPageSize = 50;
 /// 宿主单页上限：原版 MAX_PAGE（market-store.ts:130，对应 limit 的 1..100）。
 const int kMarketMaxPage = 100;
 
+/// 一次 load 最多发多少个分页请求（无进展检测之外的硬上限）。
+const int kMarketMaxPageRequests = 20;
+
 /// 索引源保存失败时的分类：原版 sourceFailure（market-store.ts:136-140）。
 MarketSourceFailure classifySourceFailure(Object error) {
   final String text = error.toString().toLowerCase();
@@ -1026,6 +1043,13 @@ class PluginMarketController extends ChangeNotifier {
   int _listingRead = 0;
   Timer? _textTimer;
 
+  /// 在途列表读取的取消令牌：新的一次 load 或 dispose 会先取消它，
+  /// 让挂起的 HTTP 立刻断开（只丢弃结果的话 socket 还会一直占着）。
+  MarketCancelToken? _listingCancel;
+
+  /// 在途索引源读取的取消令牌（同上）。
+  MarketCancelToken? _indexCancel;
+
   /// 索引源列表刚加过一条时，加载完新列表要选中它（market-store.ts:167）。
   bool _selectAdded = false;
 
@@ -1047,6 +1071,11 @@ class PluginMarketController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _textTimer?.cancel();
+    // 中止在途请求：不这么做，挂起的 socket 会活到超时，页面已销毁却还在读。
+    _listingCancel?.cancel();
+    _listingCancel = null;
+    _indexCancel?.cancel();
+    _indexCancel = null;
     super.dispose();
   }
 
@@ -1126,18 +1155,25 @@ class PluginMarketController extends ChangeNotifier {
   /// 读取索引源列表（market-store.ts:292-311）。
   Future<void> loadIndexes() async {
     final int read = ++_indexRead;
+    // 新的一次读取替换旧的：先取消旧的令牌，免得两条请求并行跑。
+    _indexCancel?.cancel();
+    final MarketCancelToken token = MarketCancelToken();
+    _indexCancel = token;
     if (_state.status == MarketLoadStatus.idle) {
       _patch(_state.copyWith(status: MarketLoadStatus.loading));
     }
     List<MarketIndexSummary> indexes;
     try {
-      indexes = await source.listIndexes();
+      indexes = await source.listIndexes(cancelToken: token);
+    } on MarketSourceCancelled catch (_) {
+      // 被取消 = 不算失败：直接退出，不 patch、不 notify。
+      return;
     } catch (_) {
-      if (_disposed || read != _indexRead) return;
+      if (_disposed || read != _indexRead || token.isCancelled) return;
       _patch(_state.copyWith(status: MarketLoadStatus.error));
       return;
     }
-    if (_disposed || read != _indexRead) return;
+    if (_disposed || read != _indexRead || token.isCancelled) return;
     final String? previous = _state.selected;
     final MarketIndexSummary? last =
         indexes.isEmpty ? null : indexes.last;
@@ -1192,6 +1228,10 @@ class PluginMarketController extends ChangeNotifier {
     bool refresh,
   ) async {
     final int read = ++_listingRead;
+    // 新查询 / 新选中 / 刷新都会走到这里：先取消上一条在途请求。
+    _listingCancel?.cancel();
+    final MarketCancelToken token = MarketCancelToken();
+    _listingCancel = token;
     final MarketListingState? current = _state.listing;
     final MarketSearchResult? kept = current?.url == url ? current!.value : null;
     final DiscoverQuery? answered =
@@ -1219,19 +1259,41 @@ class PluginMarketController extends ChangeNotifier {
 
     MarketSearchResult? value;
     bool restarted = false;
+    // ---- 分页循环的三道护栏（原实现只靠 entries 增长 / nextOffset 变 null 终止）----
+    //   1. limit 恒 > 0：`count - offset` 可能为 0 或负数（count 小、offset 大），
+    //      传下去不是无意义请求就是让下游 RangeError；
+    //   2. 无进展即停：同一 nextOffset 且 entries 没增长，说明服务端原地打转；
+    //   3. 请求数硬上限：防止「每页都有新条目但永不终止」的索引把页面拖死。
+    int? lastNextOffset = -1;
+    int lastLength = -1;
+    var requests = 0;
     while (value == null ||
         (value.entries.length < count && value.nextOffset != null)) {
+      if (requests >= kMarketMaxPageRequests) {
+        _patch(_state.copyWith(listing: fail(MarketListingFailure.fetch)));
+        return;
+      }
       final int offset = value?.entries.length ?? 0;
       final int limit = math.min(count - offset, kMarketMaxPage);
-      final MarketPageResult answer = await source.search(MarketPageRequest(
-        url: url,
-        query: query,
-        offset: offset,
-        limit: limit,
-        fetchedAt: value?.fetchedAt,
-        refresh: refresh && value == null && !restarted,
-      ));
-      if (_disposed || read != _listingRead) return;
+      if (limit <= 0) break;
+      MarketPageResult answer;
+      try {
+        answer = await source.search(
+          MarketPageRequest(
+            url: url,
+            query: query,
+            offset: offset,
+            limit: limit,
+            fetchedAt: value?.fetchedAt,
+            refresh: refresh && value == null && !restarted,
+          ),
+          cancelToken: token,
+        );
+      } on MarketSourceCancelled catch (_) {
+        // 被取消（dispose 或被新搜索替换）：不 patch、不 notify。
+        return;
+      }
+      if (_disposed || read != _listingRead || token.isCancelled) return;
       final MarketSearchResult? page = answer.value;
       if (page == null) {
         _patch(_state.copyWith(
@@ -1239,6 +1301,16 @@ class PluginMarketController extends ChangeNotifier {
         ));
         return;
       }
+      // 无进展检测：同样长度的结果 + 同样的 nextOffset = 服务端没在前进。
+      requests++;
+      if (page.entries.isEmpty &&
+          page.nextOffset == lastNextOffset &&
+          (value?.entries.length ?? 0) == lastLength) {
+        _patch(_state.copyWith(listing: fail(MarketListingFailure.fetch)));
+        return;
+      }
+      lastNextOffset = page.nextOffset;
+      lastLength = (value?.entries.length ?? 0) + page.entries.length;
       if (value == null || page.fetchedAt == value.fetchedAt) {
         value = value == null
             ? page
@@ -1260,7 +1332,13 @@ class PluginMarketController extends ChangeNotifier {
         value = null;
       }
     }
-    final DiscoverQuery declared = declaredQuery(query, value.metadata);
+    // 循环已退出：要么拿到第一页，要么因为 limit<=0 提前 break。
+    final MarketSearchResult? loaded = value;
+    if (loaded == null) {
+      _patch(_state.copyWith(listing: fail(MarketListingFailure.fetch)));
+      return;
+    }
+    final DiscoverQuery declared = declaredQuery(query, loaded.metadata);
     if (!identical(declared, query)) {
       unawaited(load(url, declared, count, false));
       return;
@@ -1270,12 +1348,12 @@ class PluginMarketController extends ChangeNotifier {
         url: url,
         query: query,
         status: MarketListingStatus.ready,
-        value: value,
+        value: loaded,
         answered: query,
       ),
     ));
     _patch(_state.copyWith(
-      indexes: _settleIndexes(url, value),
+      indexes: _settleIndexes(url, loaded),
     ));
   }
 

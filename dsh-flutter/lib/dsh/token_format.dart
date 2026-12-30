@@ -96,14 +96,19 @@ String formatTokens(num value, [TokenFormats t = TokenFormats.zh]) {
 ///
 /// 逐行照 token-format.ts:23-30：从字符串尾端每 3 位切一组，再用
 /// number.groupSeparator 拼接。原版对参数的要求是「非负安全整数」。
+///
+/// **负数（审计 #88）**：原版把 `value.toString()` 整串分组，负号会作为最后一组
+/// 的一位留在最前面 —— `-123` 切成 `['-', '123']` → `"-,123"`。这里先拆符号，
+/// 只对绝对值分组，再拼回负号（输出 `"-123"` / `"-1,234,567"`）。
 String formatExactTokens(int value, [TokenFormats t = TokenFormats.zh]) {
-  final String digits = value.toString();
+  final String sign = value < 0 ? '-' : '';
+  final String digits = value.abs().toString();
   final List<String> groups = <String>[];
   for (int end = digits.length; end > 0; end -= 3) {
     final int start = end - 3 < 0 ? 0 : end - 3;
     groups.insert(0, digits.substring(start, end));
   }
-  return groups.join(t.groupSeparator);
+  return '$sign${groups.join(t.groupSeparator)}';
 }
 
 /// 原版中文 locale 的数字分隔符（`number.groupSeparator`，locale.ts:80 是 `,`）。
@@ -181,8 +186,15 @@ String _displayPercentUnits(int units, int decimalPlaces) {
 ///
 /// @param cacheReadTokens 从缓存读取的 prompt token 数
 /// @param promptTokens    prompt 侧总量（含缓存读取/写入/未缓存）
-/// @param decimalPlaces   常规精度，0 或 1（原版 :70 的默认值是 0）
+/// @param decimalPlaces   常规精度，0 或 1
 /// @returns 百分比文本；没有 prompt 输入时返回 null
+///
+/// **权威实现（审计 #89）**：默认精度 **0 位**（与原版 token-format.ts:70 一致）。
+///
+/// #89 的实质是「去重」——本仓曾有两份同名实现、默认值不同（0 位 vs 1 位），
+/// 造成同指标在两个面板显示不同小数位。现在只保留这一份权威实现，另一份
+/// （`turn_usage.dart`）改为转发，**默认值回到原版的 0 位**，既有 UI 文案不变；
+/// 需要一位小数的调用方显式传 `1`。
 String? formatCacheHitPercent(
   int cacheReadTokens,
   int promptTokens, [

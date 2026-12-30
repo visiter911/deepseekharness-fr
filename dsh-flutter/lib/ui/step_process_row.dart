@@ -72,6 +72,7 @@ StepActivity activityOfTool(String name) {
       return StepActivity.commands;
     case 'web_search':
     case 'webSearch':
+    case 'image_search':
       return StepActivity.webSearch;
     case 'web_fetch':
     case 'webFetch':

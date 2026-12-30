@@ -12,17 +12,50 @@
 
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { dirname, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { existsSync } from 'node:fs'
 
-// 桌面版 DSH 的安装目录：由环境变量 DSH_INSTALL_DIR 指定，缺省按 Windows 常见位置拼。
-// （开源脱敏：原先硬编码了作者本机的 C:/Users/<name>/AppData/... 路径。）
-const DSH_INSTALL = process.env.DSH_INSTALL_DIR
-  ?? join(process.env.LOCALAPPDATA ?? join(process.env.USERPROFILE ?? '.', 'AppData', 'Local'), 'Programs', 'DeepSeek Harness', 'resources', 'app', 'dsh')
+// 仓库根由**本文件路径**相对推导：tests/ -> plugins-download-page/ -> 仓库根。
+// （旧版写死占位符，没有任何脚本替换它，所以 6 个套件全部 ERR_MODULE_NOT_FOUND。）
+const HERE_DIR = dirname(fileURLToPath(import.meta.url))
+const PLUGIN_ROOT = join(HERE_DIR, '..')
+const REPO_ROOT = join(PLUGIN_ROOT, '..')
+
+// 依赖来源（按优先级）：
+//   1. DSH_INSTALL_DIR：显式指定（CI / 非默认安装位置）；
+//   2. Windows 桌面版安装目录 <LOCALAPPDATA>/Programs/DeepSeek Harness/resources/app/dsh；
+//   3. **本仓库**的 deepseek-harness/apps/cli —— 桌面版把 cordis 等纯 JS 包压进 app.asar
+//      （未解包的 app.asar.unpacked 里只有 .node 原生模块），普通 node 进程读不到 asar
+//      内部；仓库里的 apps/cli/node_modules 是真实目录，可直接 import。
+// 每一步都只认「node_modules/@deepseek-ai/cordis/lib/index.js 真的存在」，不存在就继续
+// 往下试；全都不可用时抛一条人能看懂的错误（不假装通过）。
+function pickInstallDir() {
+  const candidates = []
+  if (typeof process.env.DSH_INSTALL_DIR === 'string' && process.env.DSH_INSTALL_DIR.length > 0) {
+    candidates.push(['DSH_INSTALL_DIR', process.env.DSH_INSTALL_DIR])
+  }
+  if (process.platform === 'win32' && typeof process.env.LOCALAPPDATA === 'string') {
+    candidates.push(['桌面版安装目录', join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness', 'resources', 'app', 'dsh')])
+  }
+  candidates.push(['仓库内 deepseek-harness/apps/cli', join(REPO_ROOT, 'deepseek-harness', 'apps', 'cli')])
+  const probe = join('node_modules', '@deepseek-ai', 'cordis', 'lib', 'index.js')
+  for (const [label, dir] of candidates) {
+    if (existsSync(join(dir, probe))) return { label, dir }
+  }
+  throw new Error(
+    '找不到 @deepseek-ai/cordis（本套件需要真实 Cordis + WebServer）。已试：' +
+    candidates.map(([label, dir]) => label + '=' + dir).join('；') +
+    '。请把 DSH_INSTALL_DIR 指向含 node_modules/@deepseek-ai/cordis 的目录；' +
+    '桌面版 app.asar 内部的依赖普通 node 读不到，请用仓库里的 deepseek-harness/apps/cli。')
+}
+const install = pickInstallDir()
+const DSH_INSTALL = install.dir
 const DSH_MODULES = DSH_INSTALL + '/node_modules'
-const PLUGIN = '<REPO_ROOT>/plugins-download-page'
+const PLUGIN = PLUGIN_ROOT
 const load = specifier => import(pathToFileURL(DSH_MODULES + specifier).href)
 const loadPlugin = path => import(pathToFileURL(PLUGIN + path).href)
+
 
 let failures = 0
 function check(condition, what) {

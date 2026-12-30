@@ -11,12 +11,17 @@
 // 为什么归档用「事件」而不是删文件：原版就是把归档记进会话日志，
 // 删除只存在于工作区（`workspace/delete`）。这样归档可撤销，也不丢数据。
 #include <algorithm>
+#include <cctype>
 #include <string>
 #include <vector>
 
 #include <chrono>
 
 #include "dsh/core/engine.h"
+#include "dsh/questions/question_answer.h"
+#include "dsh/session/inbox.h"
+#include "dsh/session/session_search_index.h"
+#include "dsh/session/title.h"
 
 namespace dsh {
 namespace {
@@ -28,28 +33,6 @@ std::int64_t NowMs() {
 
 Engine* Eng(void* user) { return static_cast<Engine*>(user); }
 
-/// 搜索结果的默认上限，与原版 `SESSION_SEARCH_RESULT_LIMIT` 一致（types.ts:168）。
-constexpr std::size_t kSearchLimit = 20;
-
-/// 大小写无关的子串匹配（只处理 ASCII；中文没有大小写）。
-bool ContainsNoCase(std::string_view haystack, std::string_view needle) {
-  if (needle.empty()) return true;
-  if (needle.size() > haystack.size()) return false;
-  auto lower = [](char c) {
-    return static_cast<char>((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
-  };
-  for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
-    bool hit = true;
-    for (std::size_t j = 0; j < needle.size(); ++j) {
-      if (lower(haystack[i + j]) != lower(needle[j])) {
-        hit = false;
-        break;
-      }
-    }
-    if (hit) return true;
-  }
-  return false;
-}
 
 }  // namespace
 
@@ -62,24 +45,14 @@ Status Engine::SessionRename(const Json& args, Json* value, void* user) {
   if (session_id.empty()) {
     return Status::Error(ErrorCode::kArgumentsInvalid, "sessionId is required");
   }
-  // 标题折叠空白 + 截断，规则与首条消息自动生成标题一致，
-  // 否则用户手填一个超长标题会把侧栏行高撑开。
-  std::string flat;
-  flat.reserve(title.size());
-  bool prev_space = false;
-  for (char c : title) {
-    const bool is_space = (c == ' ' || c == '\n' || c == '\r' || c == '\t');
-    if (is_space) {
-      if (!prev_space && !flat.empty()) flat.push_back(' ');
-      prev_space = true;
-    } else {
-      flat.push_back(c);
-      prev_space = false;
-    }
-  }
-  while (!flat.empty() && flat.back() == ' ') flat.pop_back();
+  // 0.4 接受口径（原版 session-title/src/index.ts 的 SessionTitleService.rename）：
+  //   normalizeSessionTitle(title, maxTitleBytes=80) —— clean + 按 UTF-8 字节截断 + trimEnd；
+  //   规范化后为空则拒绝（上游抛 SessionTitleInvalidError，wire 上是 title-invalid）。
+  // 本内核没有单独的 title-invalid 错误码，沿用 kArgumentsInvalid（见汇报里的映射说明）。
+  const std::string flat = dsh::NormalizeSessionTitle(title, dsh::kSessionTitleMaxBytes);
   if (flat.empty()) {
-    return Status::Error(ErrorCode::kArgumentsInvalid, "title must not be empty");
+    return Status::Error(ErrorCode::kArgumentsInvalid,
+                         "session title must contain visible characters");
   }
 
   std::lock_guard<std::mutex> lock(e->mu_);
@@ -113,17 +86,40 @@ Status Engine::SessionArchive(const Json& args, Json* value, void* user) {
   if (session_id.empty()) {
     return Status::Error(ErrorCode::kArgumentsInvalid, "sessionId is required");
   }
-  std::lock_guard<std::mutex> lock(e->mu_);
-  SessionRuntime* session = e->FindSession(session_id);
-  if (session == nullptr) {
-    return Status::Error(ErrorCode::kSessionNotFound, "no such session: " + session_id);
+  {
+    const std::lock_guard<std::mutex> lock(e->mu_);
+    SessionRuntime* session = e->FindSession(session_id);
+    if (session == nullptr) {
+      return Status::Error(ErrorCode::kSessionNotFound, "no such session: " + session_id);
+    }
+    SessionEvent event;
+    event.type = "session/archive";
+    event.seq = session->folder.cursor() + 1;
+    event.time = NowMs();
+    event.data = Json(JsonObject{{"archived", Json(true)}});
+    e->AppendEvent(session, std::move(event));
   }
-  SessionEvent event;
-  event.type = "session/archive";
-  event.seq = session->folder.cursor() + 1;
-  event.time = NowMs();
-  event.data = Json(JsonObject{{"archived", Json(true)}});
-  e->AppendEvent(session, std::move(event));
+  // ---------------- 同步注册表级归档集合（原版 archiveSession 的同一件写入）----------------
+  //
+  // 上面写的是**会话自己的**事件流（折叠器据此决定列表显隐）；workspace/follow 的
+  // baseline.archivedSessionIds 与 pinnedSessionIds 读的是 **WorkspaceStore 的注册表集合**
+  // （engine.cc 的 OpenStream 直接读 workspaces_->ArchivedSessionIds()）。两者是两份存储：
+  // 只写事件流会让 baseline 的归档集合恒空，而置顶过的会话被归档后仍留在 pinned 里
+  // （客户端按 pinned 排序，会把它钉在最前）。所以这里必须同步一次。
+  //
+  // **锁纪律**：绝不把 workspace 调用放进上面的 `lock(e->mu_)` 里 —— Engine::mu_ 与
+  // WorkspaceStore::mutex_ 之间不留任何嵌套边（本引擎里没有任何持有 mu_ 时调
+  // workspaces_ 的先例：workspace 端点全都在 mu_ 之外调 store）。归档会清置顶，
+  // 这是一次「一次写入改两个集合」的原子操作。
+  //
+  // 失败不改变端点语义：事件流已经落了（归档对会话列表已生效），注册表集合同步失败
+  // 只打日志。原版两者在同一次 durable 写入里，这里没有跨域事务，宁可不一致也不回滚
+  // 已落的事件（回滚要再写一条 unarchive 事件，反而制造两条互相矛盾的记录）。
+  const Status registry = e->SyncWorkspaceArchiveRegistry(session_id, true);
+  if (!registry.ok()) {
+    std::fprintf(stderr, "[session] 归档注册表集合同步失败 %s: %s\n", session_id.c_str(),
+                 registry.message().c_str());
+  }
   Json out(JsonObject{});
   out["sessionId"] = Json(session_id);
   *value = std::move(out);
@@ -136,17 +132,26 @@ Status Engine::SessionUnarchive(const Json& args, Json* value, void* user) {
   if (session_id.empty()) {
     return Status::Error(ErrorCode::kArgumentsInvalid, "sessionId is required");
   }
-  std::lock_guard<std::mutex> lock(e->mu_);
-  SessionRuntime* session = e->FindSession(session_id);
-  if (session == nullptr) {
-    return Status::Error(ErrorCode::kSessionNotFound, "no such session: " + session_id);
+  {
+    const std::lock_guard<std::mutex> lock(e->mu_);
+    SessionRuntime* session = e->FindSession(session_id);
+    if (session == nullptr) {
+      return Status::Error(ErrorCode::kSessionNotFound, "no such session: " + session_id);
+    }
+    SessionEvent event;
+    event.type = "session/archive";
+    event.seq = session->folder.cursor() + 1;
+    event.time = NowMs();
+    event.data = Json(JsonObject{{"archived", Json(false)}});
+    e->AppendEvent(session, std::move(event));
   }
-  SessionEvent event;
-  event.type = "session/archive";
-  event.seq = session->folder.cursor() + 1;
-  event.time = NowMs();
-  event.data = Json(JsonObject{{"archived", Json(false)}});
-  e->AppendEvent(session, std::move(event));
+  // 同步注册表级归档集合（锁外，理由同 SessionArchive）。unarchive **不恢复置顶**
+  // （原版 index.ts:671-674：取消归档只动 archived 集合），所以这里只删不补。
+  const Status registry = e->SyncWorkspaceArchiveRegistry(session_id, false);
+  if (!registry.ok()) {
+    std::fprintf(stderr, "[session] 取消归档注册表集合同步失败 %s: %s\n", session_id.c_str(),
+                 registry.message().c_str());
+  }
   Json out(JsonObject{});
   out["sessionId"] = Json(session_id);
   *value = std::move(out);
@@ -154,54 +159,194 @@ Status Engine::SessionUnarchive(const Json& args, Json* value, void* user) {
 }
 
 // ---- session/search ----
-// args: 扁平 `{query, limit?}`；回 `{items:[summary...], hasMore}`。
-// 原版匹配三条：标题模糊、工作区名、会话 id 子串（list.ts:202-210）
-// + Host 端消息内容检索。本实现先做前三项；消息正文检索需要扫全部事件，
-// 在手机上代价太高，只扫最近一条 assistant 文本。
+// args: 扁平 `{query, limit?, archived?: exclude|include|only, expanded?: bool, seen?: [ids]}`；
+// 回 `{items:[summary + field/snippet/highlights], hasMore, available, complete}`。
+//
+// 上游 rc.1 的检索契约在 api/session-controller/src/list.ts:156-209 的 searchStream
+// （流式帧）；本内核沿用既有的**一元** session/search（Flutter 抽屉与插件 shim 都是
+// rpc），把同一份查询参数与结果字段一次性返回（不分帧，不造 stream 框架）：
+//   * archived 三态（list.ts:158-161 / :168-178）：exclude（缺省，只搜未归档）、
+//     include（两者都搜）、only（只搜已归档）；
+//   * seen（list.ts:171）：上一页已返回的会话 id，与 archived 的排除集合并；
+//   * expanded（list.ts:169-176）：缺省窗口 20（SESSION_SEARCH_RESULT_LIMIT），展开
+//     窗口 100（searchExpandedLimit 默认值）；显式 limit 夹在 [1, 100]；
+//   * origins 只要 [null, rewind]（list.ts:174）：subagent / side 不参与；
+//   * requireCwd（list.ts:175）：没有记录 cwd 的会话不参与；
+//   * 数据源：store_->ReadAll 的 durable 事件（title / user/message / assistant/message /
+//     tool/call / tool/result → title/prompt/response/thinking/tool-call/tool-result）。
+//     字段抽取、片段与高亮、排序都在 session_search_index.{h,cc}（纯函数，可单测）。
+//
+// 锁纪律：mu_ 只护 sessions_ 的快照（summary + cwd/origin/archived）；ReadAll 读盘与
+// 匹配都在锁外做（与 SessionOriginUnlisted 的「读盘不持 mu_」同一条纪律）。
 Status Engine::SessionSearch(const Json& args, Json* value, void* user) {
   Engine* e = Eng(user);
-  const std::string query = args.get_string("query");
-  const std::int64_t limit_raw = args.get_int64("limit", static_cast<std::int64_t>(kSearchLimit));
-  const std::size_t limit = limit_raw > 0 ? static_cast<std::size_t>(limit_raw) : kSearchLimit;
+  const dsh::SessionSearchQuery query = dsh::CompileSessionSearchQuery(args.get_string("query"));
 
-  std::lock_guard<std::mutex> lock(e->mu_);
+  // 会话级过滤：archived 三态（缺省 exclude；未知取值是参数错，上游 list.ts:159-161
+  // 同一句文案）、seen 翻页排除、origin 只留缺省/rewind、requireCwd（cwd 非空）。
+  dsh::SessionSearchFilter filter;
+  if (const Json* raw = args.find("archived"); raw != nullptr) {
+    if (!raw->is_string() || !dsh::SessionSearchArchivedChoiceValid(raw->as_string())) {
+      return Status::Error(ErrorCode::kArgumentsInvalid,
+                           "session search archived must be exclude, include, or only");
+    }
+    filter.archived = raw->as_string();
+  }
+  if (const Json* raw = args.find("seen"); raw != nullptr && raw->is_array()) {
+    for (const Json& id : raw->array()) {
+      if (id.is_string() && !id.as_string().empty()) filter.seen.push_back(id.as_string());
+    }
+  }
+  const std::size_t limit = dsh::SessionSearchResolveLimit(args.get_bool("expanded", false),
+                                                          args.find("limit"));
+
   JsonArray items;
-  bool has_more = false;
-  if (query.empty()) {
+  auto finish = [&](JsonArray out_items, bool more) {
     Json out(JsonObject{});
-    out["items"] = Json(std::move(items));
-    out["hasMore"] = Json(false);
+    out["items"] = Json(std::move(out_items));
+    out["hasMore"] = Json(more);
+    // 本内核全量扫 durable 事件，没有异步索引：总是可用且覆盖完整。
+    out["available"] = Json(true);
+    out["complete"] = Json(true);
     *value = std::move(out);
     return Status();
+  };
+  if (query.Empty()) return finish(std::move(items), false);
+
+  struct Candidate {
+    Json summary;
+    std::string session_id;
+    /// L7：折叠器游标（缓存失效键）。
+    std::int64_t cursor = -1;
+    /// 游标不可用（kNoEventCursor 等）时不写缓存。
+    bool cursor_stale = false;
+    dsh::SessionSearchRankKey rank;
+    dsh::SessionSearchSessionMatch match;
+  };
+
+  // 1) 锁内快照：只读 sessions_ 的元数据，不做文件 IO。
+  std::vector<Candidate> candidates;
+  {
+    const std::lock_guard<std::mutex> lock(e->mu_);
+    for (const auto& kv : e->sessions_) {
+      const SessionRuntime& s = *kv.second;
+      if (!dsh::SessionSearchSessionAllowed(kv.first, s.folder.archived(),
+                                            s.folder.header().origin, s.cwd, filter)) {
+        continue;
+      }
+      Candidate candidate;
+      candidate.summary = s.folder.summary();
+      candidate.session_id = s.session_id;
+      // L7：把折叠器游标带出锁外当缓存键。游标在 mu_ 内读，读盘在锁外做，
+      // 中间可能有新事件推进游标 —— 那只会让缓存键比实际日志略旧，
+      // 下次搜索发现键不匹配就重算，**不会**返回陈旧文本（宁可多算不可错算）。
+      candidate.cursor = s.folder.cursor();
+      candidate.cursor_stale = candidate.cursor < 0;
+      candidates.push_back(std::move(candidate));
+    }
   }
 
-  std::vector<Json> hits;
-  for (const auto& kv : e->sessions_) {
-    const SessionRuntime& s = *kv.second;
-    if (s.folder.archived()) continue;
-    // 空白会话不参与搜索：与 session/list 的过滤保持一致，
-    // 否则「列表里看不到、搜索却能搜到」会让人以为列表漏了东西。
-    if (!s.folder.has_content()) continue;
-    const std::string& title = s.folder.title();
-    const bool hit = ContainsNoCase(title, query) ||
-                     ContainsNoCase(s.session_id, query) ||
-                     ContainsNoCase(s.cwd, query) ||
-                     ContainsNoCase(s.folder.last_text(), query);
-    if (hit) hits.push_back(s.folder.summary());
+  // 2) 锁外读 durable 事件并匹配（读盘不持 mu_）。
+  //
+  // L7：按 (sessionId, folder.cursor()) 命中缓存的可搜索文本，避免每次搜索都对
+  // 每个候选会话 ReadAll + BuildSessionSearchTexts。
+  //   * 快照阶段（上面 step 1）已经在 mu_ 内取到了 cursor，键因此与日志进度一致；
+  //   * 缓存**不**做增量续读：游标变了就整体重算该会话（日志只追加，重算是正确的；
+  //     增量续读要先支持「按 seq 之后读取」，store 目前只有 ReadAll，属于更大的改动）；
+  //   * 失效键是 `folder.cursor()` = **折叠器**（内存里已折进的事件进度），
+  //     不是文件 size/mtime；读盘仍走 `store_->ReadAll`（整份读文件）。
+  //     compaction 会往日志**追加** `session/compaction` 事件，折叠器折到它时
+  //     游标同样推进 —— 所以 compaction 之后的下一次搜索会因键变化而重算，
+  //     不会继续用 compaction 之前的旧文本。
+  std::vector<Candidate> matched;
+  matched.reserve(candidates.size());
+  for (Candidate& candidate : candidates) {
+    std::vector<dsh::SessionSearchText> texts;
+    bool used_cache = false;
+    {
+      const std::lock_guard<std::mutex> cache_lock(e->search_mu_);
+      const auto it = e->search_cache_.find(candidate.session_id);
+      if (it != e->search_cache_.end() && it->second.cursor == candidate.cursor &&
+          !candidate.cursor_stale) {
+        // 反序列化回 SessionSearchText（缓存里存 Json 以免头文件依赖索引类型）。
+        for (const Json& raw : it->second.texts) {
+          if (!raw.is_object()) continue;
+          dsh::SessionSearchText t;
+          t.field = raw.get_string("field");
+          t.text = raw.get_string("text");
+          t.seq = raw.get_int64("seq", 0);
+          t.time = raw.get_int64("time", 0);
+          texts.push_back(std::move(t));
+        }
+        used_cache = true;
+      }
+    }
+    if (!used_cache) {
+      std::vector<Json> events;
+      if (e->store_ == nullptr || !e->store_->ReadAll(candidate.session_id, &events).ok()) continue;
+      texts = dsh::BuildSessionSearchTexts(events);
+      // 回填缓存：序列化一份 Json 快照 + 记下这一轮的游标键。
+      JsonArray snapshot;
+      const std::size_t reserve_hint = texts.size();
+      (void)reserve_hint;
+      for (const dsh::SessionSearchText& t : texts) {
+        JsonObject row;
+        row.emplace_back("field", Json(t.field));
+        row.emplace_back("text", Json(t.text));
+        row.emplace_back("seq", Json(t.seq));
+        row.emplace_back("time", Json(t.time));
+        snapshot.push_back(Json(JsonObject(std::move(row))));
+      }
+      {
+        const std::lock_guard<std::mutex> cache_lock(e->search_mu_);
+        // 游标未知（cursor_stale）时不写缓存：下一次搜索拿到真游标再填，避免缓存
+        // 记下一个可能已经过期的键。
+        if (!candidate.cursor_stale) {
+          if (e->search_cache_.size() >= Engine::kSearchCacheMaxEntries &&
+              e->search_cache_.find(candidate.session_id) == e->search_cache_.end()) {
+            // 淘汰实现：丢 `begin()` 那条，即 **sessionId 字典序最小**的一条。
+            // 不是 LRU，也不是游标最旧 —— 注释与代码必须一致（L1）。
+            e->search_cache_.erase(e->search_cache_.begin());
+          }
+          auto& slot = e->search_cache_[candidate.session_id];
+          slot.cursor = candidate.cursor;
+          slot.texts = std::move(snapshot);
+        }
+      }
+    }
+    dsh::SessionSearchSessionMatch match;
+    if (!dsh::MatchSessionSearchSession(texts, query, &match)) continue;
+    candidate.match = std::move(match);
+    candidate.rank.session_id = candidate.session_id;
+    candidate.rank.field = candidate.match.field;
+    candidate.rank.hits = candidate.match.hits;
+    candidate.rank.updated_at = candidate.summary.get_int64("updatedAt", 0);
+    matched.push_back(std::move(candidate));
   }
-  std::sort(hits.begin(), hits.end(), [](const Json& a, const Json& b) {
-    return a.get_int64("updatedAt") > b.get_int64("updatedAt");
+
+  // 3) 排序：字段优先级 → 命中数降序 → updatedAt 降序（sessionId 升序兜底）。
+  std::sort(matched.begin(), matched.end(), [](const Candidate& a, const Candidate& b) {
+    return dsh::SessionSearchRankLess(a.rank, b.rank);
   });
-  if (hits.size() > limit) {
-    has_more = true;
-    hits.resize(limit);
+
+  const bool has_more = matched.size() > limit;
+  const std::size_t take = has_more ? limit : matched.size();
+  for (std::size_t i = 0; i < take; ++i) {
+    // 旧字段原样保留：sessionId/updatedAt/running/blank/goal/projections/cwd/...
+    Json item = matched[i].summary;
+    item["field"] = Json(matched[i].match.field);
+    item["snippet"] = Json(matched[i].match.snippet);
+    JsonArray highlights;
+    for (const auto& span : matched[i].match.highlights) {
+      JsonObject highlight;
+      highlight.emplace_back("start", Json(static_cast<std::int64_t>(span.first)));
+      highlight.emplace_back("end", Json(static_cast<std::int64_t>(span.second)));
+      highlights.push_back(Json(std::move(highlight)));
+    }
+    item["highlights"] = Json(std::move(highlights));
+    items.push_back(std::move(item));
   }
-  for (auto& h : hits) items.push_back(std::move(h));
-  Json out(JsonObject{});
-  out["items"] = Json(std::move(items));
-  out["hasMore"] = Json(has_more);
-  *value = std::move(out);
-  return Status();
+  return finish(std::move(items), has_more);
 }
 
 // ---- session/fork ----
@@ -288,6 +433,305 @@ Status Engine::SessionFork(const Json& args, Json* value, void* user) {
 
   Json out(JsonObject{});
   out["sessionId"] = Json(new_id);
+  *value = std::move(out);
+  return Status();
+}
+
+// ---- 0.4 rc.1 inbox：next-turn / next-step 队列（原版 core/agent-loop/src/inbox.ts）----
+//
+// 事件 agent/inbox/spliced 是唯一 durable 载体：{target, start, removedCount?, inserted,
+// outcome?}。折叠在 EventFolder（events.cc → InboxApplyEvent，纯函数在 session/inbox.{h,cc}），
+// 本文件只负责按原版 ReactLoopInbox 的语义把变更落成事件（日志是唯一真源：重启后
+// 从事件重放得到同样的队列，claim 账本同样由事件折叠）。
+//
+// 与上游的取舍（最小可用集）：
+//   * 没有独立 Agent 生命周期（SessionRuntime + RunPrompt 线程就是 driver），因此不发
+//     agent/inbox/claimed|inserted|discarded 这类进程内 agent 事件；队列/claim 的 durable
+//     状态与 wire 视图与上游一致。
+//   * claim.interrupted 的恢复（原版 restoreInterrupted：turn 中断后把 claim 还回
+//     next-turn）**未实现** —— 本内核的 turn/end 只用 completed|cancelled|error，
+//     从不产生 interrupted 原因；claim.interrupted 字段仍按原版折叠（interrupted 才保留），
+//     只是没有回填入口。
+
+std::int64_t Engine::InboxSplice(const std::string& session_id, const std::string& target,
+                                 std::int64_t start, std::int64_t delete_count,
+                                 const std::vector<Json>& inserted, bool discard_removed,
+                                 std::vector<Json>* removed) {
+  if (target != "next-turn" && target != "next-step") return 0;
+  std::lock_guard<std::mutex> lock(mu_);
+  SessionRuntime* session = FindSession(session_id);
+  if (session == nullptr) return 0;
+  return InboxSpliceLocked(session, target, start, delete_count, inserted, discard_removed,
+                           removed);
+}
+
+std::int64_t Engine::InboxSpliceLocked(SessionRuntime* session, const std::string& target,
+                                       std::int64_t start, std::int64_t delete_count,
+                                       const std::vector<Json>& inserted,
+                                       bool discard_removed, std::vector<Json>* removed) {
+  // L2：本函数**不自取 mu_**（调用方已持）—— 让「定位 + splice」成为同一个临界区。
+  if (session == nullptr) return 0;
+  if (target != "next-turn" && target != "next-step") return 0;
+  const InboxState& inbox = session->folder.inbox();
+  const std::vector<Json>& queue = target == "next-turn" ? inbox.next_turn : inbox.next_step;
+  // start < 0 → 追加到队尾（原版 append 用 length；这里用 -1 表示「队尾」）。
+  const std::int64_t actual_start = start < 0 ? static_cast<std::int64_t>(queue.size()) : start;
+  const InboxSpliceRange range = NormalizeInboxSplice(queue.size(), actual_start, delete_count);
+  // 预演一次（校验跨队列 id 唯一 / 拿到 removed）—— 不合法就不落事件。
+  InboxState preview = inbox;
+  std::vector<Json> taken;
+  if (!InboxApplySplice(&preview, target, actual_start, delete_count, inserted, discard_removed,
+                        &taken)) {
+    return 0;
+  }
+  Json data(JsonObject{});
+  data["target"] = Json(target);
+  data["start"] = Json(static_cast<std::int64_t>(range.start));
+  if (range.removed > 0) data["removedCount"] = Json(static_cast<std::int64_t>(range.removed));
+  JsonArray inserted_array;
+  inserted_array.reserve(inserted.size());
+  for (const Json& m : inserted) inserted_array.push_back(m);
+  data["inserted"] = Json(std::move(inserted_array));
+  if (discard_removed && range.removed > 0) data["outcome"] = Json(std::string("canceled"));
+  SessionEvent event;
+  event.type = "agent/inbox/spliced";
+  event.time = NowMs();
+  event.seq = session->folder.cursor() + 1;
+  event.data = std::move(data);
+  const std::int64_t seq = event.seq;
+  // 用显式「已持锁」的名字：本函数与 AppendEvent 都不自取 mu_，调用方（
+  // SessionUpdateQueue 的临界区）已持。若这里误用会自加锁的版本，配合
+  // 非递归 std::mutex 会直接自死锁。
+  AppendEventLocked(session, std::move(event));
+  if (removed != nullptr) *removed = std::move(taken);
+  return seq;
+}
+
+std::vector<Json> Engine::InboxClaim(const std::string& session_id, bool turn_start) {
+  std::vector<Json> claimed;
+  std::lock_guard<std::mutex> lock(mu_);
+  SessionRuntime* session = FindSession(session_id);
+  if (session == nullptr) return claimed;
+  // 原版 claim(target, turn)：先领 next-step 全部，target=='next-turn' 时再领 next-turn 一条；
+  // 两次都是「无 outcome 的 splice」（removed 进 claim.pending，由随后的 step/start 结清）。
+  auto claim_queue = [&](const char* target, std::size_t count) {
+    if (count == 0) return;
+    const InboxState& inbox = session->folder.inbox();
+    const std::vector<Json>& queue = std::string(target) == "next-turn" ? inbox.next_turn : inbox.next_step;
+    const std::size_t take = std::min(count, queue.size());
+    for (std::size_t i = 0; i < take; ++i) claimed.push_back(queue[i]);
+    if (take == 0) return;
+    Json data(JsonObject{});
+    data["target"] = Json(std::string(target));
+    data["start"] = Json(static_cast<std::int64_t>(0));
+    data["removedCount"] = Json(static_cast<std::int64_t>(take));
+    data["inserted"] = Json(JsonArray{});
+    SessionEvent event;
+    event.type = "agent/inbox/spliced";
+    event.time = NowMs();
+    event.seq = session->folder.cursor() + 1;
+    event.data = std::move(data);
+    AppendEvent(session, std::move(event));
+  };
+  claim_queue("next-step", session->folder.inbox().next_step.size());
+  if (turn_start) claim_queue("next-turn", 1);
+  return claimed;
+}
+
+bool Engine::InboxHasPending(const std::string& session_id) {
+  std::lock_guard<std::mutex> lock(mu_);
+  SessionRuntime* session = FindSession(session_id);
+  if (session == nullptr) return false;
+  const InboxState& inbox = session->folder.inbox();
+  return !inbox.next_turn.empty() || !inbox.next_step.empty();
+}
+
+bool Engine::InboxHasNextStep(const std::string& session_id) {
+  std::lock_guard<std::mutex> lock(mu_);
+  SessionRuntime* session = FindSession(session_id);
+  if (session == nullptr) return false;
+  return !session->folder.inbox().next_step.empty();
+}
+
+Json Engine::InboxWire(const std::string& session_id) {
+  std::lock_guard<std::mutex> lock(mu_);
+  SessionRuntime* session = FindSession(session_id);
+  if (session == nullptr) return Json(JsonObject{});
+  return session->folder.Inbox();
+}
+
+namespace {
+
+bool HasNonWhitespaceText(const std::string& text) {
+  for (char c : text) {
+    if (!std::isspace(static_cast<unsigned char>(c))) return true;
+  }
+  return false;
+}
+
+Status QueueItemNotFound() {
+  // 本内核 status.cc 没有 session/queue-item-not-found 码；沿用既有做法：
+  // 用 kArgumentsInvalid，消息以原版 wire 码开头（调用方可按前缀识别）。
+  return Status::Error(ErrorCode::kArgumentsInvalid,
+                       "session/queue-item-not-found: queued item is no longer pending");
+}
+
+Status SteerUnavailable() {
+  return Status::Error(ErrorCode::kArgumentsInvalid,
+                       "session/steer-unavailable: current turn no longer accepts steering");
+}
+
+}  // namespace
+
+// ---- session/updateQueue（原版 commands.ts:481-545）----
+// args（kRequest 剥壳后）：{sessionId, itemId, action:{kind:'edit'|'remove'|'steer', content?}}。
+// 回 {accepted:true}。
+//   * edit：content 必须是 text 块数组且含非空白文本（原版 :483-497）；原地替换（同 id）。
+//   * remove：从所在队列移除（outcome:'canceled'）。
+//   * steer：仅当消息在 next-turn 且 agent 在跑（本内核 = SessionRunGate::Busy）时可用
+//     （原版 :518-520）；**先从 next-turn 移除、再 append 到 next-step**（agent.steer）。
+//     这个顺序不是可选偏好：`InboxApplySplice` 强制跨队列 id 唯一，同一 id 不能同时
+//     出现在两个队列，先插 next-step 会被直接拒（inbox.cc:56-64）。插入失败时在
+//     同一临界区内把刚删掉的那条放回 next-turn（M1 补偿），保证原消息仍只有一份。
+//
+// L2：定位（itemId → target/index）与 splice 在**同一个 mu_ 临界区**内完成，
+// 消除「锁外缓存 index 失效」造成改错/删错条目或 remove 静默假成功的 TOCTOU。
+Status Engine::SessionUpdateQueue(const Json& args, Json* value, void* user) {
+  Engine* e = Eng(user);
+  const std::string session_id = args.get_string("sessionId");
+  const std::string item_id = args.get_string("itemId");
+  const Json* action = args.find("action");
+  if (session_id.empty()) return Status::Error(ErrorCode::kArgumentsInvalid, "sessionId is required");
+  if (item_id.empty()) return Status::Error(ErrorCode::kArgumentsInvalid, "itemId is required");
+  if (action == nullptr || !action->is_object()) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "action must be an object");
+  }
+  const std::string kind = action->get_string("kind");
+  if (kind != "edit" && kind != "remove" && kind != "steer") {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "unknown queue action: " + kind);
+  }
+  // ---- edit 的 content 校验（纯参数校验，与队列状态无关，可以在锁外先做完）----
+  JsonArray edit_blocks;
+  if (kind == "edit") {
+    const Json* content = action->find("content");
+    if (content == nullptr || !content->is_array()) {
+      return Status::Error(ErrorCode::kArgumentsInvalid,
+                           "gateway/bad-request: queue edit content must be an array of text blocks");
+    }
+    bool has_text = false;
+    for (const Json& block : content->array()) {
+      if (!block.is_object() || block.get_string("type") != "text") {
+        return Status::Error(ErrorCode::kArgumentsInvalid,
+                             "session/attachment-invalid: queue edits accept text content only");
+      }
+      if (HasNonWhitespaceText(block.get_string("text"))) has_text = true;
+      edit_blocks.push_back(block);
+    }
+    if (!has_text) {
+      return Status::Error(ErrorCode::kArgumentsInvalid,
+                           "gateway/bad-request: queue edit content must include non-whitespace text");
+    }
+  }
+
+  // ---- L2：定位 + splice 在同一把 mu_ 里完成 ----
+  //
+  // 旧实现先在锁内 `InboxLocate` 记住 (target,index)，放锁后才 `InboxSplice`。这两步
+  // 之间 driver 的 `InboxClaim` 或另一条并发队列请求可能移走条目：index 失效后会
+  // **删/改到另一条消息**；或队列变短后 `NormalizeInboxSplice` 把 removed 夹成 0，
+  // remove 于是「空 splice 成功」——用户看到的消息被撤了、实际还在队列里。
+  //
+  // 现在整段在一个临界区内：重新定位 → 校验 → 落盘。任何一步失败都不改状态。
+  const bool busy = questions::SessionRunGate::Instance().Busy(session_id);
+  std::string target;
+  std::size_t index = 0;
+  Json located;
+  {
+    std::lock_guard<std::mutex> lock(e->mu_);
+    SessionRuntime* session = e->FindSession(session_id);
+    if (session == nullptr) {
+      return Status::Error(ErrorCode::kSessionNotFound, "no such session: " + session_id);
+    }
+    // 锁内**重新**定位：这是修复 TOCTOU 的核心一步。
+    if (!InboxLocate(session->folder.inbox(), item_id, &target, &index)) return QueueItemNotFound();
+    const InboxState& inbox = session->folder.inbox();
+    located = target == "next-turn" ? inbox.next_turn[index] : inbox.next_step[index];
+    const std::int64_t at = static_cast<std::int64_t>(index);
+
+    if (kind == "edit") {
+      Json replacement = located;
+      replacement["content"] = Json(JsonArray(edit_blocks));
+      const std::vector<Json> inserted{replacement};
+      if (e->InboxSpliceLocked(session, target, at, 1, inserted, true, nullptr) == 0) {
+        return QueueItemNotFound();
+      }
+    } else if (kind == "remove") {
+      if (e->InboxSpliceLocked(session, target, at, 1, std::vector<Json>(), true, nullptr) == 0) {
+        return QueueItemNotFound();
+      }
+    } else {  // steer
+      if (target != "next-turn" || !busy) return SteerUnavailable();
+      // L2：steer 的两次 splice **在同一临界区内**，消除进程内并发交错与旧快照。
+      //
+      // **顺序必须是「先删 next-turn、再插 next-step」**，不能反过来：
+      // `InboxApplySplice`（inbox.cc:56-64）强制**跨队列 id 唯一**，同一 id 不能同时
+      // 存在于两个队列 —— 先插 next-step 会因为 next-turn 里还有原件而被直接拒（返回 0），
+      // steer 根本走不到第二步。这条约束是上游语义（原版 spliceQueue 同款），
+      // 所以「先插后删」在协议上不可实现，不是性能取舍。
+      //
+      // 于是剩下的风险是：删除已落盘、插入失败/未落盘时消息去哪了。
+      // M1 的做法是**在同一临界区内补偿**：把刚删掉的那条重新放回 next-turn，
+      // 恢复「原消息仍在 next-turn 一份」的不变量，再如实报错。
+      const std::vector<Json> removed_copy{located};
+      if (e->InboxSpliceLocked(session, target, at, 1, std::vector<Json>(), true, nullptr) == 0) {
+        return QueueItemNotFound();
+      }
+      const std::vector<Json> inserted{located};
+      if (e->InboxSpliceLocked(session, "next-step", -1, 0, inserted, true, nullptr) == 0) {
+        // M1 补偿：删除已成功、插入失败。不补偿的话这条消息会**彻底消失**
+        // （next-turn 没了、next-step 也没有）。这里把它放回 next-turn，
+        // 恢复不变量后如实报错 —— 用户看到「steer 失败」，消息仍在待发队列里。
+        //
+        // 放回位置用「当时的下标」在当前队列上归一化（队列因本条删除而变短，
+        // NormalizeInboxSplice 的夹取语义会安全落回原位或队尾）。
+        const bool restored =
+            e->InboxSpliceLocked(session, target, at, 0, removed_copy, true, nullptr) != 0;
+        return Status::Error(ErrorCode::kGatewayInternal,
+                             restored
+                                 ? "queue steer failed to insert into next-step (the original "
+                                   "item was restored to next-turn; it is still queued once)"
+                                 : "queue steer failed to insert into next-step, and restoring "
+                                   "the original to next-turn also failed (the item may be lost)");
+      }
+    }
+  }
+  Json out(JsonObject{});
+  out["accepted"] = Json(true);
+  *value = std::move(out);
+  return Status();
+}
+
+// ---- session/resumeQueue（原版 commands.ts:553-563）----
+// args（kRequest 剥壳后）：{sessionId}；回 {accepted:true}。
+// 原版 agent.wake()：inbox 没有待发消息时什么也不做；空闲且有待发 → 开 driver 消费；
+// 忙（driver 在跑）→ 由它在 turn 边界继续消费（本内核 driver 结束时还会再检查一次）。
+Status Engine::SessionResumeQueue(const Json& args, Json* value, void* user) {
+  Engine* e = Eng(user);
+  const std::string session_id = args.get_string("sessionId");
+  if (session_id.empty()) return Status::Error(ErrorCode::kArgumentsInvalid, "sessionId is required");
+  SessionRuntime* session = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(e->mu_);
+    session = e->FindSession(session_id);
+    if (session == nullptr) {
+      return Status::Error(ErrorCode::kSessionNotFound, "no such session: " + session_id);
+    }
+  }
+  if (e->InboxHasPending(session_id) &&
+      questions::SessionRunGate::Instance().TryAcquireExclusive(session_id)) {
+    e->SpawnInboxDriver(session);
+  }
+  Json out(JsonObject{});
+  out["accepted"] = Json(true);
   *value = std::move(out);
   return Status();
 }

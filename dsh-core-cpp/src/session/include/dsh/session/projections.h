@@ -10,6 +10,9 @@
 //   * contextBreakdown —— token-meter/src/breakdown-projection.ts:144-184（stateVersion 6）
 //   * sessionStats     —— session-stats/src/projection.ts:107-207（stateVersion 1）
 //   * tokenUsage       —— token-meter/src/usage-projection.ts:111-144（stateVersion 2）
+//   * turnOutline      —— session-turn-outline/src/projection.ts（stateVersion 2，
+//                         **summary:false**：只进 session/follow 的 baseline/增量，
+//                         不进 session/list 的摘要键集）
 //
 // 为什么不全量照搬原版机制（注册表 + 动态注册）：本内核的投影集合是编译期固定的，
 // 没有插件注册投影的需求；做静态类的直接成员比引入运行期注册表更简单，也更不容易漂。
@@ -40,13 +43,33 @@ class SessionProjections final {
   /// @param type 事件类型
   /// @param time 事件时刻（epoch ms）
   /// @param data 事件载荷（只读；不持有、不拷贝）
-  void Apply(const std::string& type, std::int64_t time, const Json& data);
+  /// @param seq  该事件的 seq；**只有 turnOutline 用**（turn/start 的 seq 是客户端
+  ///             往回分页到整轮的锚点）。0 = 未知（不写该 turn 的 seq 锚点）。
+  void Apply(const std::string& type, std::int64_t time, const Json& data,
+             std::int64_t seq = 0);
 
   /// @returns {contextPressure?, contextBreakdown?, sessionStats?, tokenUsage?}
   ///
   /// 缺某个单元时**不写该键**（原版 wire schema 对 undocumented 键是 optional；
   /// 值与「键不存在」在客户端是两种语义，见 context-meter 的 `if (context === null) return null`）。
+  ///
+  /// **turnOutline 不在这里**：它是 summary:false 的单元（原版
+  /// session-turn-outline/src/projection.ts 的 wire.summary），只走 session/follow 的
+  /// baseline + 增量通道；混进摘要键集就等于改口径（见 events.cc summary() 的注释）。
+  /// 读它请用 TurnOutline()。
   Json Values() const;
+
+  /// turnOutline 的 wire 视图（原版 wire.view = state.turns）。
+  ///
+  /// 形状：`[{turn, seq, prompt, response}]`，按 turn 严格递增；prompt ≤ 50 字符、
+  /// response ≤ 120 字符（超限以 '…' 收尾）。空数组表示「还没有任何 turn」（不是缺席）。
+  Json TurnOutline() const;
+
+  /// 与上一次 TurnOutline() 相比是否**变化**（增量推送的判据）。
+  ///
+  /// 原版靠「apply 返回同一个 state 引用」让 change feed 保持安静；本内核没有引用
+  /// 语义，用这个版本号等价（draft-only 的 assistant/message 不会提升它）。
+  std::int64_t TurnOutlineVersion() const { return turn_outline_version_; }
 
   /// 清空全部折叠状态（换会话用）。
   void Reset();
@@ -85,6 +108,21 @@ class SessionProjections final {
     int64_t cache_read = 0;
     int64_t cache_write = 0;
   } usage_;
+
+  // ---- turnOutline（原版 session-turn-outline/src/projection.ts）----
+  /// 一条已开始 turn 的大纲事实（原版 TurnOutlineEntry）。
+  struct OutlineEntry {
+    std::int64_t turn = 0;      ///< turn/start 载荷里的 turn 号
+    std::int64_t seq = 0;       ///< 该 turn/start 的 seq（分页锚点）
+    std::string prompt;         ///< 首条人类输入的预览（≤50），空 = 还没有
+    std::string response;       ///< 该轮最终回答的预览（≤120），空 = 还没有
+  };
+  std::vector<OutlineEntry> outline_turns_;
+  /// 打开中那一轮的「最新带文本 assistant 消息」预览；turn/end 时提交到 response。
+  /// 原版把它留在 state.draft 里、**不**投影到 wire —— 所以 draft 变化不算变化。
+  std::string outline_draft_;
+  /// wire 视图（= outline_turns_）的版本号：只在 turns 真正变化时 +1。
+  std::int64_t turn_outline_version_ = 0;
 
   // sessionStats 的打开中 step 边界（原版 openStep）。
   struct OpenStep {

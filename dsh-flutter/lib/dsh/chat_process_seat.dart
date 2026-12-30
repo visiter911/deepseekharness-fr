@@ -17,6 +17,10 @@
 ///     标题换成完成摘要、且不再带详情。
 library;
 
+// 审计 round3 #92：组扫描的唯一实现在 process_groups.dart（buildProcessGroups），
+// 这里只再导出它的产物类型与别名，供既有 import 路径继续使用。
+export 'process_groups.dart' show ProcessGroupsScan;
+
 import 'models.dart' show ChatRow;
 import 'process_groups.dart';
 import 'turn_process.dart';
@@ -159,84 +163,24 @@ class PresentationPolicy {
   }
 }
 
-/// 与 [buildProcessGroups] 同名单的产物：根引用 + 组快照（批次 W1Chat）。
+/// [buildProcessGroups] 的两路结果（原版 `rebuild` 的 `upserts` + `roots`）。
 ///
-/// [buildProcessGroups] 只回根引用（`ProcessRoot`），组快照（`summary` / `closed` /
-/// `members`）被留在它内部的 `groups` 表里，调用方拿不到 —— 而组头文案
-/// （`processGroupTitle`）恰恰只吃快照。原版这边是同一份东西：
-/// `process-groups.ts:94-96` 的 `snapshots()` 与 `:120-143` 的 `rebuild` 产出
-/// `RenderEntry` + `GroupSnapshot` 两路。本函数按完全相同的规则重建两路，
-/// 不改 `process_groups.dart`（该文件已有既存调用方）。
+/// 注意：**类定义已迁到 `process_groups.dart`**（审计 round3 #92 —— 原来这里
+/// 还整段复刻了一份 `scanProcessGroups`，与 `buildProcessGroups` 各写一遍，
+/// 组键也复制成了 `_groupKeyOf`）。现在只有一处实现：
+///   * [buildProcessGroups]（`process_groups.dart`）返回它就是这两路；
+///   * [scanProcessGroups] 只是它的**别名**，便于旧调用方与测试继续用；
+///   * 组头文案（`processGroupTitle`）吃的就是这里的 `groups[key].summary`。
 ///
-/// 规则逐条照抄 `process-groups.ts:120-171`：
-///   1. 行在 `process` 或更外层（[isProcessMember] 为假）→ flush 组并输出独立根；
-///   2. 其余行进当前组；组键 `['process', first.key, first.groupPart ?? null]`（`:133`）；
-///   3. 只有存在成员才建组（README.zh.md:219「仅含元数据的轮次不会产生空组」）；
-///   4. 组的 `closed` = 该轮已结束（`:104,138`）；closed 组清空
-///      `running` / `runningDetail` / `preparing`（`:71`）。
+/// 这里重新导出该类型，保持既有 `import 'chat_process_seat.dart'` 的调用方不变。
+/// （导出行已放到文件顶部。）
+
+/// [buildProcessGroups] 的旧名别名：既有调用方/测试都按 `scanProcessGroups` 调用。
+/// 语义与 [buildProcessGroups] 完全相同（同一个实现），不再单独实现一遍。
 ProcessGroupsScan scanProcessGroups(
   List<ChatRow> rows, {
   required bool Function(String turnId) turnClosed,
-}) {
-  final List<ProcessRoot> roots = <ProcessRoot>[];
-  final Map<String, ProcessGroup> groups = <String, ProcessGroup>{};
-  List<ChatRow> pending = <ChatRow>[];
-  String pendingTurn = '';
-
-  void flush() {
-    if (pending.isEmpty) return;
-    final String key = _groupKeyOf(pending.first);
-    final bool closed = turnClosed(pendingTurn);
-    final ProcessActivitySummary raw = summarizeProcess(pending);
-    final ProcessActivitySummary summary = ProcessActivitySummary(
-      counts: raw.counts,
-      running: closed ? null : raw.running,
-      runningDetail: closed ? '' : raw.runningDetail,
-      preparing: closed ? false : raw.preparing,
-    );
-    groups[key] = ProcessGroup(
-      key: key,
-      turn: pendingTurn,
-      members: pending.map((ChatRow r) => r.id).toList(growable: false),
-      summary: summary,
-      closed: closed,
-    );
-    roots.add(ProcessGroupRoot(key));
-    pending = <ChatRow>[];
-  }
-
-  for (final ChatRow row in rows) {
-    if (pending.isNotEmpty && row.turnId != pendingTurn) flush();
-    if (pending.isEmpty) pendingTurn = row.turnId;
-    if (!isProcessMember(row.kind)) {
-      flush();
-      roots.add(ProcessNodeRoot(row.id));
-      continue;
-    }
-    pending.add(row);
-  }
-  flush();
-  return ProcessGroupsScan(roots: roots, groups: groups);
-}
-
-/// [scanProcessGroups] 的两路结果（原版 `rebuild` 的 `upserts` + `roots`）。
-class ProcessGroupsScan {
-  const ProcessGroupsScan({required this.roots, required this.groups});
-
-  /// 渲染根：组或独立行（原版 `RenderEntry[]`）。
-  final List<ProcessRoot> roots;
-
-  /// 组快照表，键是组键（原版 `GroupSnapshot<ProcessGroupData>`）。
-  final Map<String, ProcessGroup> groups;
-}
-
-/// 组键：`JSON.stringify(['process', first.key, first.groupPart ?? null])`
-/// （`process-groups.ts:133`；手机端 groupPart 恒为 null，见 `process_groups.dart:698-704`）。
-String _groupKeyOf(ChatRow first) {
-  final String escaped = first.id.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
-  return '["process","$escaped",null]';
-}
-
+}) => buildProcessGroups(rows, turnClosed: turnClosed);
 /// 组的标题（原版 `ChatGroupSeat.tsx:110-114`）。
 ///
 /// 原版是一个三元：`data.closed ? processTitle(...) : live.preparing ? prepare.* : stepProcess.*`；

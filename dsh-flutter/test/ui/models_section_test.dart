@@ -577,12 +577,44 @@ void main() {
     await tester.tap(find.text('删除 Acme'));
     await _settle(tester);
 
-    // 两次写：providers（空数组）+ default_provider（''）。
-    expect(fake.countOf('settings/update'), 2);
-    final List<(String, Map<String, dynamic>)> saves =
-        fake.calls.where((c) => c.$1 == 'settings/update').toList();
-    expect(((saves[0].$2['patch'] as Map)['providers'] as List).isEmpty, isTrue);
-    expect((saves[1].$2['patch'] as Map)['default_provider'], '');
+    // 审计 #49：一次 settings/update 的同一份 patch 同时写 providers（空数组）与
+    // default_provider（''）—— 不再拆成两次 save（第二次失败会留下半提交）。
+    expect(fake.countOf('settings/update'), 1);
+    final Map<String, dynamic> patch = Map<String, dynamic>.from(
+      fake.calls.firstWhere((c) => c.$1 == 'settings/update').$2['patch'] as Map,
+    );
+    expect((patch['providers'] as List).isEmpty, isTrue);
+    expect(patch['default_provider'], '');
+  });
+
+  testWidgets('审计 #49：单次 patch 失败 → 两键都不生效（不再有 providers 已落库、default 未清的半提交）', (
+    WidgetTester tester,
+  ) async {
+    // 删除时 default_provider 也要清空：旧实现拆成两次 save，第二次失败就留下
+    // 「providers 已空、default 仍指向已删 id」的半提交（用户重试还会先撞 CAS）。
+    // 现在只有一次 settings/update（同一份 patch）。这里不安排 settings/update →
+    // fake 的 rpc 抛错 = 模拟保存失败，断言一次 RPC、错误可见、两键都未变。
+    final _FakeClient fake = await _pump(
+      tester,
+      describe: _describe(
+        providers: <Map<String, dynamic>>[_provider(id: 'acme', name: 'Acme')],
+        defaultProvider: 'acme',
+        keySet: true,
+      ),
+    );
+
+    await tester.tap(find.text('删除'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.text('删除 Acme'));
+    await _settle(tester);
+
+    expect(fake.countOf('settings/update'), 1,
+        reason: '一次 RPC（不再先 providers 后 default_provider）');
+    expect(find.textContaining('保存失败'), findsOneWidget);
+    // 失败整组回滚：视图仍是原来的 [acme] + default acme，没有半提交。
+    expect(_texts(tester).contains('Acme'), isTrue);
+    expect(fake.countOf('settings/update'), 1);
   });
 
   // ---------------------------------------------------------------- 拉取

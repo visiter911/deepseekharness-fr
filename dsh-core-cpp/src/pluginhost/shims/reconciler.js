@@ -42,11 +42,36 @@
   var nextFiberId = 1;
 
 
+  /// lazy 的身份键：已解析就用**解析后的类型**，还在加载/失败就用 lazy 对象本身。
+  ///
+  /// 为什么要归约：lazy 解析后 processFiber 会把 fiber.typeKey 写成解析出的函数，
+  /// 若这里仍返回 lazy 对象，同一个 <L/> 在父组件重渲染时会被判成「换了类型」，
+  /// 于是 unmount + mount —— 子组件 state 丢光（审计 #53）。
+  function lazyIdentity(type) {
+    var payload = type._payload;
+    if (payload !== null && typeof payload === 'object' && payload.status === 'done') {
+      return payload.value;
+    }
+    return type;
+  }
+
+  /// 复用判定用的身份键：lazy 已解析就取解析后的类型（与矢志渲染时写入的
+  /// fiber.typeKey 一致），否则就是普通 typeKey。
+  function matchTypeKey(element) {
+
+    var tk = typeKeyOf(element);
+    if (tk !== null && typeof tk === 'object' && tk.$typeof === REACT_LAZY) {
+      var padded = lazyIdentity(tk);
+      if (padded !== tk) return padded;
+    }
+    return tk;
+  }
+
   function typeKeyOf(element) {
     if (element == null || typeof element === 'boolean') return '#empty';
     if (typeof element === 'string') return '#text';
     if (typeof element === 'number') return '#text';
-    // Portal 没有 type 字段，靠 $typeof 识别（React 的 ReactPortal 也是这个形状）。
+    // Portal 没有 type 字段，靠 $$typeof 识别（React 的 ReactPortal 也是这个形状）。
     if (element.$$typeof === REACT_PORTAL) return '#portal';
     var type = element.type;
     if (type == null) return '#fragment';
@@ -56,7 +81,7 @@
     if (typeof type === 'object') {
       if (type.$$typeof === REACT_MEMO) return typeKeyOf({ type: type.type });
       if (type.$$typeof === REACT_FORWARD_REF) return type;
-      if (type.$$typeof === REACT_LAZY) return type;
+      if (type.$$typeof === REACT_LAZY) return lazyIdentity(type);
       if (type.$$typeof === REACT_PROVIDER) return type;
       if (type.$$typeof === REACT_CONTEXT) return type;
       if (type.$$typeof === REACT_PORTAL) return '#portal';
@@ -151,6 +176,7 @@
   var lastFailedFiber = null;
 
   function callComponent(fiber, type, props) {
+
     var prev = I.currentFiber;
     I.currentFiber = fiber;
     fiber.hookIndex = 0;
@@ -206,16 +232,26 @@
     var element = fiber.element;
     var type = element.type;
     var meta = fiber.meta;
-    if (meta && meta.kind === 'lazy') {
-      var resolved = type._init(fiber);
-      // _init 在 factory 返回 thenable（动态 import）且还没 resolve 时给出
-      // 一个占位组件，等 promise settle 后再安排整树重绘。
-      if (typeof resolved !== 'function') {
-        return { type: function LazyPending() { return null; }, meta: null };
-      }
-      fiber.meta = null;
+    // lazy 解析：**幂等**。_init 只在第一次真的调 factory，之后直接给已解析值。
+    //
+    // 注意不要把结果写回 fiber.meta = null：memo(lazy(...)) 这类元素下一次渲染
+    // 仍会从元素重新算 meta，于是每次都要再走一遍 lazy 分支。只要 _init 幂等，
+    // 重复走这条分支是安全的（审计 #53 的关键不是「清 meta」，而是身份判定）。
+    while (meta && meta.kind === 'lazy') {
+      var resolved = meta.type._init(fiber);
+      // _init 在 factory 返回 thenable（动态 import）且还没 resolve 时返回 null。
+      if (typeof resolved !== 'function') return { type: function LazyPending() { return null; }, meta: null };
+      type = resolved;
+      // 身份落定成**解析出的类型**（审计 #53）：同一位置的 <L/> 下次重渲染时，
+      // 元素上的 lazy 对象仍是同一个包装，但它的 _payload 已 done，
+      // typeKeyOf 会归约出同一个函数 —— 两边的身份键因此一致，fiber 被复用而不是重挂。
       fiber.typeKey = resolved;
-      return { type: resolved, meta: null };
+      fiber.lazyResolved = true;
+      meta = metaOf({ type: type });
+      if (meta !== null && meta.kind === 'memo') {
+        // memo(lazy(...))：继续往下拆，交给下面 memo 分支处理。
+        return { type: type, meta: meta };
+      }
     }
     return { type: type, meta: meta };
   }
@@ -336,6 +372,7 @@
     }
 
     if (meta && meta.kind === 'lazy') {
+
       var lazyType = meta.type._init(fiber);
       if (typeof lazyType !== 'function') return;  // 还在加载：先渲染空
       meta = metaOf({ type: lazyType });
@@ -360,7 +397,23 @@
     }
 
     if (classOf(type)) {
-      renderClassComponent(fiber, type);
+      // 类组件与函数组件一样要兜住渲染期抛错（审计 #56）：SlotErrorBoundary
+      // 本身可能就是类组件，它包裹的坏子树（也可能写成类）必须能被边界接管，
+      // 而不是一路冒上去让整棵 root.render 白屏。
+      try {
+        renderClassComponent(fiber, type);
+      } catch (error) {
+        // 先记下「崩在哪条 fiber」：handleBoundary 从 lastFailedFiber 往上找边界，
+        // 不记的话它拿到的是上一次（甚至 null）的失败点，边界永远接不住（审计 #56）。
+        lastFailedFiber = fiber;
+        noteRenderFailure(error, type);
+        if (handleBoundary(error)) {
+          fiber.hosts = [];
+          fiber.children = unmountChildren(fiber);
+          return;
+        }
+        throw error;
+      }
       return;
     }
 
@@ -394,41 +447,21 @@
 
   // -------------------------------------------------------------- 类组件
 
-  function renderClassComponent(fiber, type) {
-    var props = fiber.element.props || {};
+  /// 一次「已挂载过的类组件」重渲染要做的事，`renderClassComponent` 与内核展开
+  /// 路径（expandResolve）共用：应用 setState 队列 -> 浅比较 / shouldComponentUpdate
+  /// -> getDerivedStateFromProps -> componentWillUpdate -> render -> 记 pendingEffect。
+  ///
+  /// @param forceSkip 为真时调用方已决定不重渲染（Probe/PureComponent 的提前退出）。
+  /// @returns false 表示本次跳过 render（宿主节点沿用上一次的）。
+  function prepareClassUpdate(fiber, type, instance, props, isMounting) {
     var isPure = type.prototype.isPureReactComponent === true;
-    var instance = fiber.instance;
-    fiber.classType = type;
-    if (instance === null) {
-      instance = new type(props);
-      instance.props = props;
-      instance.context = lookupContext(fiber, null);
-      instance.__fiber = fiber;
-      fiber.instance = instance;
-      instance.state = instance.state == null
-        ? (instance.state === null ? null : {})
-        : instance.state;
-      // getDerivedStateFromProps（原版用不到，但很便宜）
-      if (typeof type.getDerivedStateFromProps === 'function' && instance.state) {
-        var derived = type.getDerivedStateFromProps(props, instance.state);
-        if (derived != null) {
-          instance.state = Object.assign({}, instance.state, derived);
-        }
-      }
-      if (typeof instance.UNSAFE_componentWillMount === 'function') instance.UNSAFE_componentWillMount();
-      if (typeof instance.componentWillMount === 'function') instance.componentWillMount();
-    } else {
-      // PureComponent 的浅比较：props 与 state 都没变才跳过。
-      // selfUpdate（自身 setState 触发的重绘）必须让路，否则 setState 会被吃掉。
-      if (isPure && !fiber.selfUpdate &&
-          instance.__lastProps !== undefined &&
-          I.shallowEqual(instance.__lastProps, props) &&
-          I.shallowEqual(instance.__lastState, instance.state)) {
-        instance.props = props;
-        return;  // PureComponent 的提前退出
-      }
-      instance.props = props;
-    }
+    var prevProps = instance.__lastProps !== undefined ? instance.__lastProps : instance.props;
+    var prevState = instance.__lastState !== undefined ? instance.__lastState : instance.state;
+    // 注意：instance.props 只在 render 之前才换成新值。
+    //   * shouldComponentUpdate(nextProps, nextState) 里的 this.props/this.state 必须仍是上一轮
+    //     的（React 语义）。早期实现先赋值再调用，于是 `sCU(np){ return np.v !== this.props.v }`
+    //     恒为 false，组件永远不更新（审计 #52 的第二层缺陷）。
+    //   * PureComponent 的浅比较读的也正是 this.props/this.state。
 
     // setState 队列
     var callbacks = [];
@@ -449,14 +482,116 @@
       }
     }
 
-    if (typeof instance.UNSAFE_componentWillUpdate === 'function') instance.UNSAFE_componentWillUpdate(props, instance.state);
-    var output = instance.render();
-    fiber.pendingEffects.push({ kind: 'class', instance: instance, callbacks: callbacks });
-    instance.__lastProps = props;
-    instance.__lastState = instance.state;
-    commitComponentOutput(fiber, output);
+    // ── 提前退出：PureComponent 的浅比较。
+    //
+    // selfUpdate 必须让路：setState 必然会改 state，浅比较本身就过不去；但如果
+    // setState 的 partial 是 null（forceUpdate），state 没变，这时要靠 selfUpdate
+    // 放行，否则 forceUpdate 会被吃掉。
+    if (!isMounting && isPure && !fiber.selfUpdate &&
+        instance.__lastProps !== undefined &&
+        I.shallowEqual(prevProps, props) &&
+        I.shallowEqual(prevState, instance.state)) {
+      // 跳过 render，但 state/props 已经落定；回调仍按 React 的语义执行。
+      if (callbacks.length > 0) {
+        fiber.pendingEffects.push({ kind: 'class', instance: instance, callbacks: callbacks,
+                                   prevProps: prevProps, prevState: prevState, skipped: true });
+      }
+      return false;
+    }
+
+    // ── shouldComponentUpdate（审计 #52）：之前完全没调用过，依赖 sCU 做优化/守卫的
+    // 插件组件每次父更新都全量重绘，且 sCU 里的副作用（取消走位之类）不执行。
+    if (!isMounting && typeof instance.shouldComponentUpdate === 'function') {
+      var s = instance.shouldComponentUpdate(props, instance.state);
+      if (s === false) {
+        if (callbacks.length > 0) {
+          fiber.pendingEffects.push({ kind: 'class', instance: instance, callbacks: callbacks,
+                                     prevProps: prevProps, prevState: prevState, skipped: true });
+        }
+        return false;
+      }
+    }
+
+    // ── getDerivedStateFromProps（审计 #55）：React 在**每次**渲染前都调用，
+    // 不只是挂载。派生 state 落在 render 之前，或自身 state 更新之后。
+    if (typeof type.getDerivedStateFromProps === 'function' && instance.state) {
+      var derived = type.getDerivedStateFromProps(props, instance.state);
+      if (derived != null && typeof derived === 'object') {
+        instance.state = Object.assign({}, instance.state, derived);
+      }
+    }
+
+    if (!isMounting) {
+      if (typeof instance.UNSAFE_componentWillUpdate === 'function') instance.UNSAFE_componentWillUpdate(props, instance.state);
+      if (typeof instance.componentWillUpdate === 'function') instance.componentWillUpdate(props, instance.state);
+    }
+    // 到这为止都是「更新前」的钩子（sCU / gDSFP / willUpdate）：this.props 必须是旧值。
+    // render 之前才落定新 props。
+    instance.props = props;
+
+    // componentDidUpdate 要拿到**上一轮**的 props/state（审计 #51）：之前 __lastProps
+    // 在 render 前就被覆盖成新值，回调里读到的是 (新, 新)。
+    fiber.pendingEffects.push({
+      kind: 'class',
+      instance: instance,
+      callbacks: callbacks,
+      prevProps: prevProps,
+      prevState: prevState,
+      skipped: false,
+      isMount: isMounting,
+    });
+
+    return true;
   }
 
+  /// 提交阶段把「上一轮 props/state」落定（componentDidUpdate 已经拿到旧值）。
+  function settleClassSnapshot(entry) {
+    var instance = entry.instance;
+    if (instance === null || instance === undefined) return;
+    instance.__lastProps = instance.props;
+    instance.__lastState = instance.state;
+  }
+
+  function renderClassComponent(fiber, type) {
+    var props = fiber.element.props || {};
+    var instance = fiber.instance;
+    fiber.classType = type;
+    var isMounting = instance === null;
+    if (isMounting) {
+      instance = new type(props);
+      instance.props = props;
+      instance.context = lookupContext(fiber, null);
+      instance.__fiber = fiber;
+      fiber.instance = instance;
+      // 默认 state 是空对象，不是 null。
+      //   早期写的是 instance.state == null ? {} : instance.state，但三元里判断成
+      //   「== null 时给 null、否则给 {}」，于是没写 constructor 的组件 state 直接是 null：
+      //   gDSFP 的对象守卫跳过、this.state.xxx 直接 TypeError（审计 #55 的一半）。
+      if (instance.state === undefined || instance.state === null) instance.state = {};
+    }
+    // 更新前的钩子（sCU / gDSFP / willUpdate）与 setState 队列都在 prepareClassUpdate 里；
+    // 它返回 false 表示本次跳过 render（Probe/Pure/sCU 提前退出）。
+    var shouldRender = prepareClassUpdate(fiber, type, instance, props, isMounting);
+    if (shouldRender) {
+      var output = instance.render();
+      commitComponentOutput(fiber, output);
+    }
+    if (isMounting) {
+      if (typeof instance.UNSAFE_componentWillMount === 'function') instance.UNSAFE_componentWillMount();
+      if (typeof instance.componentWillMount === 'function') instance.componentWillMount();
+      // 挂载期的 willMount 里 push 的 setState 也要生效（React legacy 语义）。
+      if (fiber.classQueue.length > 0) {
+        var queue = fiber.classQueue;
+        fiber.classQueue = [];
+        for (var q = 0; q < queue.length; q++) {
+          var partial = queue[q].partial;
+          if (partial == null) continue;
+          var nv = typeof partial === 'function' ? partial(instance.state, instance.props) : partial;
+          if (nv != null) instance.state = Object.assign({}, instance.state, nv);
+        }
+      }
+    }
+  }
 
   function reconcileChildren(parent, elements) {
     var prev = parent.children || [];
@@ -480,20 +615,22 @@
       if (matchIndex >= 0) {
         used[matchIndex] = true;
         var old = prev[matchIndex];
-        var candidate = createFiber(element, parent);
-        candidate.id = old.id;
-        if (sameType(old, candidate)) {
-          // 复用：保留 hooks / 实例 / 子 fiber
-          candidate.hooks = old.hooks;
-          candidate.instance = old.instance;
-          candidate.mounted = old.mounted;
-          candidate.children = old.children;
-          candidate.hostNode = old.hostNode;
-          candidate.memoizedProps = old.memoizedProps;
-          candidate.classQueue = old.classQueue;
-          candidate.dirty = true;
-          updateFiber(candidate, element);
-          next.push(candidate);
+        // 类型是否相同：**不能**先建一个 candidate 再比较 ——
+        //
+        // 早期实现是「新建 candidate -> sameType(old, candidate) -> 把状态拷到
+        // candidate -> 用它当新 fiber」。那意味着父组件每更新一次，子组件就换一个
+        // fiber 对象；而 hooks 槽里共享的 setState/useReducer dispatch 闭包着**第一次**
+        // 那个 fiber（#50）。之后 dispatch 触发 markDirty(旧 fiber)，flush 重算的是一颗
+        // 已经脱离树的 fiber，rebuildHosts(rootFiber) 遍历到的是新树 —— 宿主树纹丝不动，
+        // 只能等父组件下一次重渲染才把值带出来。
+        //
+        // 现在改为**原地复用**：同一个对象，element / typeKey 就地更新，parent 链、
+        // hooks、dispatch 闭包全部保持有效。
+        var nextKey = matchTypeKey(element);
+    
+        if (old.typeKey === nextKey) {
+          updateFiber(old, element);
+          next.push(old);
           continue;
         }
         unmountFiber(old);
@@ -521,11 +658,47 @@
   function updateFiber(fiber, element) {
     fiber.element = element;
     fiber.key = keyOf(element);
+    fiber.typeKey = matchTypeKey(element);
     fiber.mounted = true;
     fiber.dirty = false;
     fiber.selfUpdate = false;  // 来自父级的 props 更新
     fiber.hookIndex = 0;
+    // 复用同一条 fiber 后 dispatch 闭包自动仍然有效（schedulableFiber 会解析到它）；
+    // 这里再显式重绑一次，覆盖「lazy 解析前建槽、解析后换了目标」的历史槽。
+    rebindFiberDispatches(fiber);
+
     processFiber(fiber);
+
+  }
+
+  /// 让某条 fiber 的**所有** hook 槽都把 dispatch 重新绑到这条 fiber 上。
+  ///
+  /// react.js 的 dispatch 不再闭包 fiber，而是调用 I.scheduleUpdate(slot.fiber)，
+  /// 槽里的 slot.fiber 由 useState/useReducer 每次渲染时刷新；这里只对被复用/被
+  /// 边界重算的 fiber 做一次兜底重绑（例如 slot 是在另一条 fiber 上建立的）。
+  function rebindFiberDispatches(fiber) {
+    var hooks = fiber.hooks;
+    if (hooks === null || hooks === undefined) return;
+    for (var i = 0; i < hooks.length; i++) {
+      var slot = hooks[i];
+      if (slot !== null && typeof slot === 'object') slot.fiber = fiber;
+    }
+  }
+
+  /// 取「当前真正挂在这棵树上的 fiber」。
+  ///
+  /// dispatch 可能被子组件在挂载时闭包住，而那条 fiber 后来被原地复用了（同一个
+  /// 对象，所以通常它就是自己）；但 lazy / 错误边界重算等路径可能留下指向已卸载
+  /// fiber 的槽，所以再沿 parent 链走到根、确认根仍是某个 activeRoot 的 fiber。
+  /// 找不到就把 fiber 在它的（已失效的）树上重算一遍，至少保证状态值不丢。
+  function schedulableFiber(fiber) {
+    if (fiber === null || fiber === undefined) return null;
+    var node = fiber;
+    while (node.parent != null) node = node.parent;
+    for (var i = 0; i < activeRoots.length; i++) {
+      if (activeRoots[i].fiber === node) return fiber;
+    }
+    return fiber;  // expand 会话（无 root）或已卸载：按原 fiber 处理
   }
 
 
@@ -537,6 +710,7 @@
   }
 
   function unmountFiber(fiber) {
+
     if (fiber == null) return;
     if (!fiber.mounted) return;
     // 先卸载子树（子组件的 cleanup 先跑，React 的顺序）
@@ -732,12 +906,25 @@
   function runClassEntry(entry) {
     var instance = entry.instance;
     if (!instance) return;
-    if (!instance.__didMount) {
+    var mounting = instance.__didMount !== true;
+    if (mounting) {
       instance.__didMount = true;
       if (typeof instance.componentDidMount === 'function') {
         try { instance.componentDidMount(); } catch (err) { reportError(err); }
       }
+      // 挂载完成即基线：PureComponent / sCU 下一次拿它当「上一轮」比较。
+      // 不落定的话 __lastProps 永远是 undefined，浅比较的提前退出条件永远不成立，
+      // 父组件每次重渲染都会把只改了无关 props 的纯组件整棵重跑。
+      settleClassSnapshot(entry);
+    } else if (entry.prevProps !== undefined || entry.prevState !== undefined) {
+      // 更新：先给 componentDidUpdate 上一轮的 props/state（审计 #51 —— 早期实现传的
+      // 是 render 时已经覆盖成新值的 __lastProps/__lastState），再把快照落定。
+      if (typeof instance.componentDidUpdate === 'function') {
+        try { instance.componentDidUpdate(entry.prevProps, entry.prevState); } catch (err) { reportError(err); }
+      }
+      settleClassSnapshot(entry);
     } else if (typeof instance.componentDidUpdate === 'function') {
+      // 老式 entry（没有 prev 快照）：退回 __lastProps/__lastState。
       try { instance.componentDidUpdate(instance.__lastProps, instance.__lastState); } catch (err) { reportError(err); }
     }
     for (var i = 0; i < entry.callbacks.length; i++) {
@@ -871,30 +1058,44 @@
     if (typeof type === 'function') {
       if (classOf(type)) {
         var instance = fiber.instance;
-        if (instance === null) {
+        var mounting = instance === null;
+        if (mounting) {
           instance = new type(props);
           instance.props = props;
-          instance.state = instance.state == null ? {} : instance.state;
+          if (instance.state === undefined || instance.state === null) instance.state = {};
           instance.__fiber = fiber;
           fiber.instance = instance;
-          if (!instance.__didMount) {
-            fiber.pendingEffects.push({ kind: 'class', instance: instance, callbacks: [] });
-          }
-        } else {
-          instance.props = props;
         }
-        // setState 队列：渲染前把挂起的更新应用到 state（与 processFiber 同语义）。
-        var queue = fiber.classQueue;
-        fiber.classQueue = [];
-        for (var i = 0; i < queue.length; i++) {
-          if (queue[i].partial != null) {
-            var next = typeof queue[i].partial === 'function'
-              ? queue[i].partial(instance.state, instance.props)
-              : queue[i].partial;
-            if (next != null) instance.state = Object.assign({}, instance.state, next);
-          }
-        }
-        return { call: function () { return instance.render(); }, identity: type };
+        // 内核实际渲染走的就是这条路径（render_rpc.cc 的 ExpandSession），所以
+        // 类生命周期必须在这里也和 processFiber 一致（审计 #57：早期只在首次挂载
+        // 时 push pendingEffect，于是 expand 模式下 componentDidUpdate 一次都不跑）。
+        //
+        // 这里不直接 render：把「准备 + render」包成 call，由 expandComponent 在 fiber
+        // 上下文（I.currentFiber）里执行 —— 类组件的 render 里也可能调用 hook。
+        var didRender = false;
+        return {
+          identity: type,
+          call: function () {
+            if (didRender) return fiber.expandOutput;
+            didRender = true;
+            if (!expandClassPrepare(fiber, type, instance, props, mounting)) {
+              return fiber.expandOutput;  // sCU/Pure 跳过：沿用上一次的宿主树
+            }
+            try {
+              fiber.expandOutput = instance.render();
+            } catch (error) {
+              // 与 processFiber 同语义：先交给错误边界，边界不存在才往上抛。
+              lastFailedFiber = fiber;
+              noteRenderFailure(error, type);
+              if (handleBoundary(error)) {
+                fiber.expandOutput = null;
+                return null;
+              }
+              throw error;
+            }
+            return fiber.expandOutput;
+          },
+        };
       }
       return { call: type, identity: type };
     }
@@ -963,6 +1164,15 @@
       if (rec.slots[i] !== null && rec.slots[i].component === type) return rec.slots[i];
     }
     return null;
+  }
+
+  /// expand 路径的类组件准备：与 processFiber 用**同一份** prepareClassUpdate。
+  ///
+  /// 拆成「准备（提前退出 / sCU / gDSFP / willUpdate / 记 pendingEffect）」+「render」，
+  /// 因为 class render 也可能调用 hook，必须在 I.currentFiber 指向本 fiber 时执行。
+  /// @returns true 表示本次需要 render（false 则沿用上一次的宿主树）。
+  function expandClassPrepare(fiber, type, instance, props, mounting) {
+    return prepareClassUpdate(fiber, type, instance, props, mounting) !== false;
   }
 
   /// 观测源 -> use<Name> 形式的 hook（选择器可选，与 slot-props.js 同语义）。

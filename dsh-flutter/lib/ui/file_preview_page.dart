@@ -550,6 +550,11 @@ class _PlainTextBodyState extends State<_PlainTextBody>
 
   @override
   void dispose() {
+    // #29：查找框控制器与复制提示定时器同样是本 State 的持有物，销毁时必须释放/取消；
+    // 漏掉会让 controller 留在内存并在 debug 下报「was used after being disposed」。
+    _copyTimer?.cancel();
+    _copyTimer = null;
+    _findQuery.dispose();
     _fade.dispose();
     _scroll.dispose();
     super.dispose();

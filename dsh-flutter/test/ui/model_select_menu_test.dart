@@ -372,4 +372,47 @@ void main() {
       expect(find.text('New'), findsNothing);
     });
   });
+
+  // ---------------------------------------------------------------- 审计 #27
+  group('审计 #27：手填模型 id 的临时 controller 在对话框关闭后释放', () {
+    testWidgets('输入并切换：回调收到模型 id，对话框关闭且退出动画期间无异常', (
+      WidgetTester tester,
+    ) async {
+      ModelOption? picked;
+      await tester.pumpWidget(_host(
+        models: _catalog(count: 2),
+        onChanged: (ModelOption m) => picked = m,
+      ));
+      await tester.pumpAndSettle();
+      await _openMenu(tester);
+      await tester.tap(find.text('输入模型 id…'));
+      await tester.pumpAndSettle();
+      expect(find.text('输入模型 id'), findsOneWidget);
+      await tester.enterText(find.byType(TextField).last, 'deepseek-v4.1-flash');
+      await tester.pump();
+      await tester.tap(find.text('切换'));
+      await tester.pumpAndSettle();
+      expect(find.text('输入模型 id'), findsNothing);
+      expect(picked?.id, 'deepseek-v4.1-flash');
+      expect(tester.takeException(), isNull,
+          reason: 'controller.dispose() 在关闭动画期间不能触发 used-after-disposed');
+    });
+
+    testWidgets('取消：回调不触发，对话框关闭且无异常', (WidgetTester tester) async {
+      int picks = 0;
+      await tester.pumpWidget(_host(
+        models: _catalog(count: 2),
+        onChanged: (ModelOption _) => picks++,
+      ));
+      await tester.pumpAndSettle();
+      await _openMenu(tester);
+      await tester.tap(find.text('输入模型 id…'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(find.text('输入模型 id'), findsNothing);
+      expect(picks, 0);
+      expect(tester.takeException(), isNull);
+    });
+  });
 }

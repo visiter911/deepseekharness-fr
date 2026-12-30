@@ -135,7 +135,8 @@ export function renderPage(items, meta = {}) {
   const footer = []
   footer.push('校验方法：下载后比对 SHA-256，与页面上的一致即为完整文件。')
   if (Array.isArray(meta.lanUrls) && meta.lanUrls.length > 0) {
-    footer.push('局域网地址：' + meta.lanUrls.join(' · '))
+    // 逐项转义：lanUrls 可由配置注入，未转义时能直接注入 HTML。
+    footer.push('局域网地址：' + meta.lanUrls.map(one => esc(String(one))).join(' · '))
   }
   if (typeof meta.note === 'string' && meta.note.length > 0) footer.push(esc(meta.note))
   const body = [
@@ -212,12 +213,27 @@ export function renderEmptyPage(meta = {}) {
  * 下载响应头。name 已经是登记表里的精确文件名，不做任何路径拼接。
  * @returns 头对象（content-length 用登记表的大小，与磁盘实际一致时才可靠）。
  */
+/**
+ * `content-disposition` 安全文件名：
+ *   * 去掉 CR/LF（登记表被手工改坏时能注入响应头）与其它控制字符；
+ *   * `filename="..."` 只保留可打印 ASCII，引号/反斜杠剔除；
+ *   * 另给 RFC 5987 的 `filename*=UTF-8''<percent-encoded>`，中文名在各浏览器都能完整落盘。
+ */
+function dispositionFileName(name) {
+  const raw = String(name)
+  // eslint-disable-next-line no-control-regex
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').replace(/["\\]/g, '')
+  const asciiFallback = cleaned.replace(/[^\x20-\x7e]/g, '_') || 'download'
+  const encoded = encodeURIComponent(cleaned).replace(/['()*]/g, ch => '%' + ch.charCodeAt(0).toString(16).toUpperCase())
+  return 'filename="' + asciiFallback + '"; filename*=UTF-8\'\'' + encoded
+}
+
 export function downloadHeaders(item, sizeOnDisk) {
   const size = Number.isFinite(sizeOnDisk) ? sizeOnDisk : Number(item.size)
   return {
     'content-type': contentTypeOf(item.name),
     'content-length': String(size),
-    'content-disposition': 'attachment; filename="' + item.name.replace(/["\\]/g, '') + '"',
+    'content-disposition': 'attachment; ' + dispositionFileName(item.name),
     'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
   }

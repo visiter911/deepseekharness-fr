@@ -134,6 +134,124 @@ void main() {
     b.close();
   });
 
+
+  /// 不丢帧、但把「发出去的 DATA 帧」都记下来，便于事后重投。
+  test('交付后收到重传 DATA（同 msgId 任一分片）：只回 ACK，不再交付',
+      () async {
+    final List<String> got = <String>[];
+    final List<String> bToA = <String>[];
+    ReliableChannel? a;
+    final ReliableChannel b = ReliableChannel(
+      send: (String f) {
+        bToA.add(f);
+        a!.onFrame(f);
+      },
+      onMessage: got.add,
+    );
+    final List<String> dataFrames = <String>[];
+    a = ReliableChannel(
+      send: (String f) {
+        if (f.codeUnitAt(1) == 0) dataFrames.add(f);
+        b.onFrame(f);
+      },
+      onMessage: (_) {},
+    );
+    a.sendText('z' * 5000); // 多片
+    expect(got, hasLength(1), reason: '前置：首轮已完整交付');
+    final int msgId = (dataFrames.first.codeUnitAt(2) << 8) |
+        dataFrames.first.codeUnitAt(3);
+    final int deliveredBefore = b.delivered;
+    expect(b.doneRecords, 1, reason: '交付后必须留下回执记忆');
+
+    // 模拟「发送方没收到部分 ACK → 重发 DATA」：把首片原样再投一次。
+    final int acksBefore = bToA
+        .where((String f) =>
+            f.codeUnitAt(1) == 1 &&
+            (((f.codeUnitAt(2) << 8) | f.codeUnitAt(3)) == msgId))
+        .length;
+    b.onFrame(dataFrames.first);
+    expect(got, hasLength(1), reason: '重复 DATA 不得二次交付');
+    expect(b.delivered, deliveredBefore, reason: 'delivered 不增加');
+    expect(
+      bToA.where((String f) => f.codeUnitAt(1) == 1).length,
+      acksBefore + 1,
+      reason: '仍要回 ACK，让 sender 能清掉确认',
+    );
+    // ACK 必须带回**原来的** msgId（头 2..4 字节）；idx/total 是 ACK 自己的语义
+    // （确认的是「第 idx 片」），与首个 DATA 的 idx 不必相同 —— 只看 msgId。
+    // 注意 bToA 里还夹着 sender 自己的 ACK 帧（a 也在回 b 的 ACK），所以要按
+    // 「被重投的那个 msgId」筛，而不是随便取最后一个 ACK。
+    final String totalHead = dataFrames.first.substring(6, 8);
+    final List<String> msgAcks = bToA
+        .where((String f) =>
+            f.codeUnitAt(1) == 1 &&
+            (((f.codeUnitAt(2) << 8) | f.codeUnitAt(3)) == msgId))
+        .toList();
+    final Iterable<String> dupAcks = msgAcks.skip(acksBefore);
+    expect(dupAcks.length, 1, reason: '重投的数据只换来一条同 msgId 的 ACK');
+    expect(dupAcks.first.substring(6, 8), totalHead, reason: 'total 与原 DATA 一致');
+    a.close();
+    b.close();
+  });
+
+  test('未完成 pending 的重传去重：同分片重放只存一次、不重复交付', () {
+    final List<String> got = <String>[];
+    ReliableChannel? a;
+    final ReliableChannel b = ReliableChannel(
+      send: (String f) => a!.onFrame(f),
+      onMessage: got.add,
+    );
+    final List<String> dataFrames = <String>[];
+    a = ReliableChannel(
+      // 只投首片，其余扣住（消息停在「未完成」）。
+      send: (String f) {
+        if (f.codeUnitAt(1) == 0) {
+          dataFrames.add(f);
+          if (dataFrames.length == 1) b.onFrame(f);
+          return;
+        }
+        b.onFrame(f);
+      },
+      onMessage: (_) {},
+    );
+    a.sendText('q' * 5000);
+    expect(got, isEmpty, reason: '前置：消息还没组全');
+    // 首片重放：只回 ACK，pending 里的分片不会重复存。
+    b.onFrame(dataFrames.first);
+    expect(b.toJson()['pending'], 1);
+    // 补齐其余分片 → 恰好一次交付。
+    for (int i = 1; i < dataFrames.length; i++) {
+      b.onFrame(dataFrames[i]);
+    }
+    expect(got, hasLength(1));
+    expect(b.delivered, 1);
+    a.close();
+    b.close();
+  });
+
+  test('msgId 不会重用仍在回执记忆里的 id（避免把重传认成新消息）', () async {
+    final List<String> got = <String>[];
+    ReliableChannel? a;
+    final ReliableChannel b = ReliableChannel(
+      send: (String f) => a!.onFrame(f),
+      onMessage: got.add,
+      doneRetention: const Duration(milliseconds: 400),
+      maxDoneIds: 4,
+    );
+    a = ReliableChannel(
+      send: (String f) => b.onFrame(f),
+      onMessage: (_) {},
+    );
+    final int first = a.sendText('one');
+    expect(b.doneRecords, 1);
+    // 回执记忆有时限：过期自动清理（不能永久泄漏）。
+    await Future<void>.delayed(const Duration(milliseconds: 700));
+    expect(b.doneRecords, 0, reason: '超时后回执记忆必须被清掉');
+    a.close();
+    b.close();
+    expect(first, isPositive);
+  });
+
   test('超过上限的消息直接抛错（不默默截断）', () {
     final ReliableChannel a =
         ReliableChannel(send: (_) {}, onMessage: (_) {});

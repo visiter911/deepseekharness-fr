@@ -1380,9 +1380,21 @@ class ComputedStyle {
       if (fontSize?.length?.unit == LengthUnit.em) {
         fontSize = CssDimension.px(fontSize!.length!.value * parentFontSize);
       }
+      // font-size 的百分比（以及 calc() 里的百分比）基数就是**父元素的
+      // 计算字号**（CSS Fonts 4 §font-size）。原先漏传 percentBase，导致
+      // pxOrNull 对 120% / calc(100% + 2px) 一律返回 null，字号被静默忽略（审计 #111）。
+      final double? resolved = fontSize?.pxOrNull(
+        parentContext.copyWith(fontSize: parentFontSize),
+        percentBase: parentFontSize,
+      );
+      if (resolved != null && resolved > 0) {
+        // 把解析后的最终 px 写回字段：下游（如 plugin_host_view.dart 里直接
+        // style.fontSize.pxOrNull(ctx) 的调用点）拿到的是同一个值，不再二次解析、
+        // 也不会因为拿不到 percentBase 而回退成硬编码字号。
+        fontSize = CssDimension.px(resolved);
+      }
     }
-    final double resolvedFontSize =
-        fontSize?.pxOrNull(parentContext.copyWith(fontSize: parentFontSize)) ?? parentFontSize;
+    final double resolvedFontSize = fontSize?.pxOrNull(parentContext) ?? parentFontSize;
     final ValueContext ctx = parentContext.copyWith(fontSize: resolvedFontSize);
 
     String? inherited(String name) => declarations[name] ?? parent?._rawValue(name);

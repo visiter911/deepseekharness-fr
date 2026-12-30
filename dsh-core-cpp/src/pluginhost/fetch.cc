@@ -1886,12 +1886,30 @@ Status WriteWholeFile(const fs::path& path, std::string_view text) {
   return Status();
 }
 
-/// 把入口路径规范化成相对 plugins 目录的形式：去掉开头的 "./" 与 "/"。
-void NormalizeEntryPath(std::string* entry) {
-  while (entry->size() > 2 && entry->front() == '.' && (*entry)[1] == '/') {
-    *entry = entry->substr(2);
+/// 把入口路径规范化成相对插件目录的形式，并**拒绝任何越界写法**。
+///
+/// 早先只剥开头的 "./" 与 "/"：`"main": "../../../DCIM/x.js"` 会被原样保留，
+/// 拼到 `plugin_root/` 之后再 `is_regular_file` / 读源码编译，等于把插件目录外的
+/// 任意 .js 当入口加载（审计 round2 #73）。
+///
+/// 现在复用归档解包同一套 `SafeRelativePath`：拒绝绝对路径、盘符、NUL、
+/// 任何 `..` 段、以及含反斜杠的段；`./`、`//` 这类冗余写法会被折叠成规范相对路径。
+/// @param entry 入口路径（原地改写为规范相对路径）。
+/// @returns 越界/非法返回 kParse；合法（含空串由调用方回退默认入口）返回 ok。
+Status NormalizeEntryPath(std::string* entry) {
+  if (entry == nullptr) return Status::Error(ErrorCode::kParse, "入口路径为空指针");
+  if (entry->empty()) return Status();
+  // 注意**不做**前导 '/' 的宽容剥离：`"/tmp/evil.js"` 剥成 `tmp/evil.js` 就等于把绝对
+  // 路径偷偷转成相对路径（旧代码就是这么做的），而那正是本条目要堵的越界写法。
+  // 历史包若写了 "/lib/a.js"，现在会被拒；这类写法在 npm 规范里本就非法，
+  // 且实测包都写 "./lib/a.js"，风险远小于放行绝对路径。
+  std::string normalized;
+  if (!archive::SafeRelativePath(std::string_view(*entry), &normalized)) {
+    return Status::Error(ErrorCode::kParse,
+                         "入口路径越界或非法（不允许绝对路径/.. /盘符/反斜杠）: " + *entry);
   }
-  if (!entry->empty() && entry->front() == '/') *entry = entry->substr(1);
+  *entry = std::move(normalized);
+  return Status();
 }
 
 /// 从一个 exports 子项里取实际文件路径。
@@ -1923,7 +1941,7 @@ std::string ClientEntryFromExports(const Json& json) {
   if (client == nullptr) return std::string();
   std::string path = EntryFromExportsValue(*client);
   if (path.empty()) return std::string();
-  NormalizeEntryPath(&path);
+  if (!NormalizeEntryPath(&path)) return std::string();  // 越界 exports 入口一律不认
   if (path.empty()) return std::string();
   return path;
 }
@@ -1986,7 +2004,9 @@ Status ParsePackageJson(const std::string& text, std::string* name, std::string*
     if (entry->empty()) *entry = "index.js";
   }
   // 入口统一成相对路径：npm 包里有的写 "./dist/index.js"。
-  NormalizeEntryPath(entry);
+  // 越界入口（绝对路径 / .. / 反斜杠）在这里就失败，绝不落到下面「拼目录 + 读文件」。
+  Status norm = NormalizeEntryPath(entry);
+  if (!norm) return norm;
   return Status();
 }
 

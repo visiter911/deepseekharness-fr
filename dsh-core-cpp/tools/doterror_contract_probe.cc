@@ -69,7 +69,11 @@ RunOutput RunOnce(const dsh::Status& return_status) {
   int model_calls = 0;
 
   LoopCallbacks cb;
-  cb.emit = [&emitted](const Json& e) { emitted.push_back(e); };
+  // 0.4：cb.emit 返回落盘 seq（std::int64_t(const Json&)）；探针不关心回填，原样回传。
+  cb.emit = [&emitted](const Json& e) -> std::int64_t {
+    emitted.push_back(e);
+    return e.get_int64("seq", 0);
+  };
   cb.list_tools = []() -> std::vector<Json> { return {}; };
   cb.call_model = [&](const Json&, std::function<Status(const Json&)> on_chunk) -> Status {
     ++model_calls;

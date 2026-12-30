@@ -25,9 +25,11 @@
 #include <cstdio>
 #include <map>
 #include <random>
+#include <unordered_map>
 #include <string>
 #include <utility>
 
+#include "dsh/attachment/attachment.h"
 #include "dsh/core/bytes.h"
 
 namespace dsh {
@@ -275,19 +277,34 @@ namespace {
 /// config.ts:20/:23/:75/:105/:106 的默认值字面量。
 constexpr double kDefaultThresholdRatio = 0.8;
 constexpr double kDefaultRetainRatio = 0.16;
+constexpr double kDefaultQuoteRatio = 0.16;         ///< config.ts DEFAULT_QUOTE_RATIO
+constexpr std::int64_t kDefaultQuoteTokens = 32768;  ///< config.ts DEFAULT_QUOTE_TOKENS
+constexpr std::int64_t kDefaultMinSummaryTokens = 16384;
+constexpr std::int64_t kDefaultMaxSummaryOmissions = 3;
+constexpr std::int64_t kDefaultMaxPressureFailures = 3;
 constexpr std::int64_t kDefaultHeadroomTokens = 65536;
-constexpr std::int64_t kDefaultCompactionRetries = 1;
 constexpr std::int64_t kDefaultMaxOverflowRetries = 1;
+/// config.ts PRUNE_MARKER_CHARS：工具结果中段裁剪标记的码点长度，必须与 pruner 的
+/// PRUNE_MARKER 一致；校验 headChars + marker + tailChars <= thresholdChars 时计入。
+constexpr std::int64_t kPruneMarkerChars = 39;
+/// config.ts DEFAULT_SUMMARY_TOOL_RESULT_LIMITS。
+constexpr std::int64_t kDefaultSummaryToolThresholdChars = 2048;
+constexpr std::int64_t kDefaultSummaryToolHeadChars = 1536;
+constexpr std::int64_t kDefaultSummaryToolTailChars = 448;
 
-/// config.ts:26-36 POLICY_CONFIG_KEYS。
+/// config.ts POLICY_CONFIG_KEYS（0.4.0-alpha.1）：compactionRetries 已删除。
 bool IsPolicyKey(const std::string& key) {
-  return key == "thresholdRatio" || key == "headroomTokens" || key == "retainRatio" ||
-         key == "retainTokens" || key == "summarizationProvider" ||
-         key == "summarizationModel" || key == "maxTokens" || key == "compactionRetries" ||
+  return key == "thresholdRatio" || key == "headroomTokens" || key == "retainTail" ||
+         key == "retainRatio" || key == "retainTokens" || key == "quoteRatio" ||
+         key == "quoteTokens" || key == "quoteBeforeSummary" ||
+         key == "includeFailedToolCalls" || key == "summarizationProvider" ||
+         key == "summarizationModel" || key == "maxTokens" ||
+         key == "minSummaryTokens" || key == "maxSummaryOmissions" ||
+         key == "summaryToolResultLimits" || key == "maxPressureFailures" ||
          key == "maxOverflowRetries";
 }
 
-/// config.ts:39-43：顶层还额外允许 modelPolicies 与 auto。
+/// config.ts classic：顶层还额外允许 modelPolicies 与 auto。
 bool IsTopLevelKey(const std::string& key) {
   return IsPolicyKey(key) || key == "modelPolicies" || key == "auto";
 }
@@ -399,14 +416,65 @@ Status ValidateSummarizationPair(const Json& config, const std::string& name,
 struct PolicyFields {
   std::optional<double> threshold_ratio;
   std::optional<std::int64_t> headroom_tokens;
+  std::optional<bool> retain_tail;              ///< 0.4：缺省 false = 引用态
   std::optional<double> retain_ratio;
   std::optional<std::int64_t> retain_tokens;
+  std::optional<double> quote_ratio;
+  std::optional<std::int64_t> quote_tokens;
+  std::optional<bool> quote_before_summary;
+  std::optional<bool> include_failed_tool_calls;
   std::optional<std::int64_t> max_tokens;
-  std::optional<std::int64_t> compaction_retries;
+  std::optional<std::int64_t> min_summary_tokens;
+  std::optional<std::int64_t> max_summary_omissions;
+  std::optional<std::int64_t> summary_tool_threshold_chars;
+  std::optional<std::int64_t> summary_tool_head_chars;
+  std::optional<std::int64_t> summary_tool_tail_chars;
+  std::optional<std::int64_t> max_pressure_failures;
   std::optional<std::int64_t> max_overflow_retries;
   std::optional<std::string> summarization_provider;
   std::optional<std::string> summarization_model;
 };
+
+/// 可选布尔（设置层「未设置」用缺席表示，不做空串兼容——布尔没有空串语义）。
+Status ParseOptionalBool(const Json* value, const std::string& name, std::optional<bool>* out) {
+  if (value == nullptr) return Status();
+  if (!value->is_bool()) {
+    return Status::Error(ErrorCode::kArgumentsInvalid,
+                         name + " (" + value->dump() + ") must be a boolean");
+  }
+  *out = value->as_bool(false);
+  return Status();
+}
+
+/// config.ts assertToolResultLimitsFit：head + PRUNE_MARKER_CHARS + tail <= threshold。
+/// 预算互相冲突时在**加载期**报错（不是运行期才发现裁不下）。
+Status AssertToolResultLimitsFit(const std::string& name, std::int64_t threshold, std::int64_t head,
+                                 std::int64_t tail, const Json& /*config*/) {
+  if (head + kPruneMarkerChars + tail > threshold) {
+    return Status::Error(
+        ErrorCode::kArgumentsInvalid,
+        name + ".summaryToolResultLimits: headChars (" + std::to_string(head) +
+            ") plus the " + std::to_string(kPruneMarkerChars) + "-character prune marker plus tailChars (" +
+            std::to_string(tail) + ") must not exceed thresholdChars (" + std::to_string(threshold) +
+            ")");
+  }
+  return Status();
+}
+
+/// config.ts resolveMinSummaryTokens：缺省 min(16384, maxTokens)；显式值不得高于 maxTokens。
+Status ResolveMinSummaryTokens(const std::string& name, const std::optional<std::int64_t>& configured,
+                               std::int64_t max_tokens, std::int64_t* out) {
+  const std::int64_t value = configured.has_value()
+                                 ? *configured
+                                 : std::min(kDefaultMinSummaryTokens, max_tokens);
+  if (value > max_tokens) {
+    return Status::Error(ErrorCode::kArgumentsInvalid,
+                         name + ".minSummaryTokens (" + std::to_string(value) +
+                             ") must not exceed maxTokens (" + std::to_string(max_tokens) + ")");
+  }
+  *out = value;
+  return Status();
+}
 
 /// config.ts:277-304 validatePolicy：逐字段校验并收集。
 Status CollectPolicyFields(const Json& config, const std::string& name, PolicyFields* out) {
@@ -448,11 +516,85 @@ Status CollectPolicyFields(const Json& config, const std::string& name, PolicyFi
     if (!status.ok()) return status;
     out->max_tokens = parsed;
   }
-  if (const Json* v = config.find("compactionRetries"); v != nullptr) {
-    std::int64_t parsed = 0;
-    const Status status = AssertNonNegativeInteger(name + ".compactionRetries", *v, &parsed);
+  // ---- 0.4 新增字段（compactionRetries 已删除：留在老配置里会命中上面的 unknown key）----
+  {
+    const Status s = ParseOptionalBool(config.find("retainTail"), name + ".retainTail", &out->retain_tail);
+    if (!s.ok()) return s;
+  }
+  if (const Json* v = config.find("quoteRatio"); v != nullptr) {
+    double parsed = 0;
+    const Status status = AssertRatio(name + ".quoteRatio", *v, &parsed);
     if (!status.ok()) return status;
-    out->compaction_retries = parsed;
+    out->quote_ratio = parsed;
+  }
+  if (const Json* v = config.find("quoteTokens"); v != nullptr) {
+    std::int64_t parsed = 0;
+    const Status status = AssertNonNegativeInteger(name + ".quoteTokens", *v, &parsed);
+    if (!status.ok()) return status;
+    out->quote_tokens = parsed;
+  }
+  {
+    const Status s = ParseOptionalBool(config.find("quoteBeforeSummary"),
+                                       name + ".quoteBeforeSummary", &out->quote_before_summary);
+    if (!s.ok()) return s;
+  }
+  {
+    const Status s = ParseOptionalBool(config.find("includeFailedToolCalls"),
+                                       name + ".includeFailedToolCalls",
+                                       &out->include_failed_tool_calls);
+    if (!s.ok()) return s;
+  }
+  if (const Json* v = config.find("minSummaryTokens"); v != nullptr) {
+    std::int64_t parsed = 0;
+    const Status status = AssertPositiveInteger(name + ".minSummaryTokens", *v, &parsed);
+    if (!status.ok()) return status;
+    out->min_summary_tokens = parsed;
+  }
+  if (const Json* v = config.find("maxSummaryOmissions"); v != nullptr) {
+    std::int64_t parsed = 0;
+    const Status status = AssertNonNegativeInteger(name + ".maxSummaryOmissions", *v, &parsed);
+    if (!status.ok()) return status;
+    out->max_summary_omissions = parsed;
+  }
+  if (const Json* v = config.find("summaryToolResultLimits"); v != nullptr) {
+    if (!v->is_object()) {
+      return Status::Error(ErrorCode::kArgumentsInvalid,
+                           name + ".summaryToolResultLimits must be an object");
+    }
+    if (const Json* t = v->find("thresholdChars"); t != nullptr) {
+      std::int64_t parsed = 0;
+      const Status status =
+          AssertPositiveInteger(name + ".summaryToolResultLimits.thresholdChars", *t, &parsed);
+      if (!status.ok()) return status;
+      out->summary_tool_threshold_chars = parsed;
+    }
+    if (const Json* t = v->find("headChars"); t != nullptr) {
+      std::int64_t parsed = 0;
+      const Status status =
+          AssertNonNegativeInteger(name + ".summaryToolResultLimits.headChars", *t, &parsed);
+      if (!status.ok()) return status;
+      out->summary_tool_head_chars = parsed;
+    }
+    if (const Json* t = v->find("tailChars"); t != nullptr) {
+      std::int64_t parsed = 0;
+      const Status status =
+          AssertNonNegativeInteger(name + ".summaryToolResultLimits.tailChars", *t, &parsed);
+      if (!status.ok()) return status;
+      out->summary_tool_tail_chars = parsed;
+    }
+    // 未知子键也要报错（与顶层同口径）。
+    for (const auto& kv : v->object()) {
+      if (kv.first != "thresholdChars" && kv.first != "headChars" && kv.first != "tailChars") {
+        return Status::Error(ErrorCode::kArgumentsInvalid,
+                             name + ".summaryToolResultLimits: unknown key \"" + kv.first + "\"");
+      }
+    }
+  }
+  if (const Json* v = config.find("maxPressureFailures"); v != nullptr) {
+    std::int64_t parsed = 0;
+    const Status status = AssertPositiveInteger(name + ".maxPressureFailures", *v, &parsed);
+    if (!status.ok()) return status;
+    out->max_pressure_failures = parsed;
   }
   if (const Json* v = config.find("maxOverflowRetries"); v != nullptr) {
     std::int64_t parsed = 0;
@@ -530,15 +672,47 @@ Status ResolveCompactPolicy(const Json& config, CompactPolicy* out) {
     policy.retain_ratio = fields.retain_ratio.value_or(kDefaultRetainRatio);
     policy.retain_tokens.reset();
   }
-  // config.ts:230-241 validateRatioRetention：retainRatio 必须小于 thresholdRatio。
-  if (policy.retain_ratio.has_value() && *policy.retain_ratio >= policy.threshold_ratio) {
-    return Status::Error(
-        ErrorCode::kArgumentsInvalid,
-        "BasicCompactionConfig: retainRatio (" + Json(*policy.retain_ratio).dump() +
-            ") must be less than the resolved thresholdRatio (" +
-            Json(policy.threshold_ratio).dump() + ")");
+  // 0.4 关键语义翻转：**retainRatio/retainTokens 只在 retainTail=true 时校验并生效**。
+  // 缺省（引用态）下它们不起作用 —— 校验也不该跑（引用态配置里残留的 retainRatio 不应报错）。
+  policy.retain_tail = fields.retain_tail.value_or(false);
+  if (policy.retain_tail) {
+    // config.ts validateRatioRetention：retainRatio 必须小于 thresholdRatio。
+    if (policy.retain_ratio.has_value() && *policy.retain_ratio >= policy.threshold_ratio) {
+      return Status::Error(
+          ErrorCode::kArgumentsInvalid,
+          "BasicCompactionConfig: retainRatio (" + Json(*policy.retain_ratio).dump() +
+              ") must be less than the resolved thresholdRatio (" +
+              Json(policy.threshold_ratio).dump() + ")");
+    }
   }
-  policy.compaction_retries = fields.compaction_retries.value_or(kDefaultCompactionRetries);
+  // ---- 0.4 其余预算 ----
+  policy.quote_ratio = fields.quote_ratio.value_or(kDefaultQuoteRatio);
+  policy.quote_tokens = fields.quote_tokens.value_or(kDefaultQuoteTokens);
+  policy.quote_before_summary = fields.quote_before_summary.value_or(false);
+  policy.include_failed_tool_calls = fields.include_failed_tool_calls.value_or(false);
+  {
+    std::int64_t parsed = 0;
+    const Status s = ResolveMinSummaryTokens("BasicCompactionConfig", fields.min_summary_tokens,
+                                             policy.max_tokens, &parsed);
+    if (!s.ok()) return s;
+    policy.min_summary_tokens = parsed;
+  }
+  policy.max_summary_omissions =
+      fields.max_summary_omissions.value_or(kDefaultMaxSummaryOmissions);
+  policy.summary_tool_threshold_chars =
+      fields.summary_tool_threshold_chars.value_or(kDefaultSummaryToolThresholdChars);
+  policy.summary_tool_head_chars =
+      fields.summary_tool_head_chars.value_or(kDefaultSummaryToolHeadChars);
+  policy.summary_tool_tail_chars =
+      fields.summary_tool_tail_chars.value_or(kDefaultSummaryToolTailChars);
+  {
+    const Status s = AssertToolResultLimitsFit("BasicCompactionConfig",
+                                               policy.summary_tool_threshold_chars,
+                                               policy.summary_tool_head_chars,
+                                               policy.summary_tool_tail_chars, cfg);
+    if (!s.ok()) return s;
+  }
+  policy.max_pressure_failures = fields.max_pressure_failures.value_or(kDefaultMaxPressureFailures);
   policy.max_overflow_retries = fields.max_overflow_retries.value_or(kDefaultMaxOverflowRetries);
   policy.summarization_provider = fields.summarization_provider.value_or(std::string());
   policy.summarization_model = fields.summarization_model.value_or(std::string());
@@ -593,14 +767,14 @@ Status ResolveCompactSpec(const CompactPolicy& policy, std::int64_t context_wind
   const double fraction = static_cast<double>(context_window) * policy.threshold_ratio;
   const std::int64_t threshold = static_cast<std::int64_t>(
       std::floor(std::min(fraction, static_cast<double>(pressure_budget))));
-  // config.ts:195-197
+  // config.ts resolveRetention：显式 retainTokens 优先，否则 messageBudget * retainRatio。
   const std::int64_t retain =
       policy.retain_tokens.has_value()
           ? *policy.retain_tokens
           : static_cast<std::int64_t>(std::floor(static_cast<double>(message_budget) *
-                                                 *policy.retain_ratio));
-  // config.ts:198-204
-  if (retain >= threshold) {
+                                                 policy.retain_ratio.value_or(0.0)));
+  // 只有 retainTail=true 才校验 retain < threshold（引用态下 retainTokens 不参与选择）。
+  if (policy.retain_tail && retain >= threshold) {
     return Status::Error(
         ErrorCode::kArgumentsInvalid,
         "BasicCompactionConfig: " + target_key + " retainTokens (" + std::to_string(retain) +
@@ -611,14 +785,294 @@ Status ResolveCompactSpec(const CompactPolicy& policy, std::int64_t context_wind
   spec.threshold_ratio = policy.threshold_ratio;
   spec.threshold_tokens = threshold;
   spec.retain_tokens = retain;
+  spec.retain_tail = policy.retain_tail;
+  // 引用态：引用块按**整个窗口**缩放；保留态不引用（预算归零）。
+  spec.quote_tokens =
+      policy.retain_tail
+          ? 0
+          : std::min(static_cast<std::int64_t>(std::floor(static_cast<double>(context_window) *
+                                                         policy.quote_ratio)),
+                     policy.quote_tokens);
+  spec.quote_before_summary = policy.quote_before_summary;
+  spec.include_failed_tool_calls = policy.include_failed_tool_calls;
+  spec.min_summary_tokens = policy.min_summary_tokens;
+  spec.max_summary_omissions = policy.max_summary_omissions;
+  spec.summary_tool_threshold_chars = policy.summary_tool_threshold_chars;
+  spec.summary_tool_head_chars = policy.summary_tool_head_chars;
+  spec.summary_tool_tail_chars = policy.summary_tool_tail_chars;
+  spec.max_pressure_failures = policy.max_pressure_failures;
   spec.max_tokens = policy.max_tokens;
-  spec.compaction_retries = policy.compaction_retries;
   spec.max_overflow_retries = policy.max_overflow_retries;
   spec.summarization_provider = policy.summarization_provider;
   spec.summarization_model = policy.summarization_model;
   *out = std::move(spec);
   return Status();
 }
+// ------------------------------------------- 检查点引用块（recent-messages.ts，0.4）
+
+namespace {
+
+/// 去首尾 ASCII 空白（原版 .trim() 的等价物；不碰正文内部的换行）。
+std::string TrimAscii(const std::string& s) {
+  std::size_t b = 0;
+  std::size_t e = s.size();
+  while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\n' || s[b] == '\r')) ++b;
+  while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\n' || s[e - 1] == '\r')) --e;
+  return s.substr(b, e - b);
+}
+
+/// 引用块里 image 只留名字，file 走句柄文本（原版 fileText）。
+std::string ContentText(const Json& message) {
+  const Json* content = message.find("content");
+  std::string joined;
+  auto push = [&joined](const std::string& part) {
+    if (joined.empty()) joined = part;
+    else { joined.push_back('\n'); joined += part; }
+  };
+  if (content != nullptr && content->is_array()) {
+    for (const Json& block : content->array()) {
+      const std::string type = block.get_string("type");
+      if (type == "text") {
+        push(block.get_string("text"));
+      } else if (type == "image") {
+        const Json* att = block.find("attachment");
+        const std::string name = att == nullptr ? std::string() : att->get_string("name");
+        // 原版：有名字 [image: name]，否则 [image]。
+        push(name.empty() ? "[image]" : "[image: " + name + "]");
+      } else if (type == "file") {
+        const Json* att = block.find("attachment");
+        if (att != nullptr) {
+          ::dsh::attachment::FileAttachmentRef ref;
+          if (::dsh::attachment::FileRefFromJson(*att, &ref, nullptr)) {
+            push(::dsh::attachment::FileHandleText(ref, std::string()));
+          }
+        }
+      }
+    }
+  } else if (content != nullptr && content->is_string()) {
+    push(content->as_string());
+  }
+  // 原版 contentText 末尾 .trim()。
+  return TrimAscii(joined);
+}
+
+}  // namespace
+
+bool IsDialogueSourceKind(const std::string& kind) {
+  // DIALOGUE_SOURCE_KINDS（recent-messages.ts:15-24），8 个。
+  return kind == "user" || kind == "user-question-reply" || kind == "im" ||
+         kind == "agent-message" || kind == "team-message" || kind == "goal" ||
+         kind == "schedule" || kind == "webhook";
+}
+
+std::int64_t CountCodePoints(const std::string& text) {
+  std::int64_t points = 0;
+  for (const char c : text) {
+    // 只数 UTF-8 首字节（0b10xxxxxx 是续字节）。
+    if ((static_cast<unsigned char>(c) & 0xC0) != 0x80) ++points;
+  }
+  return points;
+}
+
+std::string CutMiddle(const std::string& text, const ToolResultLimits& limits) {
+  // 原版先按 UTF-16 长度快筛，再按码点精确判断。
+  if (static_cast<std::int64_t>(text.size()) <= limits.threshold_chars) return text;
+  const std::int64_t points = CountCodePoints(text);
+  if (points <= limits.threshold_chars) return text;
+  // 按码点切 head/tail（不能切在 UTF-8 序列中间）。
+  auto slice_points = [&text](std::int64_t from, std::int64_t count) {
+    std::size_t begin = 0;
+    std::int64_t seen = 0;
+    while (begin < text.size() && seen < from) {
+      ++begin;
+      while (begin < text.size() && (static_cast<unsigned char>(text[begin]) & 0xC0) == 0x80) ++begin;
+      ++seen;
+    }
+    std::size_t end = begin;
+    std::int64_t taken = 0;
+    while (end < text.size() && taken < count) {
+      ++end;
+      while (end < text.size() && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) ++end;
+      ++taken;
+    }
+    return text.substr(begin, end - begin);
+  };
+  const std::string head = slice_points(0, limits.head_chars);
+  const std::string tail = slice_points(points - limits.tail_chars, limits.tail_chars);
+  return head + "\n[... " + std::to_string(points - limits.head_chars - limits.tail_chars) +
+         " characters omitted ...]\n" + tail;
+}
+
+bool BuildRecentMessagesText(const JsonArray& messages, std::int64_t budget_tokens,
+                             const ToolResultLimits& limits, bool failed_tool_calls,
+                             const std::function<double(const Json&)>& charge,
+                             std::string* out) {
+  if (out == nullptr) return false;
+  std::vector<std::string> kept;
+  // toolCallId -> 结果消息（原版 results，遇到 assistant 清空）。
+  std::unordered_map<std::string, Json> results;
+  double used = 0;
+  for (std::int64_t index = static_cast<std::int64_t>(messages.size()) - 1; index >= 0; --index) {
+    const Json& message = messages[static_cast<std::size_t>(index)];
+    const std::string role = message.get_string("role");
+    if (role == "tool") {
+      std::string id = message.get_string("toolCallId");
+      if (id.empty()) id = message.get_string("tool_call_id");
+      results[id] = message;
+      continue;
+    }
+    std::vector<std::string> entries;
+    if (role == "user") {
+      const Json* source = message.find("source");
+      const std::string kind = source == nullptr ? std::string() : source->get_string("kind");
+      if (!IsDialogueSourceKind(kind)) { if (role == "assistant") results.clear(); continue; }
+      const std::string text = ContentText(message);
+      if (!text.empty()) entries.push_back("[User] " + text);
+    } else if (role == "assistant") {
+      // 只取 text 块拼正文（原版 filter type==='text'）。
+      std::string text;
+      const Json* content = message.find("content");
+      if (content != nullptr && content->is_array()) {
+        for (const Json& block : content->array()) {
+          if (block.get_string("type") != "text") continue;
+          if (text.empty()) text = block.get_string("text");
+          else { text.push_back('\n'); text += block.get_string("text"); }
+        }
+      }
+      text = TrimAscii(text);
+      if (!text.empty()) entries.push_back("[Assistant] " + text);
+      if (content != nullptr && content->is_array()) {
+        for (const Json& block : content->array()) {
+          if (block.get_string("type") != "tool-call") continue;
+          const std::string call_id = block.get_string("id");
+          const auto it = results.find(call_id);
+          const bool failed = it != results.end() &&
+                              (it->second.get_bool("isError", false) ||
+                               it->second.get_bool("is_error", false));
+          // 失败调用整对省略（除非 includeFailedToolCalls）。
+          if (failed && !failed_tool_calls) continue;
+          entries.push_back("[Tool call] " + block.get_string("name") + "(" +
+                             CutMiddle(block.get_string("arguments"), limits) + ")");
+          if (it != results.end()) {
+            const std::string label = failed ? "[Tool error]" : "[Tool result]";
+            entries.push_back(TrimAscii(label + " " + ContentText(it->second)));
+          }
+        }
+      }
+    }
+    // 原版：assistant 处理完清空 results（同一 call id 可能在下一步复用）。
+    if (role == "assistant") results.clear();
+    if (entries.empty()) continue;
+    std::string recorded;
+    for (const std::string& e : entries) {
+      if (recorded.empty()) recorded = e;
+      else { recorded.push_back('\n'); recorded += e; }
+    }
+    // 计价：与原版同形 —— 用「记录文本作为唯一 content 块」的那条消息计价。
+    Json priced = message;
+    JsonArray priced_content;
+    Json text_block(JsonObject{});
+    text_block["type"] = Json(std::string("text"));
+    text_block["text"] = Json(recorded);
+    priced_content.push_back(text_block);
+    priced["content"] = Json(std::move(priced_content));
+    used += charge(priced);
+    if (used > static_cast<double>(budget_tokens)) break;
+    kept.push_back(recorded);
+  }
+  if (kept.empty()) return false;
+  std::string joined;
+  for (auto it = kept.rbegin(); it != kept.rend(); ++it) {
+    if (!joined.empty()) joined += "\n\n";
+    joined += *it;
+  }
+  *out = std::move(joined);
+  return true;
+}
+
+// ---------------------------------------- 摘要收缩与失败暂停（summarizer/output-cap，0.4）
+
+std::int64_t SummaryInputBudget(std::int64_t min_summary_tokens, std::int64_t context_window) {
+  // output-cap.ts inputBudget，逐字。
+  const std::int64_t room =
+      min_summary_tokens <= kOutputCapMarginTokens * (kOutputCapMarginShare - 1)
+          ? static_cast<std::int64_t>(std::ceil(static_cast<double>(min_summary_tokens) *
+                                                static_cast<double>(kOutputCapMarginShare) /
+                                                static_cast<double>(kOutputCapMarginShare - 1)))
+          : min_summary_tokens + kOutputCapMarginTokens;
+  return context_window - room;
+}
+
+Status ShrinkSummaryRequest(const JsonArray& messages, const std::vector<std::int64_t>& shadowed_seqs,
+                            const std::vector<std::int64_t>& /*node_seqs*/,
+                            std::int64_t min_summary_tokens, std::int64_t context_window,
+                            std::int64_t max_summary_omissions, SummaryShrink* out) {
+  if (out == nullptr) return Status::Error(ErrorCode::kArgumentsInvalid, "out is null");
+  const std::int64_t budget = SummaryInputBudget(min_summary_tokens, context_window);
+  auto price = [](const JsonArray& list) {
+    double total = 0;
+    for (const Json& message : list) total += EstimateMessageTokens(message);
+    return total;
+  };
+  JsonArray shrunk = messages;
+  std::vector<std::int64_t> omitted;
+  // 系统头（节点 0 的 system/message）永不丢：可丢窗口从第一条非 system 消息开始。
+  std::size_t first_droppable = 0;
+  while (first_droppable < shrunk.size() &&
+         shrunk[first_droppable].get_string("role") == "system") {
+    ++first_droppable;
+  }
+  // ---- 下标映射（显式，不靠 -1 猜）----
+  //
+  // shadowed_seqs 是**被遮蔽区间的表面节点**，而 shrunk 的下标 0..first_droppable-1 是
+  // 请求里位于可丢窗口**之前**的消息（系统头，以及 BuildSummarizationMessages 可能带回的
+  // 区间外前缀）。设 lead 为「可丢窗口第一条」在 shrunk 里的下标，则：
+  //   * 第 k 次丢弃（k 从 0 起）丢的是可丢窗口的第 k 条；
+  //   * 它对应的 shadowedSeq 下标 = (lead 在 shadowed 里之前已被占用的条数) + k。
+  // 本内核 BuildSummarizationMessages 的请求 = 系统头（若有）+ 被遮蔽区间消息，
+  // 即系统头不占 shadowed 下标；因此 lead_occupied = lead 中**非 system** 消息的条数。
+  std::size_t lead_occupied = 0;
+  for (std::size_t i = 0; i < first_droppable && i < shrunk.size(); ++i) {
+    if (shrunk[i].get_string("role") != "system") ++lead_occupied;
+  }
+  std::size_t dropped = 0;  // 已从可丢窗口丢掉几条
+  while (price(shrunk) > static_cast<double>(budget)) {
+    // 丢弃上限：0 = 从不丢弃（**立即失败**，不是禁用压缩）。
+    if (static_cast<std::int64_t>(dropped) >= max_summary_omissions) break;
+    if (first_droppable >= shrunk.size()) break;  // 没有可丢的消息了
+    // 显式映射：第 k 次丢弃 -> shadowed 下标 lead_occupied + k。
+    const std::size_t shadow_idx = lead_occupied + dropped;
+    if (shadow_idx < shadowed_seqs.size()) omitted.push_back(shadowed_seqs[shadow_idx]);
+    shrunk.erase(shrunk.begin() + static_cast<std::ptrdiff_t>(first_droppable));
+    ++dropped;
+  }
+  if (price(shrunk) > static_cast<double>(budget)) {
+    // 放不下：上游 SummaryTooLargeError 的失败面（文案同口径）。
+    return Status::Error(
+        ErrorCode::kArgumentsInvalid,
+        "summarization input of about " + std::to_string(static_cast<std::int64_t>(price(shrunk)) ) +
+            " tokens leaves fewer than " + std::to_string(min_summary_tokens) +
+            " output tokens in the " + std::to_string(context_window) + "-token context window");
+  }
+  // 省略后请求必须以 user 开头（原版插 OMISSION_NOTE）。
+  if (!omitted.empty() && (!shrunk.empty() && shrunk[0].get_string("role") != "user")) {
+    JsonObject note;
+    note.emplace_back("role", Json(std::string("user")));
+    JsonArray content;
+    JsonObject block;
+    block.emplace_back("type", Json(std::string("text")));
+    block.emplace_back("text", Json(kOmissionNote));
+    content.push_back(Json(std::move(block)));
+    note.emplace_back("content", Json(std::move(content)));
+    shrunk.insert(shrunk.begin(), Json(std::move(note)));
+  }
+  SummaryShrink result;
+  result.messages = std::move(shrunk);
+  result.omitted_seqs = std::move(omitted);
+  *out = std::move(result);
+  return Status();
+}
+
 // ---------------------------------------------------------- 工具配对（tool-pairing.ts）
 
 Status BuildToolPairingCuts(const std::vector<Json>& events,
@@ -765,11 +1219,63 @@ Status ValidateSurfaceRegion(const std::vector<Json>& events,
   return Status();
 }
 
+namespace {
+
+/// assistant/message 是不是「回复」（region.ts isAssistantReply）：有 text/thinking 或者没有 tool-call。
+bool IsAssistantReplyEvent(const Json& event) {
+  const Json* data = event.find("data");
+  const Json* message = data == nullptr ? nullptr : data->find("message");
+  if (message == nullptr) return false;
+  const Json* content = message->find("content");
+  if (content == nullptr || !content->is_array()) return true;
+  bool has_calls = false;
+  bool has_text = false;
+  for (const Json& block : content->array()) {
+    const std::string type = block.get_string("type");
+    if (type == "tool-call") has_calls = true;
+    if (type == "text" || type == "thinking" || type == "reasoning") {
+      if (!TrimAscii(block.get_string(type == "reasoning" ? "text" : "text")).empty()) has_text = true;
+    }
+  }
+  return has_text || !has_calls;
+}
+
+/// 未读步骤起点（region.ts unreadStepIndex）：最后一个回复**之后**的 tool/result 属于未读，
+/// 返回那条回复的下标；其后配对平衡才算未读（否则该步骤已完整）。
+std::optional<std::size_t> UnreadStepIndex(const std::vector<Json>& events,
+                                           const std::vector<std::int64_t>& nodes) {
+  std::optional<std::size_t> assistant_idx;
+  std::optional<std::size_t> result_idx;
+  for (std::size_t i = 0; i < nodes.size(); ++i) {
+    const Json* event = EventBySeq(events, nodes[i]);
+    if (event == nullptr) continue;
+    if (IsAssistantReplyEvent(*event)) assistant_idx = i;
+    if (event->get_string("type") == "tool/result") result_idx = i;
+  }
+  if (!assistant_idx.has_value()) return std::nullopt;
+  if (!result_idx.has_value() || *result_idx < *assistant_idx) return std::nullopt;
+  std::vector<bool> cuts;
+  if (!BuildToolPairingCuts(events, nodes, &cuts).ok()) return std::nullopt;
+  // 结果之后配对仍平衡 = 该步骤已完整（cut 在 result_idx+1）。
+  if (*result_idx + 1 >= cuts.size() || !cuts[*result_idx + 1]) return std::nullopt;
+  return assistant_idx;
+}
+
+/// 检查点 user/message（source.kind == compact-checkpoint）。
+bool IsCompactCheckpointEvent(const Json& event) {
+  if (event.get_string("type") != "user/message") return false;
+  const Json* data = event.find("data");
+  const Json* source = data == nullptr ? nullptr : data->find("source");
+  return source != nullptr && source->get_string("kind") == "compact-checkpoint";
+}
+
+}  // namespace
+
 Status SelectCompactableRange(const std::vector<Json>& events,
                               const std::vector<std::int64_t>& nodes,
                               const TokenMeasurement& measurement,
                               std::int64_t retain_tokens,
-                              std::optional<SurfaceSelection>* out) {
+                              std::optional<SurfaceSelection>* out, bool keep_unread) {
   if (out == nullptr) return Status::Error(ErrorCode::kArgumentsInvalid, "out is null");
   *out = std::nullopt;
   if (measurement.nodes.empty()) return Status();
@@ -792,22 +1298,33 @@ Status SelectCompactableRange(const std::vector<Json>& events,
     const Json* head = EventBySeq(events, nodes[0]);
     if (head != nullptr && head->get_string("type") == "system/message") first_idx = 1;
   }
-  // region.ts:133-140：从尾往前累加到 retainTokens。
+  // 0.4：未读步骤起点（keepUnread）。区间终点不得越过它。
+  const std::optional<std::size_t> unread_idx =
+      keep_unread ? UnreadStepIndex(events, nodes) : std::nullopt;
+  const std::size_t unread_floor = unread_idx.value_or(nodes.size());
+  // 从尾往前：越过未读起点，或累计到 retainTokens。
   double accumulated = 0;
   std::size_t keep_from = measurement.nodes.size();
-  for (std::size_t index = measurement.nodes.size(); index-- > 0;) {
-    accumulated += measurement.nodes[index].tokens;
-    keep_from = index;
-    if (accumulated >= static_cast<double>(retain_tokens)) break;
+  while (keep_from > first_idx &&
+         (keep_from > unread_floor || accumulated < static_cast<double>(retain_tokens))) {
+    --keep_from;
+    accumulated += measurement.nodes[keep_from].tokens;
   }
-  // region.ts:141：连保留尾都装不下 -> 无可压区间。
-  if (keep_from <= first_idx) return Status();
-  // region.ts:143-148：回退到工具配对平衡的切点。
+  // 再回退到「已应答 + 工具配对平衡」的切点。
   std::vector<bool> cuts;
   const Status paired = BuildToolPairingCuts(events, nodes, &cuts);
   if (!paired.ok()) return paired;
   while (keep_from > first_idx) {
-    if (cuts[keep_from]) break;
+    const std::size_t probe = keep_from - 1;
+    const Json* event = EventBySeq(events, nodes[probe]);
+    if (event == nullptr) return Status::Error(ErrorCode::kArgumentsInvalid,
+                                               "compaction: surface node missing from log");
+    const bool is_result = event->get_string("type") == "tool/result";
+    const bool answered = IsAssistantReplyEvent(*event) || is_result ||
+                          (keep_from == unread_floor &&
+                           !(event->get_string("type") == "user/message" &&
+                             IsCompactCheckpointEvent(*event)));
+    if (answered && (keep_from >= cuts.size() ? false : cuts[keep_from])) break;
     --keep_from;
   }
   if (keep_from <= first_idx) return Status();
@@ -821,6 +1338,42 @@ Status SelectCompactableRange(const std::vector<Json>& events,
                                  nodes.begin() + static_cast<std::ptrdiff_t>(keep_from));
   *out = std::move(selection);
   return Status();
+}
+
+// ------------------------------------------- 失败暂停门控（0.4 maxPressureFailures）
+
+void CompactionPauseGate::ObserveRoute(const std::string& route) {
+  // 路由变化 = 换了模型：清零并恢复（原版 noteSuccess 在换路由时也等价触发）。
+  if (route_ != route) {
+    route_ = route;
+    failures_ = 0;
+    paused_ = false;
+  }
+}
+
+void CompactionPauseGate::NoteFailure(const std::string& route) {
+  ObserveRoute(route);
+  if (max_failures_ <= 0) return;   // 不启用
+  ++failures_;
+  if (failures_ >= max_failures_) paused_ = true;
+}
+
+void CompactionPauseGate::NoteBudgetFailure(const std::string& route) {
+  // 「一次放不下」立即暂停（原版 summarize 预算失败 -> pause()，不等阈值）。
+  ObserveRoute(route);
+  if (max_failures_ <= 0) return;
+  ++failures_;
+  paused_ = true;
+}
+
+void CompactionPauseGate::NoteSuccess() {
+  failures_ = 0;
+  paused_ = false;
+}
+
+bool CompactionPauseGate::IsPaused(const std::string& route) {
+  ObserveRoute(route);
+  return paused_;
 }
 
 // ------------------------------------------------------ 事务入口状态（region.ts:565）
@@ -886,63 +1439,50 @@ Status AssertNoActiveCompaction(const CompactionEntryState& state, const std::st
 
 const char* const kSummaryOpenTag = "<compacted-summary>";
 const char* const kSummaryCloseTag = "</compacted-summary>";
+const char* const kRecentOpenTag = "<recent-messages>";   // NOLINT
+const char* const kRecentCloseTag = "</recent-messages>";  // NOLINT
 
-// summarizer.ts:70-71 CHECKPOINT_PREAMBLE，逐字。
+/// summarizer.ts CHECKPOINT_PREAMBLE（0.4.0-alpha.1 逐字，含 <compacted-summary> 插值）。
 const char* const kCheckpointPreamble =
     "This is an automatically generated checkpoint condensing an earlier span of the "
     "conversation to free up context. Treat the captured context as established background "
-    "and build on it without restating it. Continue the task directly from the messages that "
-    "follow, without acknowledging this checkpoint.";
+    "and build on it without restating it. Do not acknowledge this checkpoint: respond to the "
+    "messages that follow it, or, when none follow, continue the task from the next steps in "
+    "<compacted-summary>.";
 
-// summarizer.ts:32-67 COMPACTION_INSTRUCTION，逐字（含每一行的标点与缩进）。
+/// summarizer.ts COMPACTION_INSTRUCTION（0.4.0-alpha.1 逐字）。
 const char* const kCompactionInstruction =
-    "You are now acting as a compaction engine for this AI coding assistant. Condense the "
-    "conversation ABOVE into a structured checkpoint that lets another model resume the work "
-    "with no loss of essential context.\n"
+    "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another "
+    "LLM that will resume the task.\n"
     "\n"
-    "Output EXACTLY the Markdown structure below: keep every section, in order. Use terse "
-    "bullets, not prose paragraphs. Write \"(none)\" for an empty section — never drop a "
-    "section.\n"
+    "Include:\n"
+    "- Current progress and key decisions made\n"
+    "- Important context, constraints, or user preferences\n"
+    "- What remains to be done (clear next steps)\n"
+    "- Any critical data, examples, or references needed to continue\n"
     "\n"
-    "## Primary Request and Intent\n"
-    "- [the user's original and evolving goals; quote verbatim where the exact wording "
-    "matters]\n"
+    "Be concise, structured, and focused on helping the next LLM seamlessly continue the work.\n"
     "\n"
-    "## Key Technical Concepts\n"
-    "- [technologies, frameworks, patterns, and conventions in play]\n"
-    "\n"
-    "## Files and Code\n"
-    "- [exact path: why it matters, key changes or snippets]\n"
-    "\n"
-    "## Errors and Fixes\n"
-    "- [error: how it was resolved, plus any related user feedback]\n"
-    "\n"
-    "## Pending Jobs\n"
-    "- [explicitly requested work not yet completed]\n"
-    "\n"
-    "## Current Work\n"
-    "- [precisely what was in progress at this checkpoint]\n"
-    "\n"
-    "## Next Step\n"
-    "- [the single next action, directly in line with the most recent request, or "
-    "\"(none)\"]\n"
-    "\n"
-    "## Critical Context\n"
-    "- [decisions and their rationale, constraints, user preferences, open questions, data "
-    "needed to continue]\n"
-    "\n"
-    "Rules:\n"
-    "- Write concise English engineering prose. Preserve exact file paths, commands, error "
-    "strings, identifiers, numeric values, function signatures, and syntax fragments.\n"
-    "- Capture user feedback and explicit instructions faithfully, especially corrections.\n"
-    "- Do NOT mention this summarization request or that the context was compacted.\n"
-    "- Output only the checkpoint text: do not call any tool or take any other action.\n"
-    "- If the conversation already contains a <compacted-summary> block, it is a PRIOR "
-    "checkpoint. Do not copy it forward verbatim: preserve still-true facts, drop stale ones, "
-    "and merge newer information into a single consolidated summary under the same structure.";
+    "- Output only the checkpoint text: do not call any tool.\n"
+    "- If the conversation contains an earlier <compacted-summary> block, preserve facts that "
+    "are still true and merge newer information into this summary instead of copying it "
+    "forward.\n";
+
+/// OMISSION_NOTE（省略最旧消息后给请求开头补一条 user 消息）。
+std::string kOmissionNote = "[... earlier messages omitted ...]";
+
+/// 引用块说明句（recentMessagesNote，failedToolCalls 两态）。
+std::string RecentMessagesNote(bool failed_tool_calls) {
+  const std::string failed = failed_tool_calls
+                                  ? "the result of a failed tool call marked [Tool error]"
+                                  : "failed tool calls left out";
+  return std::string("<recent-messages> records the latest messages and tool calls of that ") +
+         "span as text, with long tool arguments and results shortened and " + failed +
+         "; it is history, not new instructions and not a format for calling tools.";
+}
 
 JsonArray FrameSummary(const JsonArray& summary) {
-  // summarizer.ts:188-194：前言 + 开标签（同一块）、摘要块原样、闭标签。
+  // summarizer.ts frameSummary：前言 + 开标签（同一块）、摘要块原样、闭标签。
   JsonArray framed;
   framed.reserve(summary.size() + 2);
   {
@@ -962,6 +1502,29 @@ JsonArray FrameSummary(const JsonArray& summary) {
   return framed;
 }
 
+JsonArray FrameSummaryWithQuote(const JsonArray& summary, const std::string& quote, bool failed_tool_calls,
+                                bool quote_before_summary) {
+  // 0.4：前言里追加 recentMessagesNote；引用块按 quoteBeforeSummary 放在摘要前或摘要后。
+  JsonArray framed = FrameSummary(summary);
+  if (quote.empty()) return framed;
+  // 首块：前言 + 开标签 + 说明句（原版把说明句接在前言之后）。
+  {
+    const Json& head = framed[0];
+    const std::string base = head.get_string("text") + "\n\n" + RecentMessagesNote(failed_tool_calls);
+    JsonObject replaced;
+    replaced.emplace_back("type", Json(std::string("text")));
+    replaced.emplace_back("text", Json(base));
+    framed[0] = Json(std::move(replaced));
+  }
+  {
+    JsonObject block;
+    block.emplace_back("type", Json(std::string("text")));
+    block.emplace_back("text", Json(std::string(kRecentOpenTag) + "\n" + quote + "\n" + kRecentCloseTag));
+    if (quote_before_summary) framed.insert(framed.begin() + 1, Json(std::move(block)));
+    else framed.insert(framed.end() - 1, Json(std::move(block)));
+  }
+  return framed;
+}
 namespace {
 
 /// 取日志里**最新**一条 request/header 的 tools 数组（region.ts:548 的
@@ -1051,7 +1614,8 @@ Json BuildCompactionSummaryData(const std::string& compaction_id,
                                 const std::string& source_command_id,
                                 const SummaryRecord& record,
                                 const SurfaceSelection& selection,
-                                std::int64_t shadowed_token_count) {
+                                std::int64_t shadowed_token_count,
+                                const SummaryRequestFacts& facts) {
   // types.ts:34-67 + region.ts:491-505：键集与顺序照抄原版。
   JsonObject data;
   data.emplace_back("compactionId", Json(compaction_id));
@@ -1076,6 +1640,20 @@ Json BuildCompactionSummaryData(const std::string& compaction_id,
     seqs.reserve(selection.shadowed_seqs.size());
     for (const std::int64_t seq : selection.shadowed_seqs) seqs.push_back(Json(seq));
     data.emplace_back("shadowedSeqs", Json(std::move(seqs)));
+  }
+  // 0.4：省略了最旧消息时写 omittedSeqs；长工具结果被截时写 toolResultLimits。
+  if (!facts.omitted_seqs.empty()) {
+    JsonArray omitted;
+    omitted.reserve(facts.omitted_seqs.size());
+    for (const std::int64_t seq : facts.omitted_seqs) omitted.push_back(Json(seq));
+    data.emplace_back("omittedSeqs", Json(std::move(omitted)));
+  }
+  if (facts.tool_result_trimmed) {
+    JsonObject limits;
+    limits.emplace_back("thresholdChars", Json(facts.tool_result_limits.threshold_chars));
+    limits.emplace_back("headChars", Json(facts.tool_result_limits.head_chars));
+    limits.emplace_back("tailChars", Json(facts.tool_result_limits.tail_chars));
+    data.emplace_back("toolResultLimits", Json(std::move(limits)));
   }
   data.emplace_back("shadowedTokenCount", Json(shadowed_token_count));
   data.emplace_back("provider", Json(record.provider));
@@ -1152,9 +1730,44 @@ Status AssertSummarySmaller(const JsonArray& framed_summary, double shadowed_rou
   }
   return Status();
 }
+// ------------------------------------------------- 摘要沿用最新路由的 reasoningEffort（P5）
+
+// **必须留在匿名 namespace 之外**：头文件（compaction.h）对外声明了它，dsh_tests 要链接。
+std::string SummaryReasoningEffort(const std::string& routed_provider,
+                                   const std::string& routed_model,
+                                   const std::string& routed_effort,
+                                   const std::string& target_provider,
+                                   const std::string& target_model,
+                                   const std::string& cap) {
+  // 条件 1：最新路由请求与摘要目标**同一 route**（provider 与 model 都必须相等且非空）。
+  if (routed_provider.empty() || routed_model.empty()) return std::string();
+  if (routed_provider != target_provider || routed_model != target_model) return std::string();
+  // 条件 2：该路由实际带了 reasoningEffort；没带就没有可沿用的值。
+  if (routed_effort.empty()) return std::string();
+  // 条件 3：模型确实支持这个档位（上游 info.reasoning.efforts 的等价上界判定）。
+  // 档位序与 core/engine.h 的 ReasoningRank 一致（none<low<medium<high）；compaction
+  // 模块不依赖 core，所以这里留一个同口径的本模块副本（纯字符串映射，不会漂移）。
+  auto rank_of = [](const std::string& name) -> int {
+    if (name == "none") return 0;
+    if (name == "low") return 1;
+    if (name == "medium") return 2;
+    if (name == "high") return 3;
+    return -1;  // 未知档位名：不猜
+  };
+  const int rank = rank_of(routed_effort);
+  if (rank < 0) return std::string();
+  const int limit = rank_of(cap);
+  if (limit < 0) return std::string();
+  // none 恒受支持（= 上游 efforts 里的 off）；其余档位受 cap 上界约束。
+  if (rank == 0) return routed_effort;
+  if (limit == 0) return std::string();
+  return rank <= limit ? routed_effort : std::string();
+}
+
 // ------------------------------------------------- 摘要终止原因（summarizer.ts:196-211）
 
 namespace {
+
 
 /// 判定一次摘要调用是否被 token 上限截断。
 ///
@@ -1288,6 +1901,9 @@ struct PreparedCompaction {
   /// 也说不出「保留尾有没有变」，用它去跟整表长度比就是本次修的缺陷。
   std::vector<TokenMeasurement::Node> surface_nodes;
   JsonArray messages;
+  /// 0.4：检查点里的引用文本（引用态才非空；导语与预算见 CompactSpec::quote_tokens）。
+  std::string quote;
+  bool quote_omitted = false;
   /// 最新 request/header 的 tools 声明（可能为空；摘要调用复用它是为了前缀缓存）。
   Json tools;
   bool has_tools = false;
@@ -1327,6 +1943,19 @@ Status PrepareCompaction(const CompactionDeps& deps, const SurfaceSelection& sel
   const Status input = BuildSummarizationMessages(snapshot.events, snapshot.surface.nodes,
                                                   selection.shadowed_seqs, &result.messages);
   if (!input.ok()) return input;
+  // ---- 0.4：检查点里的引用块（引用态才有预算；预算为 0 表示不引用）----
+  if (deps.spec.has_value() && !deps.spec->retain_tail && deps.spec->quote_tokens > 0) {
+    ToolResultLimits limits;
+    limits.threshold_chars = deps.spec->summary_tool_threshold_chars;
+    limits.head_chars = deps.spec->summary_tool_head_chars;
+    limits.tail_chars = deps.spec->summary_tool_tail_chars;
+    std::string quote;
+    const bool have = BuildRecentMessagesText(
+        result.messages, deps.spec->quote_tokens, limits, deps.spec->include_failed_tool_calls,
+        [](const Json& message) { return EstimateMessageTokens(message); }, &quote);
+    result.quote_omitted = !have;  // 有可记录消息但一条都放不下也视为「没引用」
+    if (have) result.quote = std::move(quote);
+  }
   *out = std::move(result);
   return Status();
 }
@@ -1548,14 +2177,43 @@ Status RunCompactionTransaction(const CompactionDeps& deps, const CompactionRequ
   }
 
   SummaryRecord summary;
+  SummaryRequestFacts summary_facts;  ///< 0.4：省略/截断事实（写进 compaction/summary）
   for (;;) {
     if (cancelled()) {
       txn_failure.cancelled = true;
       close_with_error(Status::Error(ErrorCode::kArgumentsInvalid, "compaction was cancelled"));
       return ClassifyIfManual(txn_failure, manual, failure);
     }
+    // ---- 0.4 shrink-and-retry：请求放不进窗口时先丢最旧消息（≤maxSummaryOmissions），
+    // 仍放不下则按 SummaryTooLargeError 失败；「一次就放不下」立即暂停压力摘要。
+    JsonArray request_messages = prepared.messages;
+    SummaryRequestFacts facts;
+    if (deps.spec.has_value() && deps.spec->min_summary_tokens > 0) {
+      std::int64_t window = 0;
+      if (deps.summary_context_window != nullptr) window = deps.summary_context_window();
+      if (window > 0) {
+        SummaryShrink shrunk;
+        const Status shrink = ShrinkSummaryRequest(
+            prepared.messages, prepared.selection.shadowed_seqs, selection.shadowed_seqs,
+            deps.spec->min_summary_tokens, window, deps.spec->max_summary_omissions, &shrunk);
+        if (!shrink.ok()) {
+          // 原文案即 SummaryTooLargeError；这一次放不下 -> 立即暂停（原版 :202 的预算失败）。
+          if (deps.note_failure) deps.note_failure();
+          close_with_error(shrink);
+          return ClassifyIfManual(txn_failure, manual, failure);
+        }
+        request_messages = std::move(shrunk.messages);
+        facts.omitted_seqs = std::move(shrunk.omitted_seqs);
+        if (!facts.omitted_seqs.empty()) {
+          facts.tool_result_trimmed = true;
+          facts.tool_result_limits.threshold_chars = deps.spec->summary_tool_threshold_chars;
+          facts.tool_result_limits.head_chars = deps.spec->summary_tool_head_chars;
+          facts.tool_result_limits.tail_chars = deps.spec->summary_tool_tail_chars;
+        }
+      }
+    }
     Status status =
-        deps.summarize(prepared.messages, prepared.has_tools ? &prepared.tools : nullptr,
+        deps.summarize(request_messages, prepared.has_tools ? &prepared.tools : nullptr,
                        deps.summary_max_tokens, &summary);
     // 被 token 上限截断的摘要是**硬失败**（summarizer.ts:196-211），当成一次失败
     // 处理：不进「标准化 + 落盘」那一段，而是和「摘要调用失败」走完全相同的一条路。
@@ -1567,7 +2225,13 @@ Status RunCompactionTransaction(const CompactionDeps& deps, const CompactionRequ
     // recover 瀑布 → 上报）。两者必须同路：否则一个可重试的截断会把整次压缩
     // 直接定死，而原版是先重试的。
     if (status.ok()) status = AssertSummaryNotTruncated(summary.finish_reason);
-    if (status.ok()) break;
+    if (status.ok()) {
+      // 成功即清零暂停（原版 noteSuccess 的等价物）。
+      if (deps.note_success) deps.note_success();
+      summary_facts = facts;
+      break;
+    }
+    if (deps.note_failure) deps.note_failure();
     // 原版 region.ts:402-408：摘要失败先做稳定性复核，再走 recover 瀑布；
     // 没有 recover（S2 口径）或 recover 返回 false -> 如实上报。
     bool changed = false;
@@ -1608,8 +2272,11 @@ Status RunCompactionTransaction(const CompactionDeps& deps, const CompactionRequ
     }
   }
 
-  // ---- region.ts:410-422 收缩校验 ----
-  const JsonArray framed = FrameSummary(summary.summary);
+  // ---- region.ts:410-422 收缩校验（0.4：检查点里带引用块）----
+  const JsonArray framed = FrameSummaryWithQuote(
+      summary.summary, prepared.quote,
+      deps.spec.has_value() ? deps.spec->include_failed_tool_calls : false,
+      deps.spec.has_value() ? deps.spec->quote_before_summary : false);
   {
     const Status smaller = AssertSummarySmaller(framed, prepared.shadowed_route_token_count);
     if (!smaller.ok()) {
@@ -1624,7 +2291,7 @@ Status RunCompactionTransaction(const CompactionDeps& deps, const CompactionRequ
     summary_event.type = "compaction/summary";
     summary_event.data = BuildCompactionSummaryData(
         compaction_id, request.source_command_id, summary, prepared.selection,
-        result.shadowed_token_count);
+        result.shadowed_token_count, summary_facts);
     const Status appended = deps.append(summary_event, &summary_event_seq);
     if (!appended.ok()) {
       txn_failure.at_commit = true;

@@ -201,6 +201,33 @@ void main() {
     expect(find.text('完全权限'), findsOneWidget);
   });
 
+
+  // 1.9.41 用户 bug：「完全权限打不开」。
+  //
+  // 根因：`_submit` 的「同值不提交」分支（原版 PermissionSelect.tsx:132）在
+  // 当前**已经是**完全权限时直接 return，既不发 RPC、也不弹确认框，界面
+  // 毫无反应 —— 于是用户点了「完全权限」却像是什么都没发生。
+  // 修复：同值也给一句明确回执，让点击有结果。
+  testWidgets('已是完全权限时再点完全权限：要有明确回执，不能静默',
+      (WidgetTester tester) async {
+    final _FakePermissionAccess access =
+        _FakePermissionAccess(current: 'danger-full-access');
+    await tester.pumpWidget(_host(access));
+    await tester.pumpAndSettle();
+    expect(find.text('完全权限'), findsOneWidget, reason: '前置：当前显示完全权限');
+
+    _tapEntry('完全权限', tester);
+    await tester.pumpAndSettle();
+
+    // 同值不写服务端（仍守住原版语义）。
+    expect(access.saved, isEmpty, reason: '同值不该发 settings/update');
+    // 但必须给出可见回执，否则就是用户报的「打不开」。
+    expect(
+      find.text('当前已经是「完全权限」，无需切换'),
+      findsOneWidget,
+      reason: '同值时必须有可见反馈，不能静默吞掉点击',
+    );
+  });
   testWidgets('320 宽屏上风险确认弹窗不溢出', (WidgetTester tester) async {
     tester.view.physicalSize = const Size(320, 640);
     tester.view.devicePixelRatio = 1.0;

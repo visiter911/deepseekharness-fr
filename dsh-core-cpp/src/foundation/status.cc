@@ -15,6 +15,10 @@ const char* ErrorCodeName(ErrorCode code) {
     case ErrorCode::kWorkspaceInvalidPath: return "workspace/invalid-path";
     case ErrorCode::kWorkspaceNameConflict: return "workspace/name-conflict";
     case ErrorCode::kWorkspaceNotFound: return "workspace/not-found";
+    case ErrorCode::kWorkspaceSessionOwned: return "workspace/session-owned";
+    // 原版 workspace-controller/src/commands.ts:287-289：pin 已归档会话时把
+    // WorkspaceArchivedSessionPinError 映射成 RemoteError('gateway/bad-request')。
+    case ErrorCode::kWorkspaceArchivedSessionPin: return "gateway/bad-request";
     case ErrorCode::kSessionNotFound: return "session/not-found";
     case ErrorCode::kDirectoryPickerUnavailable: return "directory-picker/unavailable";
     case ErrorCode::kTransport: return "transport/error";

@@ -233,6 +233,18 @@ std::string SourceLabel(const std::string& url, const std::string& title) {
 
 // ---------------------------------------------------------------- 数据形状
 
+/// 搜图结果里的图片信息（官方文档的 results[].image 对象）。
+///
+/// 字段：originurl（原图地址）/ image_alt（图片描述）/ url（可直接展示的图片地址）/
+/// thumbnail_url（缩略图）。文本搜索结果没有这个对象。
+struct WebSourceImage {
+  bool present = false;
+  std::string origin_url;
+  std::string alt;
+  std::string url;
+  std::string thumbnail_url;
+};
+
 /// 一个搜索来源（dsh-web/types.ts 的 WebSearchSource 投影）。
 struct WebSource {
   std::string url;
@@ -240,6 +252,8 @@ struct WebSource {
   std::string snippet;
   std::string summary;
   std::string published_at;
+  /// 0.4 搜图：图片来源信息；文本搜索时 present=false（不影响既有形状）。
+  WebSourceImage image;
 };
 
 /// 一次搜索的接缝结果（dsh-web 的 WebSearchResult）。
@@ -407,7 +421,31 @@ std::string HttpErrorText(int status, const std::string& body) {
   return message;
 }
 
+/// 从搜索结果项里读 image 对象（0.4 搜图）。
+///
+/// 官方文档：每项可能有 image{originurl?, image_alt, url?, thumbnail_url?}。
+/// 字段是**可选**的，缺失/非字符串一律当空串（不因此判整个响应非法 ——
+/// 图片字段是装饰信息，缺了仍然有 title/url/snippet 可用）。
+WebSourceImage ReadSourceImage(const Json& item) {
+  WebSourceImage image;
+  const Json* node = item.find("image");
+  if (node == nullptr || !node->is_object()) return image;
+  image.present = true;
+  image.origin_url = JsonString(*node, "originurl");
+  image.alt = JsonString(*node, "image_alt");
+  image.url = JsonString(*node, "url");
+  image.thumbnail_url = JsonString(*node, "thumbnail_url");
+  return image;
+}
+
 /// Search API 响应 -> WebSearchResult（search.ts:48-64）。
+///
+/// 0.4：兼容 **文本搜索** 与 **搜图** 两种响应。判据是每个结果项有没有 image 对象：
+///   * 文本项：沿用原严格校验（url/title/snippet 必须存在且是字符串，缺一个整份非法）；
+///   * 图片项：官方文档里 title/url/snippet 仍是必填，但 image 里的字段都可选；
+///     所以这里对**带 image 的项**放宽 —— 只要 url 或 image.url 有一个非空即可。
+/// 这是有意的放宽：搜图接口的 image_alt 可能为空、url 可能为空，硬按文本口径会
+/// 把合法响应判成非法。
 bool MapSearchResponse(const Json& payload, WebSearchResult* out, ParseFailure* failure) {
   const Json* results = payload.is_object() ? payload.find("results") : nullptr;
   if (results == nullptr || !results->is_array()) {
@@ -418,6 +456,31 @@ bool MapSearchResponse(const Json& payload, WebSearchResult* out, ParseFailure* 
     if (!item.is_object()) {
       *failure = InvalidResponse();
       return false;
+    }
+    const Json* image_node = item.find("image");
+    if (image_node != nullptr && image_node->is_object()) {
+      // ---- 搜图项（宽松口径）----
+      WebSource source;
+      source.url = JsonString(item, "url");
+      if (const Json* title = item.find("title"); title != nullptr && title->is_string()) {
+        source.title = title->as_string();
+      }
+      if (const Json* snippet = item.find("snippet");
+          snippet != nullptr && snippet->is_string()) {
+        source.snippet = snippet->as_string();
+      }
+      source.summary = JsonString(item, "summary");
+      source.published_at = JsonString(item, "date");
+      source.image = ReadSourceImage(item);
+      // 来源 URL：优先顶层的 url（引用地址），没有再退回图片地址。
+      if (source.url.empty()) source.url = source.image.url;
+      if (source.url.empty() && source.image.thumbnail_url.empty()) {
+        *failure = InvalidResponse();
+        return false;
+      }
+      if (source.url.empty()) source.url = source.image.thumbnail_url;
+      out->sources.push_back(std::move(source));
+      continue;
     }
     const Json* url = item.find("url");
     const Json* title = item.find("title");
@@ -1215,6 +1278,288 @@ Json ToolDeclaration(const char* name, const char* description, JsonObject prope
 
 }  // namespace
 
+// ---------------------------------------------------------------- 搜图（0.4）
+
+namespace {
+
+/// 图片输入的解析结果（校验通过后交给请求体构造）。
+struct ImageSearchInput {
+  std::string type;          ///< "text_to_image" / "image_to_image"
+  std::string query;
+  /// 四选一由调用方保证已归一：这里只可能填 base64 或 url。
+  std::string image_base64;
+  std::string image_url;
+  bool has_region = false;
+  double x_min = 0, y_min = 0, x_max = 0, y_max = 0;
+};
+
+/// 计数上限：min(web-deepseek-api.count, tool-web.searchMaxResults, 50)。
+std::int64_t ImageSearchCount(const WebToolSettings& settings) {
+  std::int64_t count = settings.api_count > 0 ? settings.api_count : kDeepSeekDefaultCount;
+  if (settings.search_max_results > 0 && settings.search_max_results < count) {
+    count = settings.search_max_results;
+  }
+  if (count > kImageSearchMaxCount) count = kImageSearchMaxCount;
+  if (count < kImageSearchMinCount) count = kImageSearchMinCount;
+  return count;
+}
+
+/// 校验 image.url：http/https、<=8192 字符、不得带 userinfo。
+bool ValidateImageUrl(const std::string& url, std::string* error) {
+  if (url.empty()) {
+    *error = "image.url must not be empty";
+    return false;
+  }
+  if (url.size() > kImageSearchMaxUrlChars) {
+    *error = "image.url exceeds " + std::to_string(kImageSearchMaxUrlChars) + " characters";
+    return false;
+  }
+  const std::size_t scheme_end = url.find("://");
+  if (scheme_end == std::string::npos) {
+    *error = "image.url must be an absolute http(s) URL";
+    return false;
+  }
+  std::string scheme = url.substr(0, scheme_end);
+  for (char& c : scheme) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (scheme != "http" && scheme != "https") {
+    *error = "image.url must use http or https";
+    return false;
+  }
+  const std::size_t authority_start = scheme_end + 3;
+  std::size_t authority_end = url.find_first_of("/?#", authority_start);
+  if (authority_end == std::string::npos) authority_end = url.size();
+  const std::string authority = url.substr(authority_start, authority_end - authority_start);
+  if (authority.empty()) {
+    *error = "image.url has no host";
+    return false;
+  }
+  // userinfo：authority 里的 '@'（RFC 3986 的 userinfo@host）。
+  if (authority.rfind('@') != std::string::npos) {
+    *error = "image.url must not contain userinfo (user:password@host)";
+    return false;
+  }
+  return true;
+}
+
+/// 校验 base64：不得带 data: 前缀；字符集合法；解码后 <= 32 MiB。
+bool ValidateImageBase64(const std::string& base64, std::string* error) {
+  if (base64.empty()) {
+    *error = "image.base64 must not be empty";
+    return false;
+  }
+  std::string lower = base64.substr(0, std::min<std::size_t>(base64.size(), 5));
+  for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (lower.rfind("data:", 0) == 0) {
+    *error = "image.base64 must be raw base64 without a data: URI prefix";
+    return false;
+  }
+  std::size_t padding = 0;
+  for (std::size_t i = 0; i < base64.size(); ++i) {
+    const char c = base64[i];
+    const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                    c == '+' || c == '/' || c == '=';
+    if (!ok) {
+      *error = "image.base64 contains characters outside the base64 alphabet";
+      return false;
+    }
+    if (c == '=') ++padding;
+  }
+  if (padding > 2) {
+    *error = "image.base64 has invalid padding";
+    return false;
+  }
+  // 估算解码字节数：4 个 base64 字符 = 3 字节。
+  const std::int64_t chars = static_cast<std::int64_t>(base64.size());
+  const std::int64_t decoded = chars / 4 * 3 - static_cast<std::int64_t>(padding);
+  if (decoded > kImageSearchMaxBase64Bytes) {
+    *error = "image.base64 decodes to more than " +
+             std::to_string(kImageSearchMaxBase64Bytes / (1024 * 1024)) + " MiB";
+    return false;
+  }
+  return true;
+}
+
+/// 校验 region：四个 0..1 的数，x_max > x_min、y_max > y_min。
+bool ReadRegion(const Json& node, ImageSearchInput* out, std::string* error) {
+  if (!node.is_object()) {
+    *error = "image.region must be an object";
+    return false;
+  }
+  struct Field {
+    const char* key;
+    double* slot;
+  };
+  double x_min = 0, y_min = 0, x_max = 0, y_max = 0;
+  const Field fields[] = {
+      {"x_min", &x_min},
+      {"y_min", &y_min},
+      {"x_max", &x_max},
+      {"y_max", &y_max},
+  };
+  for (const Field& field : fields) {
+    const Json* value = node.find(field.key);
+    if (value == nullptr || !value->is_number()) {
+      *error = std::string("image.region.") + field.key + " must be a number";
+      return false;
+    }
+    const double number = value->as_double();
+    if (!(number >= 0.0 && number <= 1.0)) {
+      *error = std::string("image.region.") + field.key + " must be between 0 and 1";
+      return false;
+    }
+    *field.slot = number;
+  }
+  if (!(x_max > x_min)) {
+    *error = "image.region.x_max must be greater than x_min";
+    return false;
+  }
+  if (!(y_max > y_min)) {
+    *error = "image.region.y_max must be greater than y_min";
+    return false;
+  }
+  out->has_region = true;
+  out->x_min = x_min;
+  out->y_min = y_min;
+  out->x_max = x_max;
+  out->y_max = y_max;
+  return true;
+}
+
+/// 请求体（官方 shape）：{type,query?,image?,count,need_content:false,ori_question?}。
+Json BuildImageSearchBody(const ImageSearchInput& input, std::int64_t count,
+                          const std::string& original_question, bool send_original_question) {
+  JsonObject body;
+  body.emplace_back("type", Json(input.type));
+  if (!input.query.empty()) body.emplace_back("query", Json(input.query));
+  if (input.type == "image_to_image") {
+    JsonObject image;
+    if (!input.image_url.empty()) {
+      image.emplace_back("url", Json(input.image_url));
+    } else if (!input.image_base64.empty()) {
+      image.emplace_back("base64", Json(input.image_base64));
+    }
+    if (input.has_region) {
+      JsonObject region;
+      region.emplace_back("x_min", Json(input.x_min));
+      region.emplace_back("y_min", Json(input.y_min));
+      region.emplace_back("x_max", Json(input.x_max));
+      region.emplace_back("y_max", Json(input.y_max));
+      image.emplace_back("region", Json(JsonObject(std::move(region))));
+    }
+    body.emplace_back("image", Json(JsonObject(std::move(image))));
+  }
+  body.emplace_back("count", Json(count));
+  body.emplace_back("need_content", Json(false));
+  if (send_original_question) {
+    const std::string collapsed = CollapseWhitespaceToSpaces(original_question);
+    if (!collapsed.empty()) {
+      body.emplace_back("ori_question",
+                        Json(Utf8Prefix(collapsed, kOriginalQuestionMaxChars)));
+    }
+  }
+  return Json(JsonObject(std::move(body)));
+}
+
+}  // namespace
+
+bool ClampImageSearchSources(JsonArray* sources, std::int64_t max_results) {
+  if (sources == nullptr) return false;
+  if (max_results <= 0) return false;
+  if (static_cast<std::int64_t>(sources->size()) <= max_results) return false;
+  sources->resize(static_cast<std::size_t>(max_results));
+  return true;
+}
+
+/// 内部入口：把 WebSource 向量交给公开的截断判定（**同一份规则**，不另写一遍）。
+void ClampSources(WebSearchResult* result, std::int64_t max_results) {
+  if (result == nullptr) return;
+  if (max_results <= 0) return;
+  if (static_cast<std::int64_t>(result->sources.size()) <= max_results) return;
+  result->sources.resize(static_cast<std::size_t>(max_results));
+  result->truncated = true;
+}
+Json ImageSearchToolDeclaration() {
+  // 顶层 {type, query, image}；image 里 {url, base64, path, latest, region}。
+  auto property = [](const char* type, const char* description) {
+    JsonObject field;
+    field.emplace_back("type", Json(std::string(type)));
+    field.emplace_back("description", Json(std::string(description)));
+    return Json(JsonObject(std::move(field)));
+  };
+  JsonObject properties;
+  {
+    JsonObject type;
+    type.emplace_back("type", Json(std::string("string")));
+    JsonArray values;
+    values.push_back(Json(std::string("text_to_image")));
+    values.push_back(Json(std::string("image_to_image")));
+    type.emplace_back("enum", Json(std::move(values)));
+    type.emplace_back("description",
+                      Json(std::string("Search mode; required. text_to_image searches images "
+                                       "by text query; image_to_image searches by image (optionally "
+                                       "refined by query).")));
+    properties.emplace_back("type", Json(JsonObject(std::move(type))));
+  }
+  properties.emplace_back(
+      "query",
+      property("string",
+               "Search text. Required for text_to_image; optional for image_to_image "
+               "(narrows the image search). Do not pass image with text_to_image."));
+  {
+    JsonObject region_props;
+    for (const char* key : {"x_min", "y_min", "x_max", "y_max"}) {
+      JsonObject coord;
+      coord.emplace_back("type", Json(std::string("number")));
+      coord.emplace_back("description", Json(std::string("Fraction of the image, 0..1.")));
+      region_props.emplace_back(key, Json(JsonObject(std::move(coord))));
+    }
+    JsonObject region;
+    region.emplace_back("type", Json(std::string("object")));
+    region.emplace_back(
+        "description",
+        Json(std::string("Optional crop region: four 0..1 fractions with x_max > x_min "
+                         "and y_max > y_min.")));
+    region.emplace_back("properties", Json(JsonObject(std::move(region_props))));
+    JsonArray region_required;
+    for (const char* key : {"x_min", "y_min", "x_max", "y_max"}) {
+      region_required.push_back(Json(std::string(key)));
+    }
+    region.emplace_back("required", Json(std::move(region_required)));
+
+    JsonObject image_props;
+    image_props.emplace_back(
+        "url", property("string",
+                         "http(s) URL of an image (no userinfo, at most 8192 characters)."));
+    image_props.emplace_back(
+        "base64", property("string",
+                            "Raw base64 image bytes without a data: prefix (at most 32 MiB "
+                            "after decoding)."));
+    image_props.emplace_back(
+        "path", property("string",
+                          "Absolute path of a local image file; the kernel reads it and "
+                          "sends its base64 bytes."));
+    image_props.emplace_back(
+        "latest", property("boolean",
+                            "true to reuse the last image attached to the user's latest "
+                            "message."));
+    image_props.emplace_back("region", Json(JsonObject(std::move(region))));
+    JsonObject image;
+    image.emplace_back("type", Json(std::string("object")));
+    image.emplace_back(
+        "description",
+        Json(std::string("Image input for image_to_image; pass exactly one of url, base64, "
+                         "path or latest.")));
+    image.emplace_back("properties", Json(JsonObject(std::move(image_props))));
+    properties.emplace_back("image", Json(JsonObject(std::move(image))));
+  }
+  return ToolDeclaration(
+      "image_search",
+      "Search for images through the DeepSeek Search API. text_to_image searches by a text "
+      "query; image_to_image searches by an image you supply (url, base64, a local path, or "
+      "latest:true for the user's last attached image) and may be narrowed by a query. "
+      "Returns image sources with picture URLs and alt text.",
+      std::move(properties), {"type"});
+}
 Json WebSearchToolDeclaration() {
   // search.ts:365-402 逐字：name / description / queries 的 type/required/items/description。
   JsonObject items;
@@ -1360,6 +1705,209 @@ ToolResult WebTools::RunSearch(const Json& args) {
   return result;
 }
 
+ToolResult WebTools::RunImageSearch(const Json& args) {
+  ToolResult result;
+  result.meta = Json(JsonObject{});
+  auto fail = [&result](const std::string& message) -> ToolResult {
+    result.ok = false;
+    result.text = "Error: " + message;
+    return result;
+  };
+
+  // ---- 1. 提供方：搜图只有 deepseek-search-api 支持 ----
+  const std::string provider = settings_.search_provider.empty()
+                                   ? std::string(kApiSearchProviderId)
+                                   : settings_.search_provider;
+  if (provider != kApiSearchProviderId) {
+    return fail("image search is only available through the DeepSeek Search API "
+                "(deepseek-search-api); the configured search provider is \"" + provider +
+                "\". Change web.searchProvider or clear it to use the Search API.");
+  }
+
+  // ---- 2. 参数校验 ----
+  if (!args.is_object()) return fail("image_search requires an object argument");
+  ImageSearchInput input;
+  input.type = JsonString(args, "type");
+  if (input.type != "text_to_image" && input.type != "image_to_image") {
+    return fail("type must be \"text_to_image\" or \"image_to_image\"");
+  }
+  input.query = JsonString(args, "query");
+  if (!input.query.empty() &&
+      static_cast<std::int64_t>(Utf8Length(input.query)) > kImageSearchMaxQueryChars) {
+    return fail("query exceeds " + std::to_string(kImageSearchMaxQueryChars) + " characters");
+  }
+  const Json* image_node = args.find("image");
+  if (input.type == "text_to_image") {
+    // 文搜图：query 必填，且**不得**带 image（官方文档与工具描述都这么要求）。
+    if (input.query.empty()) return fail("text_to_image requires a non-empty query");
+    if (image_node != nullptr && !image_node->is_null()) {
+      return fail("text_to_image must not carry image; use image_to_image for image input");
+    }
+  } else {
+    // 图搜图：必须有 image，且 url/base64/path/latest 只能选一个。
+    if (image_node == nullptr || !image_node->is_object()) {
+      return fail("image_to_image requires an image object (url, base64, path or latest)");
+    }
+    const std::string url = JsonString(*image_node, "url");
+    const std::string base64 = JsonString(*image_node, "base64");
+    const std::string path = JsonString(*image_node, "path");
+    const Json* latest_node = image_node->find("latest");
+    const bool latest = latest_node != nullptr && latest_node->is_bool() && latest_node->as_bool();
+    std::size_t chosen = 0;
+    if (!url.empty()) ++chosen;
+    if (!base64.empty()) ++chosen;
+    if (!path.empty()) ++chosen;
+    if (latest) ++chosen;
+    if (chosen != 1) {
+      return fail("image_to_image needs exactly one of image.url, image.base64, image.path or "
+                  "image.latest");
+    }
+    if (!url.empty()) {
+      std::string error;
+      if (!ValidateImageUrl(url, &error)) return fail(error);
+      input.image_url = url;
+    } else if (!base64.empty()) {
+      std::string error;
+      if (!ValidateImageBase64(base64, &error)) return fail(error);
+      input.image_base64 = base64;
+    } else if (!path.empty()) {
+      // 本地文件：Engine 在分发前已把它读成 base64；走到这里说明没有解析。
+      return fail("image.path could not be read as a local image file");
+    } else {
+      // latest：由 Engine 在调用前解析成 image.base64；这里没拿到说明没接上。
+      return fail("image.latest could not be resolved to an attached image");
+    }
+    if (const Json* region = image_node->find("region"); region != nullptr && !region->is_null()) {
+      std::string error;
+      if (!ReadRegion(*region, &input, &error)) return fail(error);
+    }
+  }
+  // ---- 3. 凭据 ----
+  const std::string credential =
+      ApiCredential(settings_.api_search_api_key_env, settings_.llm_api_key);
+  if (credential.empty()) {
+    return fail("DeepSeek Search API has no credential to send; configure the API key on the "
+                "Models page (settings llm.api_key) or set web-deepseek-api.searchApiKeyEnv");
+  }
+
+  // ---- 4. 请求 ----
+  const std::int64_t count = ImageSearchCount(settings_);
+  const Json body_json =
+      BuildImageSearchBody(input, count, original_question_, settings_.api_send_original_question);
+  const std::string endpoint = JoinPath(ApiSearchBaseUrl(settings_), "/search");
+  GlobalRateLimiter()->Wait(settings_.api_requests_per_second > 0
+                                ? settings_.api_requests_per_second
+                                : kDeepSeekSearchRequestsPerSecond);
+  WebHttpRequest request;
+  request.url = endpoint;
+  request.method = "POST";
+  request.headers.emplace_back("content-type", "application/json");
+  request.headers.emplace_back("accept", "application/json");
+  request.headers.emplace_back("user-agent", kDeepSeekLanguageUserAgent);
+  request.headers.emplace_back("authorization", "Bearer " + credential);
+  request.body = body_json.dump();
+  request.timeout_ms =
+      settings_.search_timeout_ms > 0 ? settings_.search_timeout_ms : kWebToolTimeoutMs;
+  request.max_response_bytes = 8u * 1024u * 1024u;
+  request.max_redirects = 0;
+  WebHttpResponse response;
+  WebHttpFailure failure = WebHttpFailure::kNone;
+  const Status status = WebHttpDo(request, &response, &failure);
+  if (!status.ok()) return fail(TransportMessage(failure, status, endpoint));
+  if (response.status < 200 || response.status >= 300) {
+    return fail(HttpErrorText(response.status, response.body));
+  }
+  Json payload;
+  if (!Json::Parse(response.body, &payload).ok()) {
+    return fail("DeepSeek returned an unprocessable response body");
+  }
+  WebSearchResult mapped;
+  ParseFailure parse;
+  if (!MapSearchResponse(payload, &mapped, &parse)) return fail(parse.message);
+  ClampSources(&mapped, settings_.search_max_results);
+
+  // ---- 5. 结果：模型文本 + meta{searchType, sources[image], truncated} ----
+  result.ok = true;
+  {
+    std::vector<std::string> parts;
+    parts.emplace_back(kExternalWebContentNotice);
+    std::string lines;
+    for (const WebSource& source : mapped.sources) {
+      std::vector<std::string> meta;
+      if (!source.snippet.empty()) {
+        meta.push_back(source.snippet);
+      } else {
+        meta.push_back(source.title);
+      }
+      if (source.image.present) {
+        const std::string image_url = !source.image.url.empty() ? source.image.url
+                                    : !source.image.thumbnail_url.empty() ? source.image.thumbnail_url
+                                    : source.image.origin_url;
+        if (!image_url.empty()) meta.push_back("image: " + image_url);
+        if (!source.image.alt.empty()) meta.push_back("alt: \"" + source.image.alt + "\"");
+      }
+      std::string suffix;
+      if (!meta.empty()) {
+        suffix = " \xE2\x80\x94 ";
+        for (std::size_t i = 0; i < meta.size(); ++i) {
+          if (i > 0) suffix += " ";
+          suffix += meta[i];
+        }
+      }
+      if (!lines.empty()) lines += "\n";
+      std::string label = source.title.empty() ? source.url : source.title;
+      lines += "- [" + label + "](" + source.url + ")" + suffix;
+    }
+    if (mapped.sources.empty()) {
+      parts.push_back("No results found.");
+    } else {
+      parts.push_back("Sources:\n" + lines);
+    }
+    if (mapped.truncated) {
+      parts.push_back("(Showing the first " + std::to_string(mapped.sources.size()) +
+                      " sources. Refine the query for more.)");
+    }
+    parts.push_back("Cite the relevant source URLs above as markdown links in your answer.");
+    std::string out;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+      if (i > 0) out += "\n\n";
+      out += parts[i];
+    }
+    result.text = out;
+  }
+  {
+    JsonArray sources;
+    for (const WebSource& source : mapped.sources) {
+      JsonObject entry;
+      entry.emplace_back("url", Json(source.url));
+      if (!source.title.empty()) entry.emplace_back("title", Json(source.title));
+      if (!source.snippet.empty()) entry.emplace_back("snippet", Json(source.snippet));
+      if (!source.published_at.empty()) {
+        entry.emplace_back("publishedAt", Json(source.published_at));
+      }
+      if (source.image.present) {
+        JsonObject image;
+        if (!source.image.url.empty()) image.emplace_back("url", Json(source.image.url));
+        if (!source.image.thumbnail_url.empty()) {
+          image.emplace_back("thumbnailUrl", Json(source.image.thumbnail_url));
+        }
+        if (!source.image.origin_url.empty()) {
+          image.emplace_back("originUrl", Json(source.image.origin_url));
+        }
+        if (!source.image.alt.empty()) image.emplace_back("alt", Json(source.image.alt));
+        entry.emplace_back("image", Json(JsonObject(std::move(image))));
+      }
+      sources.emplace_back(Json(JsonObject(std::move(entry))));
+    }
+    result.meta["searchType"] = Json(input.type);
+    result.meta["sources"] = Json(std::move(sources));
+    // 截断事实必须与模型文本一致：模型文本读 mapped.truncated，meta 也读它。
+    // （ClampSources 与公开的 ClampImageSearchSources 是同一口径的两个入口，
+    //   前者作用于 WebSource 向量、后者作用于 Json 数组，供单测直接验证。）
+    result.meta["truncated"] = Json(mapped.truncated);
+  }
+  return result;
+}
 ToolResult WebTools::RunFetch(const Json& args) {
   ToolResult result;
   result.meta = Json(JsonObject{});

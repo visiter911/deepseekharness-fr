@@ -7,9 +7,12 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.media.ExifInterface
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.provider.MediaStore
+import java.io.IOException
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -17,6 +20,7 @@ import android.provider.OpenableColumns
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.util.zip.ZipInputStream
@@ -314,6 +318,8 @@ class MainActivity : FlutterActivity() {
                         launchPicker(null, false, result, grantRoot = root)
                     }
                 }
+                // P2P 接收到的文件存进系统「下载」目录（见 saveFileToDownloads）。
+                "saveFile" -> saveFileToDownloads(call, result)
                 else -> result.notImplemented()
             }
         }
@@ -934,5 +940,137 @@ class MainActivity : FlutterActivity() {
     private fun ensureDir(dir: File): String {
         if (!dir.exists()) dir.mkdirs()
         return dir.absolutePath
+    }
+
+    // ---------------------------------------------------------------- 保存文件
+
+    /** `saveFile`：把 `sourcePath` 的字节保存到「下载/DSH」。
+     *
+     * args: `{name, sourcePath}`；返回真正落盘的**显示路径**（同名已存在时会去重
+     * 加「(2)」后缀，所以调用方不能自己拼路径）。
+     *
+     * API 29+ 走 MediaStore.Downloads（Scoped Storage，无需写权限）；
+     * API < 29 回退到应用私有的外部下载目录（同样无需权限）。
+     */
+    private fun saveFileToDownloads(call: MethodCall, result: MethodChannel.Result) {
+        val rawName: String? = call.argument<String>("name")
+        val sourcePath: String? = call.argument<String>("sourcePath")
+        if (rawName.isNullOrBlank() || sourcePath.isNullOrBlank()) {
+            result.error("bad_arguments", "name and sourcePath are required", null)
+            return
+        }
+        val source = File(sourcePath)
+        if (!source.isFile) {
+            result.error("no_source", "source file missing: $sourcePath", null)
+            return
+        }
+        val displayName = sanitizeFileName(rawName)
+        try {
+            val written: String = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                saveViaMediaStore(source, displayName)
+            } else {
+                saveToPrivateDownloads(source, displayName)
+            }
+            result.success(written)
+        } catch (e: Exception) {
+            result.error("save_failed", e.message ?: "save failed", null)
+        }
+    }
+
+    /** 文件名净化：只取最后一段、去控制字符、非法字符替下划线；空名/点号回退。 */
+    private fun sanitizeFileName(raw: String): String {
+        var name = raw.replace('\\', '/')
+        name = name.substring(name.lastIndexOf('/') + 1)
+        name = name.filter { it.code >= 0x20 && it.code != 0x7f }
+        name = name.replace(Regex("[<>:\"|?*]"), "_").trim()
+        if (name.isEmpty() || name == "." || name == "..") name = "dsh-file"
+        if (name.length > 200) {
+            val dot = name.lastIndexOf('.')
+            name = if (dot > 0 && name.length - dot <= 8) {
+                name.substring(0, 200 - (name.length - dot)) + name.substring(dot)
+            } else {
+                name.substring(0, 200)
+            }
+        }
+        return name
+    }
+
+
+    /** API 29+：MediaStore.Downloads（Scoped Storage 的标准做法）。
+     *
+     * 同名文件的**去重由系统完成**（部分 ROM 会改名成「(1)」），所以返回路径必须
+     * 回查插入后的实际 DISPLAY_NAME，不能按请求名拼。
+     */
+    private fun saveViaMediaStore(source: File, displayName: String): String {
+        val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, displayName)
+            put(MediaStore.Downloads.MIME_TYPE, guessMimeType(displayName))
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/DSH")
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = contentResolver.insert(collection, values)
+            ?: throw IOException("MediaStore rejected the insert")
+        try {
+            val out = contentResolver.openOutputStream(uri)
+                ?: throw IOException("openOutputStream returned null")
+            out.use { o -> source.inputStream().use { input -> input.copyTo(o) } }
+            val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+            contentResolver.update(uri, done, null, null)
+        } catch (e: Exception) {
+            // 半截文件不能留在下载目录里。
+            runCatching { contentResolver.delete(uri, null, null) }
+            throw e
+        }
+        // 落盘名以**系统实际给的**为准：部分 ROM 在插入时会自动改名（如「(1)」），
+        // 直接按请求的 displayName 拼路径会与真实文件对不上。插完回查 DISPLAY_NAME。
+        val actualName = queryDisplayName(uri) ?: displayName
+        val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "DSH")
+        return File(dir, actualName).absolutePath
+    }
+
+    /** 插入后回查 MediaStore 实际落盘的 DISPLAY_NAME；查不到返回 null（调用方回退）。 */
+    private fun queryDisplayName(uri: Uri): String? {
+        return try {
+            contentResolver.query(
+                uri,
+                arrayOf(MediaStore.Downloads.DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
+                    if (idx >= 0) cursor.getString(idx) else null
+                } else {
+                    null
+                }
+            }
+        } catch (e: Exception) {
+            // 查不到就当系统按原名保存；不因此让整次保存失败。
+            null
+        }
+    }
+
+    /** API < 29：应用私有的外部下载目录（无需运行时权限）；重名时复用既有 `uniqueName`（`_1` 风格）。 */
+    private fun saveToPrivateDownloads(source: File, displayName: String): String {
+        val base = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
+        val dir = File(base, "DSH").apply { mkdirs() }
+        val target = File(dir, uniqueName(dir, displayName))
+        source.inputStream().use { input ->
+            target.outputStream().use { out -> input.copyTo(out) }
+        }
+        return target.absolutePath
+    }
+
+    /** 按扩展名给个粗粒度 MIME；认不出就是 octet-stream。 */
+    private fun guessMimeType(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
+        "txt", "md" -> "text/plain"
+        "json" -> "application/json"
+        "png" -> "image/png"
+        "jpg", "jpeg" -> "image/jpeg"
+        "pdf" -> "application/pdf"
+        "zip" -> "application/zip"
+        else -> "application/octet-stream"
     }
 }

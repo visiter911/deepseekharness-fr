@@ -21,6 +21,11 @@ namespace {
 /// 空对象哨兵：Apply 的 data 不是对象时用它，避免每次构造一个 Json。
 const Json kEmptyData = Json(JsonObject{});
 
+// turnOutline 的两条预览预算（原版 projection.ts:17-20）：
+//   PROMPT_PREVIEW_LIMIT = 50（轨道卡一行）、RESPONSE_PREVIEW_LIMIT = 120（三行）。
+constexpr std::size_t kPromptPreviewLimit = 50;
+constexpr std::size_t kResponsePreviewLimit = 120;
+
 int64_t IntOf(const Json& obj, const char* key, int64_t fallback = 0) {
   if (!obj.is_object()) return fallback;
   const Json* v = obj.find(key);
@@ -59,6 +64,99 @@ bool UsageOf(const Json& data, Json* out) {
 }
 
 /// 首 token 时刻：stream 里第一条非空 text/reasoning delta 的 time。
+/// turnOutline 的预览：空格拼接 text 块、折叠空白、超限以 '…' 收尾。
+///
+/// 逐条对齐原版 session-turn-outline/src/projection.ts 的 preview()：
+///   * 只取 type=='text' 的块；每块先按 limit*2 截断（防止单块几 MB 被整段拼接）；
+///   * 块与块之间补一个空格，然后 `\s+` 折成一个空格并 trim；
+///   * 规范化后长度 > limit-1 -> 取前 limit-1 个字符、trimEnd、再补 '…'；
+///   * 有被截断的块但没超限 -> 也补 '…'（提示还有内容）。
+/// 长度一律按 **UTF-8 码点** 计（原版 JS 的 string.length 是 UTF-16 码元；本内核的
+/// 预览是给人看的固定宽度文本，按码点计更稳定，且不会把一个汉字算成两格）。
+namespace {
+
+/// UTF-8 码点数（不切码点）。本模块只用于预览截断，简单按码点计。
+std::size_t OutlineUtf8Len(const std::string& text) {
+  std::size_t count = 0;
+  for (unsigned char c : text) {
+    if ((c & 0xC0) != 0x80) ++count;
+  }
+  return count;
+}
+
+/// 取前 n 个**码点**（不切半个多字节字符）。
+std::string OutlineUtf8Prefix(const std::string& text, std::size_t code_points) {
+  std::size_t seen = 0;
+  std::size_t i = 0;
+  while (i < text.size()) {
+    const unsigned char c = static_cast<unsigned char>(text[i]);
+    std::size_t len = 1;
+    if ((c & 0xE0) == 0xC0) len = 2;
+    else if ((c & 0xF0) == 0xE0) len = 3;
+    else if ((c & 0xF8) == 0xF0) len = 4;
+    if (seen >= code_points) break;
+    i += len;
+    ++seen;
+  }
+  return text.substr(0, i);
+}
+
+/// 空白折叠成单空格并 trim（等价 JS 的 `\s+` -> ' ' 与 trim）。
+std::string OutlineCollapseWhitespace(const std::string& text) {
+  std::string out;
+  bool pending = false;
+  for (char c : text) {
+    const bool is_space = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+    if (is_space) {
+      if (!out.empty()) pending = true;
+      continue;
+    }
+    if (pending) {
+      out.push_back(' ');
+      pending = false;
+    }
+    out.push_back(c);
+  }
+  return out;
+}
+
+std::string OutlineTrimEnd(const std::string& text) {
+  std::string out = text;
+  while (!out.empty() && (out.back() == ' ' || out.back() == '\t')) out.pop_back();
+  return out;
+}
+
+}  // namespace
+
+std::string OutlinePreview(const Json& content, std::size_t limit) {
+  std::string text;
+  bool unread = false;
+  if (content.is_array()) {
+    for (const Json& block : content.array()) {
+      if (block.get_string("type") != "text") continue;
+      if (OutlineUtf8Len(text) >= limit * 2) {
+        unread = true;
+        break;
+      }
+      const std::string block_text = block.get_string("text");
+      const bool clipped = OutlineUtf8Len(block_text) > limit * 2;
+      const std::string chunk = clipped ? OutlineUtf8Prefix(block_text, limit * 2) : block_text;
+      if (!text.empty()) text += ' ';
+      text += chunk;
+      if (clipped) {
+        unread = true;
+        break;
+      }
+    }
+  } else if (content.is_string()) {
+    text = content.as_string();
+  }
+  const std::string normalized = OutlineCollapseWhitespace(text);
+  if (OutlineUtf8Len(normalized) > limit - 1) {
+    return OutlineTrimEnd(OutlineUtf8Prefix(normalized, limit - 1)) + "\xE2\x80\xA6";  // …
+  }
+  return unread ? normalized + "\xE2\x80\xA6" : normalized;
+}
 /// 原版 assistantStreamFirstTokenTime（session-stats/src/projection.ts:186-191）。
 int64_t FirstTokenTime(const Json& data) {
   const Json* stream = data.find("stream");
@@ -84,13 +182,69 @@ void SessionProjections::Reset() {
   stats_ = Stats{};
   usage_ = Usage{};
   open_step_ = OpenStep{};
+  outline_turns_.clear();
+  outline_draft_.clear();
+  turn_outline_version_ = 0;
 }
 
 void SessionProjections::Apply(const std::string& type, std::int64_t time,
-                              const Json& payload) {
+                              const Json& payload, std::int64_t seq) {
   // 空对象哨兵放命名空间级（见文件头 kEmptyData），避免函数内 static 的
   // guard 检查落在「每个事件」的热路径上。
   const Json& data = payload.is_object() ? payload : kEmptyData;
+
+  // ---- turnOutline（原版 session-turn-outline/src/projection.ts）----
+  //
+  // 四条规则的逐字对照：
+  //   * turn/start：追加 {turn, seq, prompt:'', response:''}；**顺序守卫**——turn 号不
+  //     前进就不追加（保证按 turn 严格递增，也把重试轮的预览落在既有条目上）。
+  //   * user/message：只认 source.kind=='user'，且只填**最新一轮**（同一轮后续的
+  //     人类消息是 steering，保留首条预览）；预览为空则不写。
+  //   * assistant/message：把最新带文本消息的预览放进 draft（不投影到 wire）。
+  //   * turn/end：draft 非空则提交为最新一轮的 response 并清空 draft。
+  // 版本号只在 turns 真正变化时 +1：draft-only 的变化**不算**变化（上游靠 state 引用
+  // 相同让 change feed 静默，本内核用版本号等价）。
+  if (type == "turn/start") {
+    const std::int64_t turn_number = IntOf(data, "turn");
+    const bool advances = outline_turns_.empty() || turn_number > outline_turns_.back().turn;
+    if (advances) {
+      OutlineEntry entry;
+      entry.turn = turn_number;
+      entry.seq = seq;
+      outline_turns_.push_back(std::move(entry));
+      outline_draft_.clear();
+      ++turn_outline_version_;
+    }
+  } else if (type == "user/message") {
+    const Json* source = data.find("source");
+    if (source != nullptr && source->is_object() &&
+        source->get_string("kind") == "user" && !outline_turns_.empty() &&
+        outline_turns_.back().prompt.empty()) {
+      const Json* content = data.find("content");
+      const std::string prompt =
+          content == nullptr ? std::string() : OutlinePreview(*content, kPromptPreviewLimit);
+      if (!prompt.empty()) {
+        outline_turns_.back().prompt = prompt;
+        ++turn_outline_version_;
+      }
+    }
+  } else if (type == "assistant/message") {
+    // data 本体是 message（原版 event.data.message），兼容 {message:{...}} 的包装形状。
+    const Json* message = data.find("message");
+    const Json& body = (message != nullptr && message->is_object()) ? *message : data;
+    const Json* content = body.find("content");
+    const std::string draft =
+        content == nullptr ? std::string() : OutlinePreview(*content, kResponsePreviewLimit);
+    if (!draft.empty() && draft != outline_draft_) outline_draft_ = draft;
+  } else if (type == "turn/end") {
+    if (!outline_draft_.empty() && !outline_turns_.empty() &&
+        outline_turns_.back().response != outline_draft_) {
+      outline_turns_.back().response = outline_draft_;
+      ++turn_outline_version_;
+    }
+    outline_draft_.clear();
+  }
+
 
   // ---- request/context：压力分母的来源（原版 usage-projection.ts:175-185）----
   //
@@ -191,8 +345,26 @@ void SessionProjections::Apply(const std::string& type, std::int64_t time,
   // 本内核还没有等价实现（压缩阈值用的是 compaction.cc 的 MeasureSurface）。
   // 所以 breakdown 恒为**三字段皆 0**：客户端照原版「breakdown 为空就不画图例」
   // 的分支渲染（ContextMeter.tsx:155）。不伪造组成比例。
+
+  // （turnOutline 的折叠在 Apply 开头单独处理，见那里；它要 seq、且要精确复刻原版
+  //   「draft 变化不动 turns」的语义，混在这串 if 里容易被别的 return 抢掉。）
 }
 
+Json SessionProjections::TurnOutline() const {
+  // 原版 wire.view = state.turns（**不含 draft**）：只在 turn 边界变化，草稿期保持
+  // 同一个数组，客户端的 change feed 因此不会在流式期间抖动。
+  JsonArray turns;
+  turns.reserve(outline_turns_.size());
+  for (const OutlineEntry& entry : outline_turns_) {
+    JsonObject item;
+    item.emplace_back("turn", Json(entry.turn));
+    item.emplace_back("seq", Json(entry.seq));
+    item.emplace_back("prompt", Json(entry.prompt));
+    item.emplace_back("response", Json(entry.response));
+    turns.push_back(Json(JsonObject(std::move(item))));
+  }
+  return Json(std::move(turns));
+}
 Json SessionProjections::Values() const {
   JsonObject values;
 

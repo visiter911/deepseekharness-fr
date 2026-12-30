@@ -32,6 +32,8 @@ IconData toolIconFor(String name) {
       return Icons.travel_explore;
     case 'web_fetch':
       return Icons.download_outlined;
+    case 'image_search':
+      return Icons.image_search;
     default:
       return Icons.extension_outlined;
   }
@@ -62,6 +64,8 @@ String toolTitleFor(String name) {
       return '搜索网页';
     case 'web_fetch':
       return '抓取网页';
+    case 'image_search':
+      return '图片搜索';
     default:
       return name;
   }

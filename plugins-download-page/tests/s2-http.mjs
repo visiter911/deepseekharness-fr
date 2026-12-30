@@ -10,12 +10,19 @@ import { createHash } from 'node:crypto'
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { dirname, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
-const HERE = '<REPO_ROOT>/plugins-download-page'
+// 仓库根由**本文件路径**相对推导：tests/ -> plugins-download-page/ -> 仓库根。
+// （旧版写死占位符，没有任何脚本替换它，所以 6 个套件全部 ERR_MODULE_NOT_FOUND。）
+const HERE_DIR = dirname(fileURLToPath(import.meta.url))
+const PLUGIN_ROOT = join(HERE_DIR, '..')
+const REPO_ROOT = join(PLUGIN_ROOT, '..')
+
+const HERE = PLUGIN_ROOT
 const catalogModule = await import(pathToFileURL(join(HERE, 'src/catalog.js')).href)
 const httpModule = await import(pathToFileURL(join(HERE, 'src/http.js')).href)
+
 
 let failures = 0
 function check(condition, what) {

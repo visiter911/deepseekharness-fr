@@ -61,6 +61,8 @@
 // 原版 dsh-compaction-basic 的 config.ts + region.ts + summarizer.ts；
 // 装配层只负责把 SessionStore / LLM / 取消位注入成 CompactionDeps。
 #include "dsh/session/compaction.h"
+#include "dsh/session/title.h"
+#include "dsh/subagentfork/fork_cut.h"
 // std::optional：压缩结果的「无可压区间」与 owner turn 的两种形态。
 #include <optional>
 // 插件侧 IO 端口（Engine::PluginFs）要用 std::error_code 判错。
@@ -184,6 +186,12 @@ thread_local GoalContinueChain t_goal_chain;
 /// source 不同（source.kind = 'user' vs 'goal' + goalId/revision/round），
 /// 形状由产生者决定，所以传的是完整 message 本体而不是一个字符串。
 thread_local Json t_pending_user_message;
+
+/// 0.4 rc.1 inbox driver：本线程即将进入的这一次 RunPrompt 由 inbox 队列驱动
+/// （首个 step 的 user/message 由 LoopCallbacks::claim_inbox 从队列领取，而不是
+/// thread_local 的 pending_user_message）。RunPrompt 进门即取走并清零，递归调用
+/// （目标续跑 / 排队答复 / 子代理通知）各自设置自己的 pending 本体，不受影响。
+thread_local bool t_inbox_driver = false;
 
 /// 模型可见的续跑提示（形状对齐原版 goal-round-driver/src/prompt.ts）。
 ///
@@ -762,6 +770,16 @@ Status Engine::Start() {
   schedules_ = std::make_unique<schedule::ScheduleStore>(config_.home_dir);
   (void)schedules_->Load();
   schedule_ctx_.store = schedules_.get();
+  // 域 v3 的两个 workspace 端口（原版 index.ts:validateTarget 与
+  // workspace-targets.ts:adoptWorkspaceTargets 的等价物）。
+  //
+  // 为什么在装配层注入而不是让 schedule 模块 include 本头文件：模块间只依赖
+  // foundation，schedule 不认识 WorkspaceStore（与 is_delegated_child 同一种做法）。
+  // WorkspaceStore 自己持锁，所以这两个回调内**绝不**持 mu_。
+  schedules_->SetWorkspaceExists([this](const std::string& workspace_id) -> bool {
+    return workspaces_ != nullptr && !workspace_id.empty() &&
+           workspaces_->Get(workspace_id).has_value();
+  });
   // 委派子会话禁止作为日程投递目标（rc2 schedule/src/index.ts:704,717）。
   // 判据取**会话头**的 delegationDepth（原版 delegationDepthOf 的存储侧等价物）：
   // 热会话读缓存 header，冷会话读盘（ReadHeader 进 SessionStore 自己的锁，所以
@@ -968,7 +986,8 @@ Status Engine::Start() {
   bool have_default = false;
   if (!config_.default_workspace_root.empty()) {
     for (const auto& ws : workspaces_->All()) {
-      if (ws.path == config_.default_workspace_root) {
+      // 0.4：工作区不再有 path 字段，比的是**默认环境的主目录**。
+      if (workspaces_->MainDirectory(ws.workspace_id) == config_.default_workspace_root) {
         have_default = true;
         break;
       }
@@ -1025,6 +1044,24 @@ Status Engine::Start() {
     const schedule::DeliveryPlan plan = schedule::PlanDelivery(task);
     SessionRuntime* target = nullptr;
     {
+      // 域 v3 的创建目标（原版 runtime.ts:resolveTarget 的 workspace 分支）：
+      // 先按 workspaceId 查注册表；查不到就是 workspace/not-found —— 不建会话、
+      // 任务保持 enabled 且到点（这里用 kDefer：不推进、不计失败次数）。
+      // 起始目录取该工作区**默认环境的主目录**，会话归属该工作区。
+      std::string create_workspace_id;
+      std::string create_cwd = config_.cwd;
+      if (plan.create.kind == schedule::CreateDestinationKind::workspace) {
+        if (workspaces_ == nullptr ||
+            !workspaces_->Get(plan.create.workspace_id).has_value()) {
+          // 不持 mu_ 地调 WorkspaceStore（它自己持锁）。
+          return schedule::FireOutcome::kDefer;
+        }
+        create_workspace_id = plan.create.workspace_id;
+        const std::string main = workspaces_->MainDirectory(create_workspace_id);
+        if (!main.empty()) create_cwd = main;
+      } else if (plan.create.kind == schedule::CreateDestinationKind::directory) {
+        create_cwd = plan.create.cwd;
+      }
       std::lock_guard<std::mutex> lock(mu_);
       target = FindSession(plan.session_id);
       if (target == nullptr) {
@@ -1036,7 +1073,18 @@ Status Engine::Start() {
         // （scheduler.cc 的 kMaxConsecutiveRetries），会话暂时不在不等于用户
         // 要求结束这条提醒。
         if (!plan.create_if_missing) return schedule::FireOutcome::kDefer;
-        target = CreateSession(std::string(), config_.cwd, plan.session_id);
+        target = CreateSession(create_workspace_id, create_cwd, plan.session_id);
+        // 归属记账（原版 requireMembership / 创建时 attach）：同一个工作区不冲突，
+        // 已被别的会话记账返回 kWorkspaceSessionOwned —— 记一条警告并照常投递。
+        if (target != nullptr && !create_workspace_id.empty() && workspaces_ != nullptr) {
+          const Status attached =
+              workspaces_->AttachSession(create_workspace_id, target->session_id);
+          if (!attached.ok()) {
+            std::fprintf(stderr, "[schedule] attach session %s to workspace %s failed: %s\n",
+                         target->session_id.c_str(), create_workspace_id.c_str(),
+                         attached.message().c_str());
+          }
+        }
       }
       // 归档的会话不能投递：原版 runtime.ts:428-431 在解析目标时先查
       //   if (reserved !== undefined && this.archived(reserved))
@@ -1052,16 +1100,23 @@ Status Engine::Start() {
     //   titles.get(agent.session) !== undefined 就返回）。
     {
       std::lock_guard<std::mutex> lock(mu_);
-      const std::string session_title = schedule::RenderSessionTitle(task, NowMs());
+      // 0.4 接受口径：上游 runtime.nameSession 调 `titles.rename(agent.session, task.title)`
+      // （packages/schedule/schedule/src/runtime.ts），rename 内部走
+      // normalizeSessionTitle(title, maxTitleBytes=80) 且 **source 恒为 `user`**
+      // （rename 是「显式用户给的名字」，不是自动 fallback）。所以这里：
+      //   1) 只规范化接受到的文本（**不动** RenderSessionTitle 的文案与时间格式）；
+      //   2) source 由 fallback 改为 user，与上游一致（客户端据此把标题当「已命名」）。
+      const std::string rendered_title = schedule::RenderSessionTitle(task, NowMs());
+      const std::string session_title =
+          dsh::NormalizeSessionTitle(rendered_title, dsh::kSessionTitleMaxBytes);
       if (!target->folder.has_title() && !session_title.empty()) {
         SessionEvent title_event;
         title_event.type = "session/title";
         title_event.time = NowMs();
         Json title_data(JsonObject{});
         title_data["title"] = Json(session_title);
-        // 原版由 title 服务写（source 由它决定）；本内核沿用
-        // SessionPrompt 的 fallback 口径 —— 标题不是用户手输的。
-        title_data["source"] = Json(JsonObject{{"kind", Json(std::string("fallback"))}});
+        // 原版 titles.rename 写的是 source:{kind:'user'}（任务标题 = 用户起的名）。
+        title_data["source"] = Json(JsonObject{{"kind", Json(std::string("user"))}});
         title_event.data = Json(std::move(title_data));
         title_event.seq = target->folder.cursor() + 1;
         AppendEvent(target, std::move(title_event));
@@ -1143,6 +1198,34 @@ Status Engine::Start() {
     }).detach();
     return schedule::FireOutcome::kOk;
   };
+  // 域 v3 迁移（原版 index.ts:upgradeCreationTargets → workspace-targets.ts）：
+  // v1/v2 里「用目录指工作区」的 new_once/new 目标，若**恰好一个**工作区从该目录
+  // 开始，就改写成 workspaceId；零个/多个保持目录形态（下次启动再试）。
+  // 必须在 Start 之前做：否则投递先按旧目录语义建会话，迁移就晚了一步。
+  if (workspaces_ != nullptr) {
+    const bool adopted = schedules_->AdoptLegacyDirectoryTargets(
+        [this](const std::string& directory) -> std::string {
+          // 口径必须与 WorkspaceStore::ResolveByPath 一致：它内部先用
+          // CanonicalizeStoredDirectory（weakly_canonical，失败退回 lexically_normal）
+          // 规范化，再拿规范值与各工作区主目录比；而 CountStartingIn 按头文件约定
+          // **不会**再规范化输入。旧记录里的 cwd 可能带尾斜杠或 ".."，直接喂给
+          // CountStartingIn 会数到 0（表现为「零个工作区」而保持旧形态），
+          // 与 ResolveByPath 的命中结果不一致。所以这里先按同一函数、同一口径
+          // 规范化，再交给两个查询。
+          // 规范化交给 schedule 模块的纯函数：它与 workspace 的路径口径逐条一致，
+          // 因此行为可被 tests/schedule_040_tests.cc 直接覆盖，而不是只藏在装配层。
+          const std::string canonical = schedule::CanonicalScheduleDirectory(directory);
+          if (canonical.empty()) return std::string();
+          // CountStartingIn 取「恰好一个」；多于一个时原版不猜（保持旧形态）。
+          if (workspaces_->CountStartingIn(canonical) != 1) return std::string();
+          const auto found = workspaces_->ResolveByPath(canonical);
+          return found.has_value() ? found->workspace_id : std::string();
+        });
+    if (adopted) {
+      // 原版 adoptTargets 成功后 emitChanged（客户端靠它重拉任务表）。
+      EmitForwarded("schedule/changed", JsonArray{});
+    }
+  }
   scheduler_ = std::make_unique<schedule::Scheduler>(schedules_.get(), std::move(hooks));
   scheduler_->Start();
 
@@ -1213,6 +1296,21 @@ void Engine::Stop() {
   {
     std::unique_lock<std::mutex> wait(plugin_load_mu_);
     plugin_load_cv_.wait(wait, [this] { return !plugin_load_running_; });
+  }
+
+  // ---- 等 in-flight 会话标题线程退出（疑点 4：detached 线程捕获 this）----
+  // 它们是 detached、无法 join，所以用「计数 + 条件变量」握手（同 plugin_load 那套）。
+  // **等待到 0，没有超时分支**：线程一定会有限时间退出 —— 标题请求带 60s idle 超时
+  // （request.idle_timeout_ms = kTitleTimeoutMs）＋ on_delta 里的 60s 累计超时，最坏
+  // 约 120s 后 Stream 必返；其余路径（解析失败/输入超限/输出不合格）都是立即返回。
+  //   * 线程退出路径不依赖 Stop 之后才做的清理：ThreadGuard 只碰 title_mu_、
+  //     title_threads_mu_ 和 title_threads_cv_，三者都在对象的生命周期内；写事件那段
+  //     只在 mu_ 内读 sessions_，而这些容器在 WaitForTitleThreads 之后才会被销毁。
+  //   * wait 期间 release title_threads_mu_（条件变量语义），线程能拿到它才能 -1，
+  //     不会死锁；线程也不会去等 Stop 之后才释放的 plugin_mu_/plugin_host_。
+  {
+    std::unique_lock<std::mutex> wait(title_threads_mu_);
+    title_threads_cv_.wait(wait, [this] { return title_threads_running_ == 0; });
   }
 
   // ---- 插件自己的 node:http 服务器 ----
@@ -1626,7 +1724,8 @@ void Engine::AppendEvent(SessionRuntime* session, SessionEvent event) {
   // 增量内容（assistant-stream 等）本来就走 followers。
   if (event.type == "session/title" || event.type == "session/archive" ||
       event.type == "turn/start" || event.type == "turn/end" ||
-      event.type == "user/message" || event.type == "assistant/message") {
+      event.type == "user/message" || event.type == "assistant/message" ||
+      event.type == "agent/inbox/spliced") {
     pluginhost::PublishKernelDataChanged(pluginhost::data_kind::kSession,
                                          session->session_id, std::string(),
                                          event.type);
@@ -1793,11 +1892,34 @@ void Engine::BroadcastForwardedEvent(const std::string& value_json) {
     if (item.first != nullptr) item.first->SendText(item.second);
   }
 }
+void Engine::BroadcastWorkspaceValue(Json value) {
+  Json frame(JsonObject{});
+  frame["type"] = Json(std::string("item"));
+  frame["value"] = std::move(value);
+  // workspace/follow 的流记在 connection_streams_ 里（不是会话 followers），
+  // 所以按 streamId 前缀识别。锁内只收集「要发给谁」，锁外再写 socket
+  // （并发遍历 std::map 会自旋，见 upsert 的历史教训）。
+  std::vector<std::pair<StreamSink*, std::string>> outgoing;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto& conn : connection_streams_) {
+      for (const auto& kv : conn.second) {
+        if (kv.first.rfind("workspace", 0) != 0) continue;
+        frame["streamId"] = Json(kv.first);
+        outgoing.emplace_back(kv.second, frame.dump());
+      }
+    }
+  }
+  for (auto& item : outgoing) {
+    (void)item.first->SendText(item.second);
+  }
+}
+
 void Engine::BroadcastWorkspaceUpsert(const WorkspaceView* workspace) {
   if (workspace == nullptr) return;
   Json value(JsonObject{});
   value["type"] = Json(std::string("upsert"));
-  value["workspace"] = workspace->ToJson();
+  value["workspace"] = workspace->ToJson(workspaces_->MainDirectory(workspace->workspace_id));
   Json frame(JsonObject{});
   frame["type"] = Json(std::string("item"));
   frame["value"] = std::move(value);
@@ -2142,13 +2264,35 @@ Status Engine::HandleStreamOpen(const std::string& connection_key, StreamSink* s
     return OpenSessionFollow(connection_key, sink, stream_id, frame);
   }
   if (endpoint == "workspace/follow") {
+    // 首帧 baseline 之后，增量由 BroadcastWorkspaceValue 推给登记在这里的流：
+    //   upsert / environment / remove / environmentRemoved（见 engine.h 的说明）。
     // 首帧 baseline 是全量清单。只读工作区表，不需要引擎的 mu_
     // （WorkspaceStore 自己持锁）。
+    // 0.4 WorkspaceBaseline：items（WorkspaceView，含必填 defaultEnvironmentId）
+    // + environments（必填，每个工作区一条 EnvironmentView）。
     JsonObject baseline;
     baseline.emplace_back("type", Json(std::string("baseline")));
     JsonArray items;
-    for (const auto& ws : workspaces_->All()) items.push_back(ws.ToJson());
+    for (const auto& ws : workspaces_->All()) {
+      items.push_back(ws.ToJson(workspaces_->MainDirectory(ws.workspace_id)));
+    }
     baseline.emplace_back("items", Json(std::move(items)));
+    JsonArray environments;
+    for (const auto& kv : workspaces_->AllEnvironments()) {
+      environments.push_back(kv.second.ToJson());
+    }
+    baseline.emplace_back("environments", Json(std::move(environments)));
+    // 0.4 rc.1：注册表级两个集合（原版 workspace-controller/src/feed.ts:135 的 baseline
+    // 含 pinnedSessionIds / archivedSessionIds）。置顶数组最近的在前；默认空数组。
+    // 与 Engine::WorkspaceFollow 那份 baseline 必须逐字段一致（单测直接比对两者）。
+    {
+      JsonArray archived_list;
+      for (const std::string& id : workspaces_->ArchivedSessionIds()) archived_list.emplace_back(id);
+      JsonArray pinned_list;
+      for (const std::string& id : workspaces_->PinnedSessionIds()) pinned_list.emplace_back(id);
+      baseline.emplace_back("archivedSessionIds", Json(std::move(archived_list)));
+      baseline.emplace_back("pinnedSessionIds", Json(std::move(pinned_list)));
+    }
     Json value(std::move(baseline));
     Json out(JsonObject{});
     out["type"] = Json(std::string("item"));
@@ -2313,6 +2457,21 @@ Status Engine::OpenSessionFollow(const std::string& connection_key, StreamSink* 
     // 的「锁纪律」注释（它的 read_events 端口自己会拿 mu_）。
     if (actioncards::ProjectionValuesOf(session_id, &cards_value).ok()) {
       projection_values.emplace_back("actionCards", std::move(cards_value));
+    }
+    // turnOutline（原版 session-turn-outline）：同样是 summary:false 的单元 ——
+    // 不进 session/list 的摘要键集，只在这里（follow 的 baseline）与增量帧里出现。
+    // 形状 = wire.view(state.turns)：[{turn, seq, prompt, response}]，按 turn 递增。
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      Json outline = session->folder.TurnOutline();
+      projection_values.emplace_back("turnOutline", std::move(outline));
+    }
+    // inbox（0.4 rc.1 agent-loop/src/inbox.ts 的 wire.view）：同样是 summary:false 的投影 ——
+    // 不进 session/list 的摘要键集，只在 follow 的 baseline 里下发 queues
+    // {next-turn:[...], next-step:[...]}（原版 wire.view = queues，claim 不进 wire）。
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      projection_values.emplace_back("inbox", session->folder.Inbox());
     }
     if (!projection_values.empty()) {
       JsonObject projections;
@@ -2533,6 +2692,51 @@ LlmProtocol ParseLlmProtocol(std::string_view text) noexcept {
   // 空串/未知值都按默认处理：宁可走既有行为，也不要因为拼错一个协议名
   // 让整个会话发不出请求。
   return LlmProtocol::kOpenAiChat;
+}
+
+/// 在 models.providers[*].models[*] 里按 **provider + model** 精确找能力上限。
+///
+/// 与 ReasoningCapForModel 的差别：那个只按 id 找（客户端 selectModel 只带一个
+/// 字符串）；辅助模型的路由是 (provider, model) 二元组，同一个模型名在两家
+/// provider 上的能力可以不同，所以这里必须精确到 provider（上游 prepareCall 语义）。
+std::string ReasoningCapForRoute(const settings::SettingsStore* store,
+                                 const std::string& provider,
+                                 const std::string& model) {
+  if (store == nullptr || model.empty()) return "none";
+  const settings::NamespaceView* models = store->Find("models");
+  if (models == nullptr) return "none";
+  const Json* mv = models->has_user ? &models->user : &models->value;
+  const Json* providers = mv->find("providers");
+  if (providers == nullptr || !providers->is_array()) return "none";
+  for (const Json& item : providers->array()) {
+    if (!provider.empty() && item.get_string("id") != provider) continue;
+    const Json* list = item.find("models");
+    if (list == nullptr || !list->is_array()) continue;
+    for (const Json& m : list->array()) {
+      if (m.get_string("id") != model) continue;
+      const std::string cap = m.get_string("reasoning");
+      return ReasoningRank(cap) > 0 ? cap : "none";
+    }
+  }
+  return "none";
+}
+
+/// 精确查 provider 条目；找到返回 true 并交出该对象指针（调用方判空）。
+bool FindProviderEntry(const settings::SettingsStore* store, const std::string& provider,
+                       const Json** out) {
+  if (out != nullptr) *out = nullptr;
+  if (store == nullptr || provider.empty()) return false;
+  const settings::NamespaceView* models = store->Find("models");
+  if (models == nullptr) return false;
+  const Json* mv = models->has_user ? &models->user : &models->value;
+  const Json* providers = mv->find("providers");
+  if (providers == nullptr || !providers->is_array()) return false;
+  for (const Json& item : providers->array()) {
+    if (item.get_string("id") != provider) continue;
+    if (out != nullptr) *out = &item;
+    return true;
+  }
+  return false;
 }
 
 /// 在 models.providers[*].models[*] 里找某个模型 id，返回它的能力上限
@@ -2766,6 +2970,550 @@ LlmRuntime Engine::CurrentLlm() const {
   return finalize(out);
 }
 
+// ------------------------------------------------- 0.4 会话标题 LLM 提供方
+//
+// 上游：@deepseek-ai/dsh-session-title（服务/投影）+ session-title-first-prompt-llm
+// （提示词与输出解析）+ @deepseek-ai/dsh-session-title-llm（执行控制：输入字节上限、
+// 输出 token 上限、超时、终止原因）。本内核没有 Cordis 的服务/投影层，等价实现
+// 是把「首条消息 fallback 之后的后写覆盖」直接落成一条 session/title 事件。
+//
+// 与上游一致的三点（差异写在汇报里）：
+//   * 触发面：只对**全新、非 fork、无父会话、非 subagent**、且恰有一条合格人类
+//     消息的会话跑一次；已有 fallback 标题不阻止替换。
+//   * 执行面：后台线程 + 世代号，不阻塞主 agent；较新的请求取代旧的工作；
+//     失败保留 fallback，只记警告不重试（本内核没有 refresh 机制）。
+//   * 结果面：追加 `session/title`{title, messageSeqs:[seq], source:{kind:'provider',
+//     provider, model}}；不删原有 fallback 事件（last-wins 投影自然覆盖）。
+
+bool Engine::TitleModelInCatalog(const std::string& provider, const std::string& model) const {
+  if (provider.empty() || model.empty()) return false;
+  const Json* item = nullptr;
+  if (!FindProviderEntry(settings_.get(), provider, &item) || item == nullptr) return false;
+  const Json* list = item->find("models");
+  if (list == nullptr || !list->is_array()) return false;
+  for (const Json& m : list->array()) {
+    if (m.get_string("id") == model) return true;
+  }
+  return false;
+}
+
+std::string Engine::TitleCatalogProvider(const std::string& model) const {
+  if (settings_ == nullptr || model.empty()) return std::string();
+  const settings::NamespaceView* models = settings_->Find("models");
+  if (models == nullptr) return std::string();
+  const Json* mv = models->has_user ? &models->user : &models->value;
+  const Json* providers = mv->find("providers");
+  if (providers == nullptr || !providers->is_array()) return std::string();
+  for (const Json& item : providers->array()) {
+    const Json* list = item.find("models");
+    if (list == nullptr || !list->is_array()) continue;
+    for (const Json& m : list->array()) {
+      if (m.get_string("id") != model) continue;
+      return item.get_string("id");
+    }
+  }
+  return std::string();
+}
+
+Status Engine::ResolveTitleRoute(const std::string& primary_provider,
+                                 const std::string& primary_model,
+                                 TitleRoute* out) const {
+  if (out == nullptr) return Status::Error(ErrorCode::kArgumentsInvalid, "out is null");
+  (void)primary_provider;
+  (void)primary_model;
+  // ---- 主路由：与 CurrentLlm 的 provider 优先级**完全一致**（不改主模型选择）----
+  //
+  // CurrentLlm 决定 base_url/api_key/protocol 的顺序是：
+  //   运行期 selected_provider_ > models.default_provider > llm namespace 的旧式单网关；
+  // 而 config_.llm_provider 是**编译期**默认值，优先级最低。早先这里只取 config_ 或
+  // 「按 model id 在目录里找第一条」，会把运行期选中的 provider 整个忽略（疑点 3）：
+  // 同名模型挂两家 provider 时会选错那一家，甚至借到别家的凭据。
+  //
+  // 这里按同一顺序推出主 provider；模型仍取 CurrentLlm 的（含运行期 selected_model_）。
+  const LlmRuntime llm = CurrentLlm();
+  const std::string main_model = llm.model;
+  std::string main_provider;
+  {
+    const std::lock_guard<std::mutex> lock(model_mu_);
+    main_provider = selected_provider_;
+  }
+  if (main_provider.empty() && settings_ != nullptr) {
+    if (const settings::NamespaceView* models = settings_->Find("models");
+        models != nullptr) {
+      const Json* mv = models->has_user ? &models->user : &models->value;
+      main_provider = mv->get_string("default_provider");
+    }
+  }
+  if (main_provider.empty()) main_provider = config_.llm_provider;
+  // 目录反查是最后一步：**只按 model id 找第一条**，容易选错 provider，
+  // 所以只在前面都没有时兜底；且一旦命中，模型必须确实在该 provider 下（由
+  // TitleModelInCatalog 保证）。没有命中就留空 —— 此时允许回落到 llm 的旧式单网关
+  // 凭据（只有真正的 primary/legacy 主路由才有这个待遇，见下面 provider 检查）。
+  const bool main_from_catalog = main_provider.empty();
+  if (main_from_catalog) main_provider = TitleCatalogProvider(main_model);
+
+  // ---- 设置解析（上游 select/capture 的等价）----
+  auxiliary::CommonConfig common;
+  auxiliary::TaskConfig task;
+  if (settings_ != nullptr) {
+    if (const settings::NamespaceView* aux = settings_->Find("auxiliary-model");
+        aux != nullptr) {
+      const Json* node = aux->has_user ? &aux->user : &aux->value;
+      const Status st = auxiliary::ReadCommonConfig(*node, &common);
+      if (!st.ok()) return st;
+    }
+    if (const settings::NamespaceView* row =
+            settings_->Find("auxiliary-model-session-title");
+        row != nullptr) {
+      const Json* node = row->has_user ? &row->user : &row->value;
+      const Status st = auxiliary::ReadTaskConfig(*node, &task);
+      if (!st.ok()) return st;
+    }
+  }
+
+  auxiliary::ResolveEnv env;
+  env.primary = auxiliary::Route{main_provider, main_model};
+  env.has_model = [this](const std::string& provider, const std::string& model) {
+    return TitleModelInCatalog(provider, model);
+  };
+  auxiliary::Resolved resolved;
+  Status st = auxiliary::ResolveRoute(common, task, env, &resolved);
+  if (!st.ok()) return st;
+
+  // ---- 推理等级（任务显式档优先；未指定用模型支持的最低档）----
+  const std::string cap =
+      ReasoningCapForRoute(settings_.get(), resolved.route.provider, resolved.route.model);
+  std::string effort;
+  std::string warning;
+  st = auxiliary::ResolveEffort(task, cap,
+                                resolved.route.provider + "/" + resolved.route.model,
+                                &effort, &warning);
+  if (!st.ok()) return st;
+  if (!warning.empty()) std::fprintf(stderr, "[title] %s\n", warning.c_str());
+
+  // ---- provider 连接参数（base_url / api_key / protocol / 兼容开关）----
+  //
+  // 安全边界（疑点 3）：**只有**真正的 primary/legacy 主路由才允许回落到 llm namespace
+  // 的旧式单网关凭据。固定路由 / 共用候选 / automatic 选出来的 provider 必须在
+  // models.providers 里存在，否则直接报错 —— 否则「配了一个不存在的 provider」会悄悄
+  // 借主 provider 的 base_url + api_key 把请求发出去（凭据串用 + 发错网关）。
+  out->provider = resolved.route.provider;
+  out->model = resolved.route.model;
+  out->effort = effort;
+  out->protocol = "openai";
+  //
+  // 另一条硬约束：**路由里的 provider 不能是空串**。上游 primary 路由自带 provider；
+  // 本内核的 remote（legacy llm namespace）也可能压根没有 provider —— 那种情况下回落到
+  // llm 凭据是合法的，但必须确认「这条路由确实来自主模型」，不是别人借道。
+  const bool route_is_main =
+      out->provider == main_provider && out->model == main_model;
+  const bool is_primary_route = (resolved.source == "primary" || resolved.source == "automatic") &&
+                                route_is_main;
+  const Json* item = nullptr;
+  const bool provider_exists =
+      FindProviderEntry(settings_.get(), out->provider, &item) && item != nullptr;
+  if (!provider_exists) {
+    if (!is_primary_route) {
+      return Status::Error(ErrorCode::kLlmModelUnsupported,
+                           "auxiliary model " + out->provider + "/" + out->model +
+                               " needs a provider \"" + out->provider +
+                               "\" in models.providers (only the primary route may fall "
+                               "back to the llm namespace gateway)");
+    }
+  }
+  // 主路由/legacy 的兜底：llm namespace 的旧式单网关（CurrentLlm 就是用它算出来的）。
+  out->base_url = is_primary_route ? llm.base_url : std::string();
+  out->api_key = is_primary_route ? llm.api_key : std::string();
+  out->thinking_format = is_primary_route ? llm.thinking_format : std::string();
+  if (provider_exists) {
+    const std::string base_url = item->get_string("base_url");
+    if (!base_url.empty()) out->base_url = base_url;
+    const std::string key = item->get_string("api_key");
+    if (!key.empty()) out->api_key = key;
+    const std::string proto = item->get_string("protocol");
+    if (!proto.empty()) out->protocol = proto;
+    const std::string fmt = item->get_string("thinking_format");
+    if (!fmt.empty()) out->thinking_format = fmt;
+  }
+  if (out->base_url.empty()) {
+    return Status::Error(ErrorCode::kLlmModelUnsupported,
+                         "no base URL for auxiliary model " + out->provider + "/" +
+                             out->model + " (provider has no base_url and the llm "
+                             "namespace gateway is not a fallback here)");
+  }
+  out->context_window = ContextWindowForModel(settings_.get(), out->model);
+  return Status();
+}
+
+void Engine::MaybeGenerateSessionTitle(SessionRuntime* session) {
+  if (session == nullptr) return;
+  // ---- 触发面判定（全部在 mu_ 内读会话状态）----
+  std::string first_text;
+  std::int64_t first_seq = 0;
+  std::uint64_t generation = 0;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    const SessionHeader& header = session->folder.header();
+    // 只对全新会话：非 subagent / side，且没有父会话（fork 会带 parentSession）。
+    if (header.origin == "subagent" || header.origin == "side") return;
+    if (!header.parent_session.empty()) return;
+    // 事件体不在 EventFolder 里（它只折标题/光标/运行态），从日志回读。
+    std::vector<Json> log;
+    if (store_ != nullptr) (void)store_->ReadAll(session->session_id, &log);
+    // 恰有一条合格的人类消息：source.kind=='user' 且规范化后非空。
+    std::size_t eligible = 0;
+    for (const Json& event : log) {
+      if (event.get_string("type") != "user/message") continue;
+      const Json* data = event.find("data");
+      if (data == nullptr || !data->is_object()) continue;
+      const Json* message = data->find("message");
+      const Json& body = (message != nullptr && message->is_object()) ? *message : *data;
+      const Json* source = body.find("source");
+      if (source == nullptr || !source->is_object()) continue;
+      if (source->get_string("kind") != "user") continue;
+      std::string text;
+      if (const Json* content = body.find("content"); content != nullptr) {
+        if (content->is_string()) {
+          text = content->as_string();
+        } else if (content->is_array()) {
+          for (const Json& block : content->array()) {
+            if (block.get_string("type") != "text") continue;
+            if (!text.empty()) text += "\n";
+            text += block.get_string("text");
+          }
+        }
+      }
+      // 规范化后为空（纯控制字符/纯空白）不算合格消息（上游同口径）。
+      if (dsh::NormalizeSessionTitle(text, 4096).empty()) continue;
+      ++eligible;
+      if (eligible == 1) {
+        first_text = text;
+        first_seq = event.get_int64("seq", 0);
+      }
+    }
+    if (eligible != 1) return;
+  }
+
+  const std::string session_id = session->session_id;
+  const std::string message_text = first_text;
+  const std::int64_t message_seq = first_seq;
+  // ---- 世代号分配：**在 mu_ 之外**，只由 title_mu_ 保护 ----
+  // BUG-2 的教训：同一个 std::map 绝不能被两把锁分别保护。早先这里在 mu_ 内写
+  // title_generation_，而清理/查询/写回比对全用 title_mu_ —— 同一 map 两个锁，
+  // 是真实的数据竞争。现在 mu_ 只负责读会话状态，本 map 的所有读写都只走 title_mu_。
+  {
+    const std::lock_guard<std::mutex> title_lock(title_mu_);
+    auto& slot = title_generation_[session_id];
+    slot += 1;
+    generation = slot;
+  }
+  // in-flight 计数：detached 线程捕获 this，Engine 析构前必须等它退出（疑点 4）。
+  // 计数与条件变量各自独立，**不与 mu_ / title_mu_ 成环**：只在这两把锁之外加减。
+  {
+    const std::lock_guard<std::mutex> lock(title_threads_mu_);
+    title_threads_running_ += 1;
+  }
+  std::thread([this, session_id, message_text, message_seq, generation]() {
+    // 线程退出时统一：清世代号 + 减 in-flight（所有 early return 都经过这里）。
+    struct ThreadGuard {
+      Engine* engine;
+      std::string session;
+      std::uint64_t generation_value;
+      ~ThreadGuard() {
+        {
+          const std::lock_guard<std::mutex> title_lock(engine->title_mu_);
+          auto it = engine->title_generation_.find(session);
+          if (it != engine->title_generation_.end() && it->second == generation_value) {
+            it->second = 0;
+          }
+        }
+        {
+          const std::lock_guard<std::mutex> lock(engine->title_threads_mu_);
+          engine->title_threads_running_ -= 1;
+        }
+        engine->title_threads_cv_.notify_all();
+      }
+    } guard{this, session_id, generation};
+
+    // ---- 1. 解析路由（失败 = 保留 fallback，只警告）----
+    TitleRoute route;
+    Status st = ResolveTitleRoute(std::string(), std::string(), &route);
+    if (!st.ok()) {
+      std::fprintf(stderr, "[title] %s: %s (%s)\n", session_id.c_str(),
+                   st.message().c_str(), ErrorCodeName(st.code()));
+      return;
+    }
+    // ---- 2. 请求：system 提示词 + 帧成 JSON 的单条用户消息 ----
+    const std::vector<std::pair<std::int64_t, std::string>> messages{
+        {message_seq, message_text}};
+    const std::string frame = auxiliary::FrameTitleMessages(messages);
+    if (frame.size() > auxiliary::kTitleMaxInputBytes) {
+      std::fprintf(stderr, "[title] %s: input is %zu bytes, exceeding maxInputBytes %zu\n",
+                   session_id.c_str(), frame.size(),
+                   static_cast<std::size_t>(auxiliary::kTitleMaxInputBytes));
+      return;
+    }
+    // ---- 0.4：预派发日志事件 session/title-llm-request ----
+    //
+    // 上游 session-title-llm/src/index.ts:247 在 **prepareCall 之后、call.stream() 之前**
+    // append 这条纯日志事件（不打开轮次、不是 surface）。本内核没有 prepareCall，等价落点是
+    // 此刻：路由（provider/model）与执行控制（maxTokens 解析出的 effort）都已定、输入字节
+    // 上限已通过、**还没发请求**。
+    //
+    // 顺序纪律：失败/取消时**已落就保留**（上游同样不回删）；还没走到这里（路由解析失败、
+    // 输入超限）就一条都不落 —— 那些是「请求根本没成形」。
+    // 与 fallback/title 的关系：本事件落在 fallback 之后、最终 session/title 之前，
+    // 三者都是独立的 append，不动既有顺序。
+    {
+      std::vector<std::int64_t> message_seqs{message_seq};
+      const Json request_data = auxiliary::TitleLlmRequestData(
+          auxiliary::kTitleProviderId, message_seqs, route.provider, route.model,
+          auxiliary::TitleSystemPrompt(auxiliary::kTitleTargetWords,
+                                       auxiliary::kTitleTargetCjkCharacters),
+          frame, auxiliary::kTitleMaxOutputTokens, route.effort);
+      SessionEvent title_request_event;
+      title_request_event.type = "session/title-llm-request";
+      title_request_event.time = NowMs();
+      title_request_event.data = request_data;
+      std::lock_guard<std::mutex> lock(mu_);
+      SessionRuntime* target = FindSession(session_id);
+      if (target != nullptr) {
+        // seq 走 AppendEvent 的统一路径（它按折叠器游标分配并落盘/广播）。
+        title_request_event.seq = target->folder.cursor() + 1;
+        AppendEvent(target, std::move(title_request_event));
+      }
+    }
+
+    LlmRequest request;
+    request.base_url = route.base_url;
+    request.api_key = route.api_key;
+    request.model = route.model;
+    request.stream = true;
+    request.max_tokens = static_cast<int>(auxiliary::kTitleMaxOutputTokens);
+    request.reasoning_effort = route.effort;
+    request.thinking_format = route.thinking_format;
+    // ---- 超时（上游 SESSION_TITLE_TIMEOUT = 60000ms，端到端 deadline）----
+    //
+    // 本内核的 LlmRequest 只有**空闲**超时（idle_timeout_ms：相邻两次收到数据的
+    // 最大间隔），没有端到端 deadline 设施（那是 llm 层的东西，属跨模块改动）。
+    // 为了尽量贴近上游的两条线同时用：
+    //   * idle_timeout_ms = 60000 —— 上游的 60s，作为「连不上/不再出数据」的兜底；
+    //   * on_delta 里自己记开始时间，**累计耗时超过 60s 就返回错误中止流**（回调返回
+    //     非 ok 会中止 stream），这就是端到端上限的等价物。
+    // 因此**最坏约 120s**（60s 内有数据但一直不结束 = 到 60s 被累计超时掐断；完全没
+    // 数据 = 60s idle 触发），**不是严格的 socket 级 deadline**。这一点写进注释是为了
+    // 不让后来人以为它是硬 deadline。
+    request.idle_timeout_ms = static_cast<int>(auxiliary::kTitleTimeoutMs);
+    {
+      LlmMessage system;
+      system.role = "system";
+      system.content = auxiliary::TitleSystemPrompt(auxiliary::kTitleTargetWords,
+                                                    auxiliary::kTitleTargetCjkCharacters);
+      request.messages.push_back(std::move(system));
+    }
+    {
+      LlmMessage user;
+      user.role = "user";
+      user.content = frame;
+      request.messages.push_back(std::move(user));
+    }
+    // ---- 3. 真实请求（超时由 idle_timeout 承担；原版是端到端 deadline）----
+    std::string text;
+    bool saw_tool_call = false;
+    LlmFinishReason finish = LlmFinishReason::kUnknown;
+    // 端到端上限的等价物：开始时间 + 每次增量比对（见上面 request.idle_timeout_ms 的说明）。
+    const auto started_at = std::chrono::steady_clock::now();
+    const auto on_delta = [&](const LlmDelta& delta) -> Status {
+      const auto elapsed = std::chrono::steady_clock::now() - started_at;
+      if (elapsed > std::chrono::milliseconds(auxiliary::kTitleTimeoutMs)) {
+        // 回调返回非 ok -> Stream 立即中止并把这个 Status 原样返回（llm/openai.h:474）。
+        return Status::Error(ErrorCode::kLlmTimeout,
+                             "session-title-llm: title request exceeded " +
+                                 std::to_string(auxiliary::kTitleTimeoutMs) + " ms");
+      }
+      if (!delta.tool_calls.empty()) saw_tool_call = true;
+      if (!delta.is_reasoning) text += delta.text;
+      if (delta.finish_reason != LlmFinishReason::kUnknown) finish = delta.finish_reason;
+      return Status();
+    };
+    OpenAiClient openai;
+    AnthropicClient anthropic;
+    Status streamed;
+    switch (ParseLlmProtocol(route.protocol)) {
+      case LlmProtocol::kAnthropicMessages:
+        streamed = anthropic.Stream(request, on_delta, nullptr);
+        break;
+      case LlmProtocol::kOpenAiResponses:
+        streamed = openai.StreamResponses(request, on_delta, nullptr);
+        break;
+      case LlmProtocol::kOpenAiChat:
+      default:
+        streamed = openai.Stream(request, on_delta, nullptr);
+        break;
+    }
+    // ---- 4. 输出解析：工具调用 / max-tokens / 空文本一律失败 ----
+    std::string title;
+    if (streamed.ok()) {
+      auxiliary::TitleFinish kind = auxiliary::TitleFinish::kUnknown;
+      const std::string finish_name = LlmFinishReasonName(finish);
+      if (finish_name == "stop") {
+        kind = auxiliary::TitleFinish::kStop;
+      } else if (finish_name == "tool-calls") {
+        kind = auxiliary::TitleFinish::kToolCalls;
+      } else if (finish_name == "max-tokens") {
+        kind = auxiliary::TitleFinish::kMaxTokens;
+      }
+      st = auxiliary::TitleFromResponse(text, saw_tool_call, kind,
+                                        auxiliary::kTitleMaxBytes, &title);
+    } else {
+      st = streamed;
+    }
+    if (!st.ok()) {
+      std::fprintf(stderr, "[title] %s: %s (%s)\n", session_id.c_str(),
+                   st.message().c_str(), ErrorCodeName(st.code()));
+      return;
+    }
+    // ---- 5. 世代号比对：较新的请求已经派发就不再写 ----
+    {
+      std::lock_guard<std::mutex> title_lock(title_mu_);
+      auto it = title_generation_.find(session_id);
+      if (it == title_generation_.end() || it->second != generation) return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      SessionRuntime* target = FindSession(session_id);
+      if (target == nullptr) return;  // 世代号清零由 ThreadGuard 统一做
+      // 用户已手动命名：不覆盖显式用户标题（上游用户改名会 pin 住标题）。
+      std::vector<Json> log;
+      if (store_ != nullptr) (void)store_->ReadAll(session_id, &log);
+      for (const Json& event : log) {
+        if (event.get_string("type") != "session/title") continue;
+        const Json* data = event.find("data");
+        if (data == nullptr) continue;
+        const Json* source = data->find("source");
+        if (source == nullptr || !source->is_object()) continue;
+        // 已有会话标题就是**最后一次**写入的那个：
+        //   * source.kind=='user'   —— 用户/客户端手动命名，绝不覆盖（上游用户改名会 pin）；
+        //   * source.kind=='provider' —— 已经由标题模型生成过，再发一次就是重复请求，跳过。
+        const std::string kind = source->get_string("kind");
+        if (kind == "user" || kind == "provider") return;
+      }
+      SessionEvent event;
+      event.type = "session/title";
+      event.seq = target->folder.cursor() + 1;
+      event.time = NowMs();
+      JsonArray seqs;
+      seqs.push_back(Json(static_cast<double>(message_seq)));
+      JsonObject source;
+      source.emplace_back("kind", Json(std::string("provider")));
+      source.emplace_back("provider", Json(std::string(auxiliary::kTitleProviderId)));
+      source.emplace_back("model", Json(route.model));
+      JsonObject data;
+      data.emplace_back("title", Json(title));
+      data.emplace_back("messageSeqs", Json(std::move(seqs)));
+      data.emplace_back("source", Json(std::move(source)));
+      event.data = Json(std::move(data));
+      AppendEvent(target, std::move(event));
+    }
+  }).detach();
+}
+// ------------------------------------------ 0.4 image_search 的两种内核侧图片输入
+
+Status Engine::LatestUserImageBase64(const std::string& session_id, std::string* base64_out,
+                                     std::string* error) {
+  auto fail = [error](const std::string& message) {
+    if (error != nullptr) *error = message;
+    return Status::Error(ErrorCode::kIo, message);
+  };
+  if (base64_out == nullptr) return fail("base64_out is null");
+  if (store_ == nullptr) return fail("session store is not available");
+  std::vector<Json> log;
+  if (!store_->ReadAll(session_id, &log).ok()) {
+    return fail("cannot read the session log for the latest image");
+  }
+  // 从最后往前找**最近一条** source.kind=='user' 的 user/message，取它的最后一张 image 块。
+  for (auto it = log.rbegin(); it != log.rend(); ++it) {
+    if (it->get_string("type") != "user/message") continue;
+    const Json* data = it->find("data");
+    if (data == nullptr || !data->is_object()) continue;
+    const Json* message = data->find("message");
+    const Json& body = (message != nullptr && message->is_object()) ? *message : *data;
+    const Json* source = body.find("source");
+    if (source == nullptr || !source->is_object() ||
+        source->get_string("kind") != "user") {
+      continue;
+    }
+    // 块数组：优先顶层的 blocks（原始块），否则 content 数组。
+    const Json* blocks = body.find("blocks");
+    if (blocks == nullptr || !blocks->is_array()) blocks = body.find("content");
+    if (blocks == nullptr || !blocks->is_array()) continue;
+    for (auto bit = blocks->array().rbegin(); bit != blocks->array().rend(); ++bit) {
+      if (bit->get_string("type") != "image") continue;
+      const Json* ref_json = bit->find("attachment");
+      if (ref_json == nullptr || !ref_json->is_object()) continue;
+      attachment::ImageAttachmentRef ref;
+      std::string reason;
+      if (!attachment::ImageRefFromJson(*ref_json, &ref, &reason)) {
+        return fail("the latest image reference is invalid: " + reason);
+      }
+      attachment::LocalAttachmentStore image_store(config_.home_dir);
+      std::string bytes;
+      if (!image_store.ReadImage(ref, &bytes, &reason).ok()) {
+        return fail("cannot read the latest attached image: " + reason);
+      }
+      if (bytes.empty()) return fail("the latest attached image is empty");
+      if (static_cast<std::int64_t>(bytes.size()) >
+          dsh::tools::kImageSearchMaxBase64Bytes) {
+        return fail("the latest attached image exceeds 32 MiB");
+      }
+      *base64_out = Base64Encode(Bytes(bytes));
+      if (error != nullptr) error->clear();
+      return Status();
+    }
+    // 最近那条用户消息里没有图片：不再往前找（「最近一条」语义）。
+    return fail("the latest user message has no attached image; attach one or pass "
+                "image.url / image.base64 / image.path");
+  }
+  return fail("the session has no user message with an attached image");
+}
+
+Status Engine::ReadLocalImageBase64(const std::string& path, std::string* base64_out,
+                                    std::string* error) {
+  auto fail = [error](const std::string& message) {
+    if (error != nullptr) *error = message;
+    return Status::Error(ErrorCode::kIo, message);
+  };
+  if (base64_out == nullptr) return fail("base64_out is null");
+  if (path.empty()) return fail("image.path must not be empty");
+  // 只接受绝对路径（相对路径会被内核按进程 cwd 解析，模型看到的与用户想的不同）。
+  const bool absolute = path.size() > 1 && (path[0] == '/' || path[0] == '\\' ||
+                                             (path.size() > 2 && path[1] == ':'));
+  if (!absolute) return fail("image.path must be an absolute path: " + path);
+  std::error_code ec;
+  const auto size = std::filesystem::file_size(path, ec);
+  if (ec) return fail("cannot stat image.path file: " + path);
+  if (static_cast<std::int64_t>(size) > dsh::tools::kImageSearchMaxBase64Bytes) {
+    return fail("image.path file exceeds 32 MiB: " + path);
+  }
+  std::ifstream input(path, std::ios::binary);
+  if (!input) return fail("cannot open image.path file: " + path);
+  std::string bytes(static_cast<std::size_t>(size), '\0');
+  input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  if (!input && !input.eof()) return fail("cannot read image.path file: " + path);
+  bytes.resize(static_cast<std::size_t>(input.gcount()));
+  if (bytes.empty()) return fail("image.path file is empty: " + path);
+  if (static_cast<std::int64_t>(bytes.size()) > dsh::tools::kImageSearchMaxBase64Bytes) {
+    return fail("image.path file exceeds 32 MiB: " + path);
+  }
+  *base64_out = Base64Encode(Bytes(bytes));
+  if (error != nullptr) error->clear();
+  return Status();
+}
+bool Engine::TitleRequestInFlight(const std::string& session_id) {
+  const std::lock_guard<std::mutex> lock(title_mu_);
+  auto it = title_generation_.find(session_id);
+  return it != title_generation_.end() && it->second != 0;
+}
 // --------------------------------------------------------------- 插件工具
 //
 // 桌面 DSH 的工具表由 @deepseek-ai/dsh-tools 的 ToolsService 统一汇总；手机内核
@@ -5502,6 +6250,38 @@ void Engine::NotifyHistoryChanged() {
 }
 
 
+std::string Engine::InheritedEnvironmentId(SessionRuntime* session) {
+  // 只对子代理生效（原版按会话头 origin 判定）；其它来源一律不继承。
+  if (session == nullptr) return std::string();
+  // 本会话头（origin / parentSession）在日志首行，这里现读一次。
+  dsh::SessionHeader own;
+  bool has_own = false;
+  if (store_ == nullptr || !store_->ReadHeader(session->session_id, &own, &has_own).ok() || !has_own) {
+    return std::string();
+  }
+  std::string parent = own.parent_session;
+  if (own.origin != "subagent" || parent.empty()) return std::string();
+  // 逐级向上最多 16 层，防止环形父子链把这里转成死循环。
+  for (int depth = 0; depth < 16 && !parent.empty(); ++depth) {
+    std::vector<Json> events;
+    if (store_ == nullptr || !store_->ReadAll(parent, &events).ok()) return std::string();
+    // 取**最后一条** environment/change（原版继承创建者当时的环境）。
+    std::string inherited;
+    for (const Json& event : events) {
+      if (event.get_string("type") != "environment/change") continue;
+      const Json* data = event.find("data");
+      if (data != nullptr) inherited = data->get_string("id");
+    }
+    if (!inherited.empty()) return inherited;
+    // 创建者自己没有记录：继续往上一级找它的创建者（读父会话头拿它自己的 parentSession）。
+    dsh::SessionHeader parent_header;
+    bool has_header = false;
+    if (!store_->ReadHeader(parent, &parent_header, &has_header).ok() || !has_header) break;
+    parent = parent_header.parent_session;
+  }
+  return std::string();
+}
+
 bool Engine::AutoCompactAtStepBoundary(SessionRuntime* session) {
   if (session == nullptr) return false;
   // ---- 1. 开关：auto_compaction=false 一律不触发（原版 index.ts:169）----
@@ -5524,6 +6304,12 @@ bool Engine::AutoCompactAtStepBoundary(SessionRuntime* session) {
   if (reserved_completion <= 0) reserved_completion = 8192;
   std::int64_t context_window = ContextWindowForModel(settings_.get(), llm.model);
   if (context_window <= 0) context_window = 128000;
+
+  // ---- 0.4 失败暂停：连续失败到阈值后不再发起压力摘要；换路由/成功即恢复（原版）。----
+  {
+    std::lock_guard<std::mutex> lock(compaction_pause_mu_);
+    if (compaction_pause_gate_.IsPaused(llm.model)) return false;
+  }
 
   // ---- 3. 测量 + 判定（原版 index.ts:369-374）----
   const std::string session_id = session->session_id;
@@ -5594,10 +6380,16 @@ bool Engine::AutoCompactAtStepBoundary(SessionRuntime* session) {
     decision = post_prune;
   }
 
-  // ---- 4. 选区间：**用 spec.retain_tokens**（原版 :386），不是手动路径的 0 ----
+  // ---- 4. 选区间（原版 selectCompactableRange，0.4 两态）----
+  //
+  // 引用态（retainTail=false，0.4 缺省）：整段已应答历史都进区间，保留下来的只有**未读步骤**，
+  // 因此 retain_tokens 传 0；保留态（retainTail=true）才按 spec.retain_tokens 留尾部。
+  // 自动路径恒 keep_unread=true：未应答的输入与发起它的 assistant 留在检查点之后。
+  const std::int64_t retain_for_selection =
+      decision.spec.retain_tail ? decision.spec.retain_tokens : 0;
   std::optional<dsh::SurfaceSelection> selection;
-  if (!dsh::SelectCompactableRange(events, surface.nodes, measurement,
-                                   decision.spec.retain_tokens, &selection).ok()) {
+  if (!dsh::SelectCompactableRange(events, surface.nodes, measurement, retain_for_selection,
+                                   &selection, /*keep_unread=*/true).ok()) {
     return false;  // 计价/表面不一致等硬错误：跳过本 step
   }
   // **必须判 optional 本身**：函数成功只代表「调用没有硬错误」，无可压区间时
@@ -5665,8 +6457,9 @@ Status Engine::BuildCompactionDeps(SessionRuntime* session, const dsh::CompactSp
     return Status::Error(ErrorCode::kArgumentsInvalid, "BuildCompactionDeps: null argument");
   }
   Engine* e = this;
-  (void)spec;
   dsh::CompactionDeps* deps = out;
+  // 0.4：把解析后的策略下发给事务层（引用块预算、摘要尺寸、失败暂停阈值都从这里取）。
+  deps->spec = spec;
   const LlmRuntime llm = CurrentLlm();
   deps->read_events = [e, session](std::vector<Json>* out) {
     return e->store_->ReadAll(session->session_id, out);
@@ -5693,16 +6486,58 @@ Status Engine::BuildCompactionDeps(SessionRuntime* session, const dsh::CompactSp
   // 摘要调用：复用对话的路由与工具声明（原版 summarizer.ts:120-181）。
   // 关键点：消息 = 上次请求的真前缀 + 末尾一条指令（指令让这次调用命中 KV cache）；
   // 只收 text 块；出现工具调用或空文本即失败（原版 :169/:214-221）。
-  deps->summarize = [llm, llm_provider, summary_max](
+  const bool spec_set = spec.min_summary_tokens > 0;
+  const std::int64_t min_summary_tokens = spec.min_summary_tokens;
+  deps->summarize = [this, llm, llm_provider, summary_max, spec_set, min_summary_tokens](
                        const JsonArray& messages, const Json* tools, std::int64_t max_tokens,
                        dsh::SummaryRecord* out) -> Status {
     if (out == nullptr) return Status::Error(ErrorCode::kArgumentsInvalid, "out is null");
+    // ---- 0.4 summary-output-room：输出上限 min(maxTokens, room - margin)，低于
+    // minSummaryTokens 就**不发请求**（SummaryTooLargeError 的等价失败面）。----
+    // 公式：room = W - input；margin = min(32768, room/4)；上限 = min(maxTokens, room - margin)。
+    if (spec_set) {
+      const std::int64_t configured = max_tokens > 0 ? max_tokens : summary_max;
+      // 与主请求同口径：设置层 models[].context_window，读不到回退 128000。
+      std::int64_t window = ContextWindowForModel(settings_.get(), llm.model);
+      if (window <= 0) window = 128000;
+      if (window > 0) {
+        double input_tokens = 0;
+        for (const Json& message : messages) input_tokens += dsh::EstimateMessageTokens(message);
+        const std::int64_t input = static_cast<std::int64_t>(input_tokens);
+        const std::int64_t room = window - input;
+        const std::int64_t margin = std::min<std::int64_t>(32768, room / 4);
+        const std::int64_t fitted = std::min<std::int64_t>(configured, room - margin);
+        if (fitted < min_summary_tokens) {
+          return Status::Error(ErrorCode::kArgumentsInvalid,
+                               "summarization input of about " + std::to_string(input) +
+                                   " tokens leaves fewer than " + std::to_string(min_summary_tokens) +
+                                   " output tokens in the " + std::to_string(window) +
+                                   "-token context window of " + llm_provider + "/" + llm.model);
+        }
+        // 记录实际发送的上限（compaction/summary.maxTokens 用 fitted 值）。
+        max_tokens = fitted;
+      }
+    }
     LlmRequest request;
     request.base_url = llm.base_url;
     request.api_key = llm.api_key;
     request.model = llm.model;
     request.stream = true;
     request.max_tokens = static_cast<int>(max_tokens > 0 ? max_tokens : summary_max);
+    // ---- P5：摘要沿用「最新路由请求」的 reasoningEffort（上游 ebd9fad9f4）----
+    // 摘要复用对话前缀以命中 provider 暖缓存，所以当摘要目标与最新路由请求**同 route**
+    // 时，参数也要与缓存里那次请求一致：带上它当时实际下发的 reasoningEffort。
+    // 条件与判定的唯一实现在 dsh::SummaryReasoningEffort（compaction 纯函数层，有单测）。
+    // 本内核的「最新路由请求」= CurrentLlm()：它正是 call_model 落 request/header 时用的
+    // 同一份设置快照（含 ui-chat.reasoning_effort 与能力上限裁剪）。
+    {
+      const std::string target_provider =
+          llm_provider.empty() ? TitleCatalogProvider(llm.model) : llm_provider;
+      const std::string summary_effort = dsh::SummaryReasoningEffort(
+          target_provider, llm.model, llm.reasoning_effort, target_provider, llm.model,
+          llm.reasoning_cap);
+      if (!summary_effort.empty()) request.reasoning_effort = summary_effort;
+    }
     auto convert = [](const Json& message) {
       LlmMessage lm;
       lm.role = message.get_string("role");
@@ -5841,6 +6676,26 @@ Status Engine::BuildCompactionDeps(SessionRuntime* session, const dsh::CompactSp
   deps->flush = []() { return Status(); };
   deps->reserved_completion_tokens = reserved;
   deps->summary_max_tokens = summary_max;
+  // ---- 0.4：摘要模型的窗口 / 失败暂停（maxPressureFailures）----
+  deps->summary_context_window = [this, llm]() {
+    std::int64_t window = ContextWindowForModel(settings_.get(), llm.model);
+    return window > 0 ? window : 128000;
+  };
+  // 暂停表：连续失败达阈值后置位；成功或路由变化即清零（原版 noteFailure/noteSuccess）。
+  // 策略本身在 dsh::CompactionPauseGate（可单测）；这里只做「加锁 + 传路由」。
+  deps->note_failure = [e, spec, llm]() {
+    std::lock_guard<std::mutex> lock(e->compaction_pause_mu_);
+    e->compaction_pause_gate_.NoteFailure(llm.model);
+  };
+  deps->note_success = [e]() {
+    std::lock_guard<std::mutex> lock(e->compaction_pause_mu_);
+    e->compaction_pause_gate_.NoteSuccess();
+  };
+  deps->is_paused = [e, llm]() {
+    std::lock_guard<std::mutex> lock(e->compaction_pause_mu_);
+    return e->compaction_pause_gate_.IsPaused(llm.model);
+  };
+  deps->route_key = [llm]() { return llm.model; };
   return Status();
 }
 
@@ -6061,6 +6916,9 @@ Status Engine::SessionCompact(const Json& args, Json* value, void* user) {
 }
 
 void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
+  // 0.4 rc.1 inbox driver：进门取走并清零标志（递归的 goal/答复/通知轮次不是
+  // inbox driver —— 它们各自用 t_pending_user_message 交接本体）。
+  t_inbox_driver = false;
   // 进门先取走本线程待提交的 user/message 本体（目标续跑会预先放好，
   // 人类提问路径为空则由 text 现拼）。**必须无条件取走**：下面有若干提前
   // return（会话空/引擎已停），残留会让下一条消息被旧内容顶掉。
@@ -6073,19 +6931,87 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
   session->cancel_requested.store(false);
 
   const std::string session_id = session->session_id;
-  AssistantStream stream;
+  // ---- 0.4 attempt 级重放状态（原版 AssistantStreamAttempt 的装配侧等价物）----
+  //
+  // 上游每个模型 attempt 新建一个 AssistantStreamAttempt：独立 attemptId、独立的
+  // revision/index 计数、start 帧，以及 settle/abandon 结算出来的 end 帧
+  // （packages/core/agent-loop/src/assistant-stream.ts:32-121）。
+  //
+  // 本内核把这套状态放在 RunPrompt 作用域里（跨 step、跨 attempt 复用同一批变量），
+  // 由 **AgentLoop 通过 cb.attempt_frames 驱动**：loop 决定「何时开新 attempt、
+  // 何时结算」，engine 只管「id 怎么分、帧怎么发」。
+  //
+  // 为什么不再「整轮一个 attemptId + 一条稠密流」：重试时新分片会接在旧 attempt
+  // 的客户端行里（用户看到「半截回答 + 重来一遍」），而且旧半截内容没有任何
+  // durable 归属 —— 既没有 assistant/message，也没有 assistant/attempt。
+  AssistantStream stream;  // 当前 attempt 的累积流（每次开新 attempt 时 Reset）
   std::int64_t revision = 0;
-  std::string attempt_id = RandomUuidV4();
-
-  // 流开始：先发 start 帧，客户端据此新建一行。
-  {
+  std::int64_t chunk_index = 0;  // 当前 attempt 内的 chunk 序号（end 帧带它的当时值）
+  std::string attempt_id;
+  bool attempt_started = false;  // 当前 attempt 的 start 已发、end 未发
+  // 打开新 attempt：分配 id、重置 revision/index、发 start 帧。
+  auto open_attempt_frames = [&](const std::string& id, int turn, int step_number) {
+    attempt_id = id;
+    revision = 0;
+    chunk_index = 0;
+    stream.Reset();
     Json start(JsonObject{});
     start["type"] = Json(std::string("start"));
     start["attemptId"] = Json(attempt_id);
     start["revision"] = Json(revision);
+    start["turn"] = Json(static_cast<std::int64_t>(turn));
+    start["step"] = Json(static_cast<std::int64_t>(step_number));
     std::lock_guard<std::mutex> lock(mu_);
     BroadcastChunk(session, start);
-  }
+    attempt_started = true;
+  };
+  // loop 交回的分片 -> 本 attempt 的 chunk 帧（与 call_model 内部那条通路同形）。
+  auto send_attempt_chunk = [&](const std::string& id, const Json& chunk) {
+    if (id.empty() || id != attempt_id || !attempt_started) return;
+    Json frame(JsonObject{});
+    frame["type"] = Json(std::string("chunk"));
+    frame["attemptId"] = Json(id);
+    frame["revision"] = Json(++revision);
+    frame["index"] = Json(chunk_index++);
+    frame["time"] = Json(NowMs());
+    frame["chunk"] = chunk;
+    std::lock_guard<std::mutex> lock(mu_);
+    BroadcastChunk(session, frame);
+  };
+  // 结算：先 append（seq 由 loop 的 EmitEvent 落盘时确定）再发 end —— 顺序照
+  // 上游 settle()：`seq = append(); emit(end{outcome:{kind:'committed', eventType, seq}})`。
+  auto settle_attempt_frames = [&](const std::string& id, const std::string& event_type,
+                                   std::int64_t seq) {
+    if (id.empty() || id != attempt_id || !attempt_started) return;
+    Json end(JsonObject{});
+    end["type"] = Json(std::string("end"));
+    end["attemptId"] = Json(id);
+    end["revision"] = Json(++revision);
+    end["index"] = Json(chunk_index);
+    JsonObject outcome;
+    outcome.emplace_back("kind", Json(std::string("committed")));
+    outcome.emplace_back("eventType", Json(event_type));
+    outcome.emplace_back("seq", Json(static_cast<std::int64_t>(seq)));
+    end["outcome"] = Json(std::move(outcome));
+    std::lock_guard<std::mutex> lock(mu_);
+    BroadcastChunk(session, end);
+    attempt_started = false;
+  };
+  // 无法提交 durable 结算时才用（上游 abandon）。
+  auto abandon_attempt_frames = [&](const std::string& id) {
+    if (id.empty() || id != attempt_id || !attempt_started) return;
+    Json end(JsonObject{});
+    end["type"] = Json(std::string("end"));
+    end["attemptId"] = Json(id);
+    end["revision"] = Json(++revision);
+    end["index"] = Json(chunk_index);
+    JsonObject outcome;
+    outcome.emplace_back("kind", Json(std::string("abandoned")));
+    end["outcome"] = Json(std::move(outcome));
+    std::lock_guard<std::mutex> lock(mu_);
+    BroadcastChunk(session, end);
+    attempt_started = false;
+  };
 
   // ---- request/header 的落盘基线（原版 requestHeaderLogged 的等价物）----
   //
@@ -6125,6 +7051,16 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
   };
 
   LoopCallbacks cb;
+
+  // 0.4 rc.1 inbox：每个 step 开头由 loop 回调领取队列消息（原版 agent.ts:291-317
+  // 的 preStep → inbox.claim）。claim 落盘 agent/inbox/spliced（无 outcome，removed
+  // 进 claim.pending），随后 loop 的 step/start 把 claim.pending 结清。
+  cb.claim_inbox = [this, session](int, int, bool turn_start) -> std::vector<Json> {
+    return InboxClaim(session->session_id, turn_start);
+  };
+  cb.inbox_has_next_step = [this, session]() -> bool {
+    return InboxHasNextStep(session->session_id);
+  };
 
   // ---- 调模型：把 OpenAiClient 的 delta 转成 assistant-stream chunk ----
   cb.call_model = [&](const Json& request, std::function<Status(const Json&)> on_chunk) {
@@ -6330,6 +7266,9 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
       std::lock_guard<std::mutex> plugin_lock(plugin_mu_);
       has_llm_middleware = plugin_host_ != nullptr && plugin_host_->HasLlmStreamHandlers();
     }
+    // 0.4：本次尝试的终止原因与被调低的输出上限（收口时写进 finish 帧）。
+    std::string finish_kind;
+    std::int64_t lowered_cap = 0;
     std::string llm_stream_handle;
     if (has_llm_middleware) {
       const Json* wire = request.find("messages");
@@ -6557,18 +7496,23 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
     // revision != _revision + 1 判稠密，跳一格就丢弃整个 attempt。
     // start 帧用的是 0 且没有自增（见函数开头），所以这里从 ++revision（=1）起。
     //
-    // index 也必须从 0 起稠密（client.dart:1156 判 index != _attemptIndex），
-    // 而且**跨 step 连续**：start 帧一个 attempt 只发一次，_attemptIndex 不会在
-    // 两个 step 之间归零，用「每次调模型都从 0 数」的局部计数器会让第二个 step
-    // 的所有帧被判成乱序、整段丢弃。这条流上除 start 帧以外只有 chunk 帧，
-    // 所以 index 恰好等于 revision-1：既稠密、又天然跨 step 接续。
+    // index 也必须从 0 起稠密（client.dart:1156 判 index != _attemptIndex）。
+    // 0.4 起**每个 attempt 各自从 0 起**：start 帧在 open_attempt_frames 里把
+    // revision/index 一起归零，所以同一 attempt 内（可能跨多个 step 的成功调用）
+    // 仍然是一条连续的稠密流，而重试出来的新 attempt 是另一行、另一套计数。
     auto send_chunk = [&](Json chunk) -> Status {
+      // 0.4：每个 attempt 独立 revision/index（都在单个 attempt 内稠密）。
+      // attempt 由 loop 经 attempt_frames.start 开启；万一没开（未接线的老路径），
+      // 这里兜底开一个 —— 保证「每个 attempt 必有 start 帧」。
+      if (!attempt_started || attempt_id.empty()) {
+        open_attempt_frames(RandomUuidV4(), 0, 0);
+      }
       Json frame(JsonObject{});
       frame["type"] = Json(std::string("chunk"));
       frame["attemptId"] = Json(attempt_id);
       frame["revision"] = Json(++revision);
-      frame["index"] = Json(revision - 1);
-      frame["chunk"] = std::move(chunk);
+      frame["index"] = Json(chunk_index++);
+      frame["chunk"] = chunk;
       {
         // BroadcastChunk 要遍历 followers（WS 线程会增删），照 start 帧的写法加锁。
         std::lock_guard<std::mutex> lock(mu_);
@@ -6576,7 +7520,7 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
       }
       // 同一份 chunk 也交给 AgentLoop：它按 chunk 累积正文与工具调用，
       // 回调返回错误即中止本次模型调用。
-      return on_chunk(frame["chunk"]);
+      return on_chunk(chunk);
     };
 
     // 把 AssistantStream 里已攒下的块逐条冲出去。
@@ -7010,7 +7954,7 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
       }
       const Status calls = mw_flush_calls();
       if (!calls.ok()) return calls;
-      stream.Finish();
+      stream.Finish(finish_kind, lowered_cap);
       const Status flushed = flush_stream();
       {
         std::lock_guard<std::mutex> plugin_lock(plugin_mu_);
@@ -7022,6 +7966,9 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
     };
 
     auto on_delta = [&](const LlmDelta& d) -> Status {
+      if (d.finish_reason != LlmFinishReason::kUnknown) {
+        finish_kind = LlmFinishReasonName(d.finish_reason);
+      }
       // 中间件在跑：走 mw_delta（推一个 StreamChunk、立刻拉一次）。
       // 插件链报错时 mw_delta 内部已停用中间件并返回成功 —— 但**这一条 delta**
       // 还没发出去，所以继续往下落回原路径，保证内容不丢、也不重复
@@ -7087,6 +8034,27 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
       return flush_stream();
     };
 
+    // ---- 0.4 fitted-output-cap：**只在适配器侧**按窗口调低输出上限。----
+    //
+    // 口径（原版 packages/llm/llm/src/index.ts:1127-1162）：
+    //   * request/header 记录的是**配置值**（上面已经写好，这里不改它）；
+    //   * 适配器收到的 maxTokens 才是 fitted 值；
+    //   * 被调低时，`max-tokens` 终止原因才带 `maxTokens`（自身上限截断不带）；
+    //   * 下限 1024（除非配置本身更低）。
+    if (lreq.max_tokens > 0) {
+      const std::int64_t window = ContextWindowForModel(settings_.get(), lreq.model);
+      if (window > 0) {
+        // lreq.tools 已经是请求里的声明表（工具 schema 的 JSON 价从这里来）。
+        const std::int64_t input = dsh::llm_headers::EstimateRequestInputTokens(lreq, nullptr);
+        const std::int64_t fitted =
+            dsh::llm_headers::FitOutputCap(lreq.max_tokens, window, input);
+        if (fitted > 0 && fitted < lreq.max_tokens) {
+          lreq.max_tokens = static_cast<int>(fitted);
+          lowered_cap = fitted;
+        }
+      }
+    }
+
     std::fprintf(stderr, "[llm] tools=%zu model=%s protocol=%s\n", lreq.tools.size(),
                  lreq.model.c_str(), LlmProtocolName(llm.protocol));
 
@@ -7123,7 +8091,7 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
       if (plugin_host_ != nullptr) plugin_host_->DropLlmStream(llm_stream_handle);
     }
     const Status closed = close_block();
-    stream.Finish();
+    stream.Finish(finish_kind, lowered_cap);
     const Status flushed = flush_stream();
     if (!streamed.ok()) return streamed;
     if (!closed.ok()) return closed;
@@ -7929,6 +8897,81 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
       return Status();
     }
 
+    // ---- 0.4 image_search（DeepSeek Search API 的 text_to_image / image_to_image）----
+    //
+    // 信封与 web_search/web_fetch 完全同形（text/ok/meta）。meta =
+    // {searchType, sources[{url,title?,snippet?,publishedAt?,image?}], truncated}。
+    //
+    // 两种需要**内核侧解析**的输入（WebTools 是纯 HTTP 客户端，不碰会话/文件系统）：
+    //   * image.latest = true —— 取当前 session 最近一条 user/message 的**最后一张**
+    //     image 附件，用 LocalAttachmentStore 读回字节再转 base64；
+    //   * image.path —— 读本地绝对路径文件（<= 32 MiB）再转 base64。
+    // 解析成功后把它们抹掉、改写成一个 image.base64 再交给 WebTools —— 这样校验与
+    // 请求体构造只有一处实现（web_tools.cc 的 RunImageSearch）。
+    if (name == "image_search") {
+      const LlmRuntime img_llm = CurrentLlm();
+      tools::WebTools web(dsh::tools::ReadWebToolSettings(
+          settings_.get(), img_llm.base_url, img_llm.api_key));
+      web.set_original_question(text);
+
+      Json effective = args;
+      std::string resolve_error;
+      if (args.is_object()) {
+        const Json* image = args.find("image");
+        const Json* type = args.find("type");
+        if (image != nullptr && image->is_object() && type != nullptr && type->is_string() &&
+            type->as_string() == "image_to_image") {
+          const Json* latest = image->find("latest");
+          const std::string path = image->get_string("path");
+          if (latest != nullptr && latest->is_bool() && latest->as_bool()) {
+            // 最近一条 user/message 里的最后一张图片附件。
+            std::string base64;
+            const Status st = LatestUserImageBase64(session_id, &base64, &resolve_error);
+            if (!st.ok()) {
+              Json body(JsonObject{});
+              body["text"] = Json("Error: " + resolve_error);
+              body["ok"] = Json(false);
+              body["meta"] = Json(JsonObject{});
+              *result = std::move(body);
+              return Status::Error(ErrorCode::kIo, resolve_error);
+            }
+            JsonObject rewritten;
+            for (const auto& kv : image->object()) {
+              if (kv.first == "latest" || kv.first == "path") continue;
+              rewritten.emplace_back(kv.first, kv.second);
+            }
+            rewritten.emplace_back("base64", Json(base64));
+            effective["image"] = Json(JsonObject(std::move(rewritten)));
+          } else if (!path.empty()) {
+            std::string base64;
+            const Status st = ReadLocalImageBase64(path, &base64, &resolve_error);
+            if (!st.ok()) {
+              Json body(JsonObject{});
+              body["text"] = Json("Error: " + resolve_error);
+              body["ok"] = Json(false);
+              body["meta"] = Json(JsonObject{});
+              *result = std::move(body);
+              return Status::Error(ErrorCode::kIo, resolve_error);
+            }
+            JsonObject rewritten;
+            for (const auto& kv : image->object()) {
+              if (kv.first == "latest" || kv.first == "path") continue;
+              rewritten.emplace_back(kv.first, kv.second);
+            }
+            rewritten.emplace_back("base64", Json(base64));
+            effective["image"] = Json(JsonObject(std::move(rewritten)));
+          }
+        }
+      }
+      const tools::ToolResult r = web.RunImageSearch(effective);
+      Json body(JsonObject{});
+      body["text"] = Json(r.text);
+      body["ok"] = Json(r.ok);
+      body["meta"] = r.meta.is_object() ? r.meta : Json(JsonObject{});
+      *result = std::move(body);
+      if (!r.ok) return Status::Error(ErrorCode::kIo, r.text);
+      return Status();
+    }
     // workflow：实现全在 src/workflow/tool.cc；执行面缺口（无 JS 引擎/subagent seam）
     // 见 workflow/tool.h 文件头，本分支如实返回 isError，不伪造 run/result。
     if (name == "workflow") {
@@ -8133,7 +9176,7 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
   //
   // 事件顺序由 AgentLoop 决定（turn/start -> step/start -> … -> assistant/message
   // -> turn/end），这里只做形状转换与落盘/广播，不再自己造一套事件。
-  cb.emit = [&](const Json& event) {
+  cb.emit = [&](const Json& event) -> std::int64_t {
     SessionEvent ev;
     ev.type = event.get_string("type");
     ev.time = event.get_int64("time", NowMs());
@@ -8163,7 +9206,10 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
     // 自己累加一个计数器迟早与折叠器错位（重连快照会对不上）。
     std::lock_guard<std::mutex> lock(mu_);
     ev.seq = session->folder.cursor() + 1;
+    const std::int64_t committed = ev.seq;
     AppendEvent(session, std::move(ev));
+    // 回传落盘 seq：0.4 attempt end 帧的 outcome.seq 必须是它（见 agent_loop.h 的 emit 注释）。
+    return committed;
   };
 
   // ---- 取消：把会话的取消位接到 AgentLoop ----
@@ -8245,6 +9291,21 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
   // 取设备本地时区作为等价物 —— 返回值留空即「本地时区」，由 RenderReminder 处理。
   cb.client_time_zone = []() -> std::string { return std::string(); };
 
+  // ---- 0.4 会话标题 LLM 的触发点（原版 session-title 的 user/message 订阅）----
+  //
+  // 只在**人类 user/message 真正落盘之后**触发。早先这个调用在 SessionPrompt 入口
+  // （endpoints.cc），而 user/message 要到 loop 首个 step 才 append —— 那一刻日志里
+  // 一条合格消息都没有（eligible==0），标题 LLM 永不触发（Android probe 发现的真 bug）。
+  //
+  // 上游同一位置：dsh-session-title/src/index.ts:557 的 onUserMessage（订阅 session/event）；
+  // 它随后还要等 request/header 落下（:589 onRequestHeader）才真正发起请求。
+  // 本内核把「等路由」这一步省掉：ResolveTitleRoute 与 call_model 落 request/header 是
+  // 同一条设置来源（CurrentLlm），解析结果稳定；标题线程**不同步阻塞**主流程
+  // （MaybeGenerateSessionTitle 内部起后台线程并立即返回），所以这里直接触发。
+  cb.after_user_message = [this, session](int, int) {
+    MaybeGenerateSessionTitle(session);
+  };
+
   // ---- 模型请求重试（原版 dsh-llm-retry 的执行器，挂在 loop 的 step 边界上）----
   //
   // 层次结论：原版重试**在 step 层**，不在 llm 层 —— agent.ts:450 的 attempt 循环
@@ -8296,6 +9357,93 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
   // 读一遍日志重建，白费 I/O，且未压缩路径要与旧行为逐字节一致）。
   cb.auto_compaction = [this, session](int, int) -> bool {
     return AutoCompactAtStepBoundary(session);
+  };
+
+  // ---- 0.4 agent/request-finish：被调低上限截断 -> 压缩 -> 原样重发一次 ----
+  //
+  // 原版（dsh-compaction-basic/src/index.ts 的 request-finish 监听器）：
+  //   * 只有 reason.kind=='max-tokens' **且** reason.maxTokens 存在才视为 cut；
+  //   * 若没有可压区间（selectCompactableRange(...retain=0, keepUnread=false) 为 null）
+  //     就直接 next()（不重发）；
+  //   * 否则**无论压缩成败**都重发一次（maxOverflowRetries 上限）；
+  //   * 取消绝不重发。
+  cb.request_finish = [this, session](const RequestFinish& query) -> bool {
+    // 载荷（0.4）：turn/step/**attemptId**/finishReason/cutMaxTokens/usage（可选）。
+    // 本监听器只关心 cutMaxTokens（是否被调低），但只要载荷里有 attemptId，
+    // 未来的监听方（或诊断日志）就能按 attempt 而不是按 step 归属这次查询 ——
+    // 这正是上游把它放进 waterfall 载荷的目的；这里保留引用以便后续使用。
+    const std::int64_t cut_tokens = query.cut_max_tokens;
+    (void)query;
+    if (cut_tokens <= 0) return false;
+    if (session == nullptr || session->cancel_requested.load()) return false;
+    // 重发上限（每个 session 一条计数器，成功即清零；原版 overflowRetries）。
+    std::int64_t used = 0;
+    {
+      std::lock_guard<std::mutex> lock(compaction_pause_mu_);
+      used = overflow_retries_[session->session_id];
+    }
+    std::int64_t limit = 1;
+    {
+      const LlmRuntime llm = CurrentLlm();
+      std::int64_t window = ContextWindowForModel(settings_.get(), llm.model);
+      if (window <= 0) window = 128000;
+      dsh::CompactPolicy policy;
+      dsh::CompactSpec spec;
+      if (settings_ != nullptr) {
+        const settings::NamespaceView* view = settings_->Find("compaction");
+        Json policy_json(JsonObject{});
+        if (view != nullptr) policy_json = view->has_user ? view->user : view->value;
+        if (view != nullptr && dsh::ResolveCompactPolicy(policy_json, &policy).ok()) {
+          std::int64_t reserved = MaxOutputForModel(settings_.get(), llm.model);
+          if (reserved <= 0) reserved = 8192;
+          if (dsh::ResolveCompactSpec(policy, window, reserved, llm.model, &spec).ok()) {
+            limit = std::max<std::int64_t>(0, spec.max_overflow_retries);
+          }
+        }
+      }
+    }
+    if (used >= limit) return false;
+    {
+      std::lock_guard<std::mutex> lock(compaction_pause_mu_);
+      ++overflow_retries_[session->session_id];
+    }
+    // 尽力压缩；成败都重发（原版语义）。
+    (void)AutoCompactAtStepBoundary(session);
+    return true;
+  };
+  // ---- 0.4 attempt 级帧：loop 驱动、engine 执行（原版 AssistantStreamAttempt）----
+  //
+  // 分工：loop 决定「何时开新 attempt / 何时结算」，engine 负责「分新 id、发 start、
+  // 发 chunk、发 end」。attemptId 与 revision/index 的纪律因此只在一处实现，
+  // 而「要不要重试、retryPolicy、计数、退避」仍然全在 loop + 接线层（不变）。
+  cb.next_attempt_id = []() { return RandomUuidV4(); };
+  cb.attempt_frames.start = [&open_attempt_frames](const std::string& id, int turn,
+                                                    int step_number) {
+    open_attempt_frames(id, turn, step_number);
+  };
+  cb.attempt_frames.chunk = [&send_attempt_chunk](const std::string& id, const Json& chunk) {
+    send_attempt_chunk(id, chunk);
+  };
+  cb.attempt_frames.settle = [&settle_attempt_frames](const std::string& id,
+                                                      const std::string& event_type,
+                                                      std::int64_t seq) {
+    settle_attempt_frames(id, event_type, seq);
+  };
+  cb.attempt_frames.abandon = [&abandon_attempt_frames](const std::string& id) {
+    abandon_attempt_frames(id);
+  };
+  cb.discard_attempt = [&]() {
+    // 原版 discardAttempt：丢本次尝试的产出，从同一份 surface 重新发请求。
+    // 0.4 起它**不再是空实现**：把当前 attempt 结算掉（若 loop 还没 settle），
+    // 并清空累积流与帧计数 —— 保证新 attempt 不会续写旧 attempt 的客户端行。
+    // 正常路径上 loop 已先 settle（assistant/attempt 锚点 + end committed），
+    // 这里只剩「摘掉残留状态」；万一没 settle（极少见），用 abandoned 收尾。
+    if (attempt_started && !attempt_id.empty()) abandon_attempt_frames(attempt_id);
+    stream.Reset();
+    revision = 0;
+    chunk_index = 0;
+    attempt_id.clear();
+    attempt_started = false;
   };
 
   // 压缩/剪枝改了表面之后，让**本 loop** 用与轮开始同一份派生逻辑重建 history_。
@@ -8659,6 +9807,10 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
     // 设置 tool-web.searchMaxQueries（原版 index.ts:373）。
     tools.push_back(dsh::tools::WebSearchToolDeclaration());
     tools.push_back(dsh::tools::WebFetchToolDeclaration());
+    // image_search（0.4 搜图：DeepSeek Search API 的 text_to_image / image_to_image）。
+    // 与 web_search/web_fetch 同一条「内核原生工具」路线；执行面见 call_tool 的
+    // name == "image_search" 分支（latest/path 在那里先解析成 base64）。
+    tools.push_back(dsh::tools::ImageSearchToolDeclaration());
     // workflow（原版 dsh-tool-workflow）：schema 逐字照抄在 src/workflow/tool.cc。
     tools.push_back(dsh::workflow::WorkflowTool::Declaration());
     // action cards（原版 dsh-action-cards）：propose_action 的声明面在
@@ -8704,6 +9856,42 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
   // 单轮步数上限：每轮现读设置 general.max_steps（空/非法/<=0 回默认 32，
   // clamp 到 1..1024；见上面 ReadMaxSteps）。改完设置下一轮即生效。
   cb.max_steps = ReadMaxSteps(settings_.get());
+  // ---- 0.4 environment/change：属于工作区的会话在**第一轮**开始时写这条事件 ----
+  //
+  // 原版语义（docs/upgrade-guide/v0.4.0-alpha.1/workspace-environment）：工作区的会话
+  // 第一轮开始时落一条 `environment/change`（payload 只有 {id}，**没有目录**），
+  // 子代理继承创建者日志里那条的环境。它是**必需事件**语义：没有它就不跟随
+  // （读取侧降级），但**缺了不报错**；更早版本读到含该事件的日志会拒绝。
+  //
+  // 判定「第一轮」：该会话日志里还没有 turn/start（本函数在 loop 起 turn 之前调用）。
+  // 判定「属于工作区」：WorkspaceStore 的 sessionIds 记账（OwnerOfSession）。
+  {
+    std::vector<Json> existing;
+    bool has_turn = false;
+    if (store_ != nullptr && store_->ReadAll(session_id, &existing).ok()) {
+      for (const Json& event : existing) {
+        if (event.get_string("type") == "turn/start") { has_turn = true; break; }
+      }
+    }
+    if (!has_turn && workspaces_ != nullptr) {
+      std::string owner = workspaces_->OwnerOfSession(session_id);
+      // 子代理不在 sessionIds 里，按上游「继承创建者」：owner 为空且会话头 origin=subagent 时，
+      // 沿 parentSession 找到创建者日志里**最后一条** environment/change 的 id 照写。
+      // 找不到就照上游语义「不跟随（读取侧降级）」—— 不写、不报错。
+      if (owner.empty()) owner = InheritedEnvironmentId(session);
+      if (!owner.empty()) {
+        Json data(JsonObject{});
+        data["id"] = Json(owner);
+        SessionEvent event;
+        event.type = "environment/change";
+        event.time = NowMs();
+        event.data = std::move(data);
+        std::lock_guard<std::mutex> lock(mu_);
+        event.seq = session->folder.cursor() + 1;
+        AppendEvent(session, std::move(event));
+      }
+    }
+  }
   AgentLoop loop(std::move(cb));
   // 注入跨轮历史：从会话事件派生。
   //
@@ -8782,15 +9970,14 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
     AppendEvent(session, std::move(ev));
   }
 
-  // end 帧无论成败都要发：客户端据此关掉「正在生成」的那一行。
-  {
-    Json end(JsonObject{});
-    end["type"] = Json(std::string("end"));
-    end["attemptId"] = Json(attempt_id);
-    end["revision"] = Json(++revision);
-    std::lock_guard<std::mutex> lock(mu_);
-    BroadcastChunk(session, end);
-  }
+  // ---- 收口：**每个 start 都必须有 end** ----
+  //
+  // 正常路径上 loop 已逐个 attempt 结算（committed 带 eventType+seq）；走到这里仍
+  // attempt_started 的只有两种可能：loop 在结算前抛/提前返回，或某个 attempt 既没落
+  // assistant/message 也没落 assistant/attempt。两者都属于「没有 durable 结算可提交」，
+  // 按上游 abandon() 发 outcome:{kind:'abandoned'} —— 绝不留没有 end 的 start
+  //（否则客户端那一行永远停在「正在生成」）。
+  if (attempt_started && !attempt_id.empty()) abandon_attempt_frames(attempt_id);
 
   if (!turn_status.ok()) {
     // 失败原因已由 AgentLoop 以 turn/end{reason.kind:"error"} 落盘并推给客户端；
@@ -8991,6 +10178,43 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
       RunPrompt(session, notice_text);
     }
   }
+
+  // ---- 0.4 rc.1 inbox：turn 边界的队列消费（原版 agent.ts 的 kick 循环）----
+  //
+  // 一轮结束后若 inbox 还有待发消息（next-turn / next-step 非空），同一 driver 线程
+  // 继续下一轮：下一轮首个 step 的 claim_inbox 领走 next-step 全部 + next-turn 一条
+  // （原版 preStep('next-turn') 的 claim 语义）。取消 / 出错后不自动续跑（原版 abort
+  // 后 driver 结束，队列留在 inbox 里等 resumeQueue 或下一条 prompt 唤醒）。
+  if (!stopped_.load() && turn_status.ok() && !session->cancel_requested.load() &&
+      InboxHasPending(session_id)) {
+    t_inbox_driver = true;
+    RunPrompt(session, std::string());
+  }
+}
+
+// 0.4 rc.1 inbox driver 线程：调用方必须已用 SessionRunGate::TryAcquireExclusive 占住
+// 该会话的闸（本线程退出时 Release）。线程里循环消费 inbox 直到没有待发消息或引擎停止：
+// 每轮 RunPrompt 的 claim_inbox 在首个 step 领消息，轮末若仍有待发消息会在 RunPrompt
+// 末尾递归续跑；这里的 while 是 gate 释放前最后一道保险（覆盖「driver 正要退出时
+// 恰好有新消息入队」的窗口）。
+void Engine::SpawnInboxDriver(SessionRuntime* session) {
+  if (session == nullptr) return;
+  const std::string session_id = session->session_id;
+  Engine* e = this;
+  std::thread([e, session, session_id]() {
+    struct GateRelease {
+      std::string session_id;
+      ~GateRelease() { questions::SessionRunGate::Instance().Release(session_id); }
+    } release{session_id};
+    while (!e->stopped_.load()) {
+      if (!e->InboxHasPending(session_id)) break;
+      t_inbox_driver = true;
+      e->RunPrompt(session, std::string());
+      // 取消后不再自动续跑（与原版 abort 后 driver 结束一致）：队列保留在 inbox，
+      // 等 resumeQueue 或下一条 prompt 唤醒。
+      if (session->cancel_requested.load()) break;
+    }
+  }).detach();
 }
 
 // ---------------------------------------------------------------- 局域网桥接
@@ -10397,7 +11621,58 @@ Engine::SpawnSubagentResult Engine::SpawnSubagent(SessionRuntime* parent,
     if (it != sessions_.end()) parent_depth = it->second->folder.header().delegation_depth;
   }
   lineage.delegation_depth = parent_depth + 1;
-  lineage.is_seeded = false;      // 零父上下文：不是 fork 型
+
+  // ---- 1b. fork 继承点（上游 0e637d5766 的 forkPoint）----
+  //
+  // 子代理不再恒为零父上下文：它继承父会话到切点为止的**已记录事件**。
+  // 切点规则见 subagent::ComputeForkCut（纯函数，有单测）：
+  //   * 父在某个 step 内 -> 到该 step/start **之前**（本轮已完成的步骤都继承，
+  //     当前这步的整个工具批留给父级独占）；
+  //   * 父不在 step 内（空闲/轮间/首轮未开始）-> 到**最新事件**（含轮间压缩等）。
+  //
+  // 上游在提交中途短暂引入过 FORK_REQUIRES_ACTIVE_STEP（step 外 fork 直接报错），
+  // 但同一提交的最终形态把它**移除**了（插件在 step 外 fork 也允许、改为继承最新事件），
+  // 所以本内核**不实现**那个错误码 —— 与 rc.1 的最终行为一致。
+  dsh::subagentfork::ForkCut fork_cut;
+  std::int64_t fork_last_seq = 0;  // 继承到的最后一个父事件 seq（含）
+  {
+    std::int64_t parent_cursor = 0;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      parent_cursor = parent->folder.cursor();
+    }
+    // 边界从父日志现算（EventFolder 只折标题/游标/运行态，不记 turn/step 边界；
+    // 上游的 turnBoundaryOf 同样是投影，这里用同源数据在调用点算一次）。
+    std::vector<Json> parent_log;
+    if (store_ != nullptr) (void)store_->ReadAll(parent_session_id, &parent_log);
+    std::int64_t open_turn_start = 0;
+    std::int64_t last_boundary_seq = 0;
+    bool last_boundary_is_start = false;
+    for (const Json& event : parent_log) {
+      const std::string type = event.get_string("type");
+      const std::int64_t seq = event.get_int64("seq", 0);
+      if (type == "turn/start") {
+        open_turn_start = seq;
+        // 新一轮开始：上一轮的 step 边界不再属于「当前打开的轮次」。
+        last_boundary_seq = 0;
+        last_boundary_is_start = false;
+      } else if (type == "turn/end") {
+        open_turn_start = 0;
+        last_boundary_seq = 0;
+        last_boundary_is_start = false;
+      } else if (type == "step/start") {
+        last_boundary_seq = seq;
+        last_boundary_is_start = true;
+      } else if (type == "step/end") {
+        last_boundary_seq = seq;
+        last_boundary_is_start = false;
+      }
+    }
+    fork_cut = dsh::subagentfork::ComputeForkCut(parent_cursor, open_turn_start,
+                                             last_boundary_seq, last_boundary_is_start);
+    fork_last_seq = fork_cut.last_seq;
+  }
+  lineage.is_seeded = fork_cut.inherit;
   SessionRuntime* child = CreateSession(parent->workspace_id, child_cwd,
                                        std::string(), &lineage);
   if (child == nullptr) {
@@ -10411,6 +11686,25 @@ Engine::SpawnSubagentResult Engine::SpawnSubagent(SessionRuntime* parent,
   out.ok = true;
   out.session_id = child->session_id;
   out.name = child_name;
+
+  // ---- 1c. 把父前缀写进子会话日志（fork 继承的落地）----
+  //
+  // 为什么必须**写日志**而不是只塞 history：子级 RunPrompt 的跨轮历史是从**它自己的**
+  // 日志确定性派生的（见 RunPrompt 的 RebuildHistoryFromEvents），与「日志是唯一真源」
+  // 同一条纪律。只塞内存历史会在下一轮丢掉继承内容。
+  //
+  // 事件是**原样前缀**（父的 type/seq/data 照抄），只把 surface 标记与信封按子级重排。
+  // 已知偏差：父的 user/message 在子日志里同样是 user 轮次，所以子级首次请求会包含
+  // 父到切点为止的完整对话（这正是 fork 语义；spawn 不做这件事）。
+  if (fork_cut.inherit && store_ != nullptr) {
+    std::vector<Json> inherited;
+    if (store_->ReadAll(parent_session_id, &inherited).ok()) {
+      for (const Json& event : inherited) {
+        if (event.get_int64("seq", 0) > fork_last_seq) break;
+        (void)store_->Append(child->session_id, event);
+      }
+    }
+  }
 
   // ---- 2. 起线程：闸必须在起线程之前占住（endpoints.cc:986-1000 同一条纪律）----
   //

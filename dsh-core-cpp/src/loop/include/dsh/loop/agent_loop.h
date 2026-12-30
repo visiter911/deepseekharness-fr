@@ -20,6 +20,36 @@
 
 namespace dsh {
 
+/// 一次 `agent/request-finish` 查询的载荷（原版 waterfall 的 0.4 等价物）。
+///
+/// 上游（dsh-v0.4.0-alpha.1 packages/core/agent-loop/src/agent.ts:505-520）把
+///   `{ turn, step, attemptId, config, reason, usage?, startTime, endTime, retryPolicy, signal }`
+/// 交给 `agent/request-finish` waterfall。本内核没有 config/retryPolicy/signal 这层对象
+/// （见每条字段的说明），能小改动带进来的都带上了：
+///   * turn / step / attempt_id —— attempt 的**身份**（0.4 新增，用来让监听方按
+///     attempt 结算，而不是只按 step 猜）；
+///   * finish_reason / cut_max_tokens —— 终止原因与「被适配器调低的上限」；
+///   * usage —— 本 attempt 最后一条 usage（原版 `...live.usage === undefined ? {} : { usage }`，
+///     没报过就是 nullptr = 该键缺席）；
+/// **没有**带进来的三个（如实记录）：
+///   * config —— 本内核模型配置由 Engine 自己按设置现算（CurrentLlm），loop 不持有；
+///   * retryPolicy —— 我们的重试策略只体现在 should_retry / maxOverflowRetries，
+///     没有可透传的策略对象；
+///   * signal —— 本内核的取消是 is_cancelled() 轮询（无线程间 AbortSignal 对象），
+///     监听方要判取消请调它。
+struct RequestFinish {
+  int turn = 0;
+  int step = 0;
+  /// 本次 attempt 的 id（接线层分配；空串 = 未接线）。
+  std::string attempt_id;
+  /// 终止原因名（"stop" | "max-tokens" | "tool-calls" | ...）。
+  std::string finish_reason;
+  /// 本次请求被适配器**调低**后的输出上限（0 = 未被调低，此时不视作可重发）。
+  std::int64_t cut_max_tokens = 0;
+  /// 本 attempt 最后一条 usage（原版 TokenUsage）；没报过为 nullptr（该键缺席）。
+  const Json* usage = nullptr;
+};
+
 /// 循环依赖的三个外部能力，由调用方（会话层）注入。
 struct LoopCallbacks {
   /// 调模型：逐片消费流式输出，chunk 回调返回错误即中止本次调用。
@@ -39,7 +69,15 @@ struct LoopCallbacks {
   /// 执行工具；args 已由 tool_calls 里的 JSON 字符串解析成 Json。
   std::function<Status(const std::string& name, const Json& args, Json* result)> call_tool;
   /// 发事件给会话流；事件已带 seq/time/data。
-  std::function<void(const Json& event)> emit;
+  /// 落盘一条事件。**返回该事件最终落盘后的 seq**（落盘侧才知道真值）。
+  ///
+  /// 为什么不是 void：本内核的 seq 由接线层在 AppendEvent 前按折叠器游标现取
+  /// （engine.cc 的 cb.emit 里 `ev.seq = session->folder.cursor() + 1`），loop 自己
+  /// 的 seq_ 计数器只是占位。0.4 的 attempt end 帧要带
+  /// `outcome:{kind:'committed', eventType, seq}`（上游 assistant-stream.ts:84-105），
+  /// 那个 seq 必须是**落盘值**，客户端才拿它对得上日志里的 assistant/message。
+  /// `const Json&` 形参改不了内容，所以只能由落盘侧**回传**；返回 0 表示没接线。
+  std::function<std::int64_t(const Json& event)> emit;
   /// 可调用工具声明；为空则不向模型声明任何工具。
   std::function<std::vector<Json>()> list_tools;
 
@@ -122,6 +160,23 @@ struct LoopCallbacks {
   /// clientTimeZone 字段，取「本地设备时区」作为等价物。空 = 本地时区。
   std::function<std::string()> client_time_zone;
 
+  /// 一轮的 **user/message 落盘之后**通知（0.4 会话标题 LLM 的触发点）。
+  ///
+  /// 为什么需要：本内核在 prompt 入口（endpoints.cc）里调标题生成时，user/message
+  /// 还**没有**落盘（它要到 loop 首个 step 才 append，见 CommitUserMessage 的注释），
+  /// 于是「恰有一条合格 user/message」永远不成立、标题 LLM 从不触发。
+  /// 上游没有这个问题：它在 `session/event` 的 user/message 订阅里做
+  /// （dsh-session-title/src/index.ts:557 的 onUserMessage：
+  ///  `if (event.data.source.kind !== 'user' || sessionTitleUserMessageOf(event) === undefined) return`）。
+  /// 本回调就是那条订阅的等价物。
+  ///
+  /// 时机：CommitUserMessage 里 `EmitEvent("user/message")` **之后**（该消息已进日志与
+  /// 历史），且**只在本轮首个 step 提交那一条人类消息时**调用一次；latest-reminder
+  /// 那条追加消息**不**触发（它 source.kind=='latest-reminder'，不是人类输入）。
+  /// 重试同一 step 不会重复调用（user_committed 只翻一次）。
+  /// 实现方必须**非阻塞**（标题生成是后台工作，不能卡住主流程），且幂等。
+  std::function<void(int turn, int step)> after_user_message;
+
   /// 模型调用失败后的恢复决策（原版 agent/request-error waterfall 的等价物）。
   ///
   /// 原版位置（实读 dsh-agent-loop/src/agent.ts:547-570）：`finish.kind` 为
@@ -169,12 +224,79 @@ struct LoopCallbacks {
   /// @returns true = 本次真的改了日志（压缩/剪枝），调用方据此重建 history_。
   std::function<bool(int turn, int step)> auto_compaction;
 
+  /// 0.4 `agent/request-finish`（原版 compaction-basic/index.ts request-finish 监听器）。
+  ///
+  /// 时机：一次模型调用**成功返回之后**、assistant/message 落盘与工具派发**之前**
+  ///。原版顺序是 finish 判定 -> 可能返回 {kind:'retry'} -> 否则继续落消息。
+  ///
+  /// 语义（照原版）：
+  ///   * 被**调低的输出上限**截断（reason.kind=='max-tokens' 且带 maxTokens）时，
+  ///     发送方先尝试压缩，然后**原样重发一次**（无论压缩是否成功）；
+  ///   * 每次只重发一次（maxOverflowRetries 上限）；
+  ///   * 取消时绝不重试；
+  ///   * 返回 true = 重发本 step（调用方丢弃本次 attempt 产出，再走 attempt 循环）。
+  /// @param request 本次查询的载荷（见 [RequestFinish]）：turn/step/**attemptId**/
+  ///                finishReason/cutMaxTokens/**usage**（可选）；config/retryPolicy/signal
+  ///                本内核没有等价对象，理由写在该结构体上。
+  std::function<bool(const RequestFinish& request)> request_finish;
+
+  /// 放弃本次 attempt 的产出（原版 agent-loop discardAttempt）：重发前清掉
+  /// 本轮已推送的半截内容与已累积的调用，避免客户端看到「半截回答 + 重来」。
+  ///
+  /// 0.4 attempt 级重放：接线层（engine）据此**结算当前 attempt**（发 end 帧并让
+  /// 下一个 attempt 用新的 attemptId 重新锚定），不是空实现。被丢弃的 attempt 的
+  /// 已交付分片**不会**被新 attempt 续写（新 attempt 是一条独立的客户端行）。
+  std::function<void()> discard_attempt;
+
+  /// 0.4 attempt 级帧（原版 packages/core/agent-loop/src/assistant-stream.ts）：
+  /// Agent factory / subagent structured output 之外的唯一装配点。
+  ///
+  /// 语义（逐条对齐上游 AssistantStreamAttempt）：
+  ///   * 每个 attempt 由接线层分配**独立 attemptId**；本 loop 只调用，不生成 id；
+  ///   * `start(attempt_id, turn, step)`              -> 帧 {type:'start', attemptId, revision, turn, step}；
+  ///   * `chunk(attempt_id, chunk)`                   -> 帧 {type:'chunk', attemptId, revision, index, time, chunk}；
+  ///   * `settle(attempt_id, event_type, seq)`        -> 帧 {type:'end', attemptId, revision, index,
+  ///        outcome:{kind:'committed', eventType, seq}}，其中 eventType 是
+  ///        'assistant/message' 或 'assistant/attempt'、seq 是**那条事件落盘后的 seq**；
+  ///   * `abandon(attempt_id)`                        -> 帧 {type:'end', ..., outcome:{kind:'abandoned'}}
+  ///        （**只有无法提交 durable 结算时**才用）。
+  ///   * revision/index 都在**单个 attempt 内**稠密增长（revision 从 0 起、每条帧 +1；
+  ///     index 是 chunk 序号，0 起、只增 chunk、end 带上下一值）。
+  ///   * **先 append 再发 end**（上游 settle 里 append() 先取 seq，再 emit end）；
+  ///     本内核的等价物是 EmitEvent 先落盘拿到 seq，再带 outcome 结算。
+  /// 为空 = 不发 attempt 帧（行为与改动前逐字节一致，便于既有测试不变）。
+  struct AttemptFrames {
+    std::function<void(const std::string& attempt_id, int turn, int step)> start;
+    std::function<void(const std::string& attempt_id, const Json& chunk)> chunk;
+    std::function<void(const std::string& attempt_id, const std::string& event_type,
+                       std::int64_t seq)>
+        settle;
+    std::function<void(const std::string& attempt_id)> abandon;
+  } attempt_frames;
+
+  /// 0.4 attempt 身份：loop 每次新 attempt（含重试）调用，由接线层返回**唯一** id。
+  /// 为空时本内核退化到「整轮一个 id」（仅用于不关心帧的老测试）。
+  std::function<std::string()> next_attempt_id;
+
   /// 单轮最大 step 数。<=0 或缺省都回落到 [AgentLoop::kMaxSteps]（32）。
   ///
   /// 语义与原来的编译期常量逐字节一致：第 max_steps 步跑完后（step >= 上限、
   /// 仍在循环顶判定），以 kGatewayInternal/"step limit" 收尾。
   /// 由 Engine 每轮现读设置 general.max_steps 传入，所以改完设置下一轮就生效。
   int max_steps = 32;
+
+  /// 0.4 rc.1 inbox：每个 step 开头领取待注入的用户消息（原版 agent.ts:291-317 的
+  /// preStep → inbox.claim(target, turn)）。
+  /// @param turn 当前轮次（1 起）。
+  /// @param step 即将进入的 step 号（1 起）。
+  /// @param turn_start true = 本 turn 的第一个 step（可领 next-turn 一条 + next-step 全部）；
+  ///        false = 同一 turn 的后续 step（只领 next-step 全部）。
+  /// 返回要作为本 step 用户输入提交的 UserMessage（按 next-step → next-turn 顺序）。
+  /// 为空 = 没有 inbox（既有调用方行为逐字节不变）。
+  std::function<std::vector<Json>(int turn, int step, bool turn_start)> claim_inbox;
+  /// 0.4 rc.1 inbox：next-step 队列是否还有待注入消息。turn 本要结束（最后一步没有工具
+  /// 调用）时若为真则继续下一步（原版 agent.ts:383-388）。为空 = 恒 false。
+  std::function<bool()> inbox_has_next_step;
 };
 
 /// 一轮对话的状态机：用户消息 -> (step: 模型 -> 工具)* -> 最终回答。
@@ -279,7 +401,10 @@ class AgentLoop final {
   ///   `{surfaceOp:'append'}`（dsh-agent-loop/src/agent.ts:962-968），
   ///   持久化 schema 里 assistant/message 的 surfaceOp 是 required
   ///   （dsh/docs/persistence-catalog.md:8304-8311）。只会传 "append"。
-  void EmitEvent(const std::string& type, Json data, const char* surface_op = nullptr);
+  /// @returns 该事件**落盘后的 seq**：接线层（engine）在 AppendEvent 前会覆盖信封里的
+  /// seq（它按折叠器游标分配），所以这里以回填值为准；没回填时才用本 loop 的分配值。
+  std::int64_t EmitEvent(const std::string& type, Json data,
+                         const char* surface_op = nullptr);
   /// 组装模型请求：provider/model/messages/stream/tools。
   ///
   /// `tools` 是关键：不给模型声明工具，它永远不会发 tool_calls，

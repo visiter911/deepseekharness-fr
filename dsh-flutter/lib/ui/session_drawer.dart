@@ -52,11 +52,14 @@ class _SessionDrawerState extends State<SessionDrawer> {
   /// 是否正在等这次搜索的结果。
   bool _searching = false;
 
-  /// 上一次搜索的结果行。
-  List<SessionInfo> _results = const [];
+  /// 上一次搜索的结果行（P1 新契约：带 snippet / 高亮 / 命中字段）。
+  List<SearchHit> _results = const [];
 
   /// 结果是否被截断（原版 `search.hasMore`）。
   bool _hasMore = false;
+
+  /// 内核是否真的支持搜索（`available:false` 时提示「搜索不可用」而不是「无匹配」）。
+  bool _searchAvailable = true;
 
   /// 上一次搜索的请求序号：慢请求回来时若已过期就丢弃。
   int _searchSeq = 0;
@@ -173,6 +176,7 @@ class _SessionDrawerState extends State<SessionDrawer> {
       _searching = false;
       _results = result.items;
       _hasMore = result.hasMore;
+      _searchAvailable = result.available;
     });
   }
 
@@ -279,6 +283,26 @@ class _SessionDrawerState extends State<SessionDrawer> {
       );
     } finally {
       if (mounted) setState(() => _importing = false);
+    }
+  }
+
+  /// 置顶：`workspace/pinSession`。失败（已归档/会话不存在）原样提示。
+  Future<void> _pin(BuildContext context, SessionInfo s) async {
+    final err = await widget.client.pinSession(s.id);
+    if (!context.mounted) return;
+    if (err != null) {
+      ScaffoldMessenger.maybeOf(context)
+          ?.showSnackBar(SnackBar(content: Text('置顶失败: $err')));
+    }
+  }
+
+  /// 取消置顶：`workspace/unpinSession`（内核侧幂等，重复点也安全）。
+  Future<void> _unpin(BuildContext context, SessionInfo s) async {
+    final err = await widget.client.unpinSession(s.id);
+    if (!context.mounted) return;
+    if (err != null) {
+      ScaffoldMessenger.maybeOf(context)
+          ?.showSnackBar(SnackBar(content: Text('取消置顶失败: $err')));
     }
   }
 
@@ -477,7 +501,9 @@ class _SessionDrawerState extends State<SessionDrawer> {
     if (_query.isNotEmpty) return _searchResults(context, pal, c);
     // 显隐规则在 [DshClient.visibleSessions] 里（照原版 sessionVisible）：
     // 空白会话只有当前那一个可见，其余全部不显示。
-    final rows = c.visibleSessions;
+    // 排序用 [DshClient.orderedVisibleSessions]：**置顶段排最前**（组内按置顶顺序），
+    // 其余照 updatedAt 倒序 —— 与原版的置顶分组等价，只是这里不分隔线渲染。
+    final rows = c.orderedVisibleSessions;
     if (c.sessionsLoading && rows.isEmpty) {
       return Center(
         child: SizedBox(
@@ -538,7 +564,8 @@ class _SessionDrawerState extends State<SessionDrawer> {
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
             child: Text(
-              '无匹配会话',
+              // available:false 表示后端没做搜索（不是「没搜到」），别让用户以为真的没匹配。
+              _searchAvailable ? '无匹配会话' : '当前内核不支持会话搜索',
               style: TextStyle(
                 fontSize: 13,
                 height: 20 / 13,
@@ -546,8 +573,9 @@ class _SessionDrawerState extends State<SessionDrawer> {
               ),
             ),
           ),
-        for (final s in _results)
-          _searchRow(context, pal, c, s, selected: s.id == c.sessionId),
+        for (final hit in _results)
+          _searchRow(context, pal, c, hit,
+              selected: hit.sessionId == c.sessionId),
         if (_results.isNotEmpty && _hasMore)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -627,15 +655,15 @@ class _SessionDrawerState extends State<SessionDrawer> {
     BuildContext context,
     DshPalette pal,
     DshClient c,
-    SessionInfo s, {
+    SearchHit hit, {
     required bool selected,
   }) {
     return _SearchResultTile(
       pal: pal,
-      session: s,
+      hit: hit,
       selected: selected,
       onTap: () async {
-        final err = await c.switchSession(s.id);
+        final err = await c.switchSession(hit.sessionId);
         if (!context.mounted) return;
         if (err != null) {
           ScaffoldMessenger.of(context)
@@ -654,6 +682,14 @@ class _SessionDrawerState extends State<SessionDrawer> {
     SessionInfo s,
   ) {
     return [
+      // 置顶/取消置顶放在最前：它是非破坏性的整理动作，且与「更多」菜单里
+      // 其它项（分支/搬电脑/归档）性质不同，放前面更符合原版 pinned 的入口位置。
+      _RowAction(
+        label: widget.client.isPinned(s.id) ? '取消置顶' : '置顶',
+        onTap: () => widget.client.isPinned(s.id)
+            ? _unpin(context, s)
+            : _pin(context, s),
+      ),
       _RowAction(label: '重命名', onTap: () => _rename(context, s)),
       _RowAction(label: '复制会话 ID', onTap: () => _copyId(context, s)),
       _RowAction(label: '分支', onTap: () => _fork(context, s)),
@@ -1078,21 +1114,23 @@ class _MenuRowState extends State<_MenuRow> {
 /// 搜索结果的一行：min-height 48、圆角 16，标题 14/20、次行 12/17。
 class _SearchResultTile extends StatelessWidget {
   const _SearchResultTile({
-    required this.session,
+    required this.hit,
     required this.selected,
     required this.pal,
     required this.onTap,
   });
 
-  final SessionInfo session;
+  final SearchHit hit;
   final bool selected;
   final DshPalette pal;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    // 次行是工作区分段（命中片段不进本地模型，退到 cwd 末段）。
-    final path = session.cwd ?? '';
+    // 次行：P1 之后优先渲染**命中片段**（带高亮）；老内核不给 snippet 时
+    // 退回改动前的「工作区分段」，行为与以前一致。
+    final snippet = hit.hasSnippet ? hit.snippet! : null;
+    final path = hit.session.cwd ?? '';
     final parts = path.split(RegExp(r'[\\/]')).where((p) => p.isNotEmpty);
     final workspace = parts.isEmpty ? '未分组' : parts.last;
     return Pressable(
@@ -1118,7 +1156,7 @@ class _SearchResultTile extends StatelessWidget {
                     width: 16,
                     height: 20,
                     child: Center(
-                      child: session.running
+                      child: hit.session.running
                           ? SizedBox(
                               width: 14,
                               height: 14,
@@ -1133,7 +1171,7 @@ class _SearchResultTile extends StatelessWidget {
                   const SizedBox(width: 6),
                   Expanded(
                     child: Text(
-                      session.label,
+                      hit.displayLabel,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
@@ -1147,16 +1185,27 @@ class _SearchResultTile extends StatelessWidget {
               ),
               Padding(
                 padding: const EdgeInsets.only(left: 22, top: 1),
-                child: Text(
-                  workspace,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 12,
-                    height: 17 / 12,
-                    color: pal.labelTertiary,
-                  ),
-                ),
+                child: snippet != null
+                    ? Text.rich(
+                        _highlightedSpan(snippet, hit.highlights, pal),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          height: 17 / 12,
+                          color: pal.labelTertiary,
+                        ),
+                      )
+                    : Text(
+                        workspace,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          height: 17 / 12,
+                          color: pal.labelTertiary,
+                        ),
+                      ),
               ),
             ],
           ),
@@ -1164,6 +1213,42 @@ class _SearchResultTile extends StatelessWidget {
       ),
     );
   }
+}
+
+/// 把片段按高亮区间切成富文本：命中段用主色+半粗，其余用默认次色。
+///
+/// 区间是**相对 snippet 的 UTF-16 半开区间** `[start,end)`，正好对应 Dart
+/// `String` 的码元索引，不需要码点换算。越界区间在这里再夹一次 —— 内核
+/// 与客户端版本不一致时也不能因为一次越界 substring 让整个抽屉崩掉。
+TextSpan _highlightedSpan(
+  String snippet,
+  List<SearchHighlight> highlights,
+  DshPalette pal,
+) {
+  final len = snippet.length;
+  if (highlights.isEmpty) return TextSpan(text: snippet);
+  final children = <TextSpan>[];
+  var cursor = 0;
+  for (final h in highlights) {
+    final start = h.start < 0 ? 0 : (h.start > len ? len : h.start);
+    final end = h.end < 0 ? 0 : (h.end > len ? len : h.end);
+    if (start >= end || start < cursor) continue;
+    if (start > cursor) {
+      children.add(TextSpan(text: snippet.substring(cursor, start)));
+    }
+    children.add(
+      TextSpan(
+        text: snippet.substring(start, end),
+        style: TextStyle(
+          color: pal.labelPrimary,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+    );
+    cursor = end;
+  }
+  if (cursor < len) children.add(TextSpan(text: snippet.substring(cursor)));
+  return TextSpan(children: children);
 }
 
 /// 重命名对话框：标题「重命名会话」，44 高输入框（0.5 描边、圆角 16、

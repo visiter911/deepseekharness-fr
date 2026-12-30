@@ -138,7 +138,12 @@ void EventFolder::Apply(const SessionEvent& event) {
   // 直接传三个字段，**不组装 Json**：data 可能是很大的对象
   // （assistant/message 内嵌整个 stream），组装就是一次深拷贝，
   // 而本函数在「载入会话 / 每个新事件」两条热路径上被调用。
-  projections_.Apply(event.type, event.time, event.data);
+  // seq 一并传入：turnOutline 需要 turn/start 的 seq 作为分页锚点。
+  projections_.Apply(event.type, event.time, event.data, event.seq);
+  // 0.4 rc.1 inbox：agent/inbox/spliced / step/start / turn/end / session/end-seed。
+  // 原版 inboxProjectionDefinition.apply 的等价物；坏 splice 保持原状态（不抛异常）。
+  // 同样在分派前折 —— 下面每个分支都 return。
+  InboxApplyEvent(&inbox_, event.type, event.data);
 
   if (event.type == "session/title") {
     // 标题 last-wins：重命名与 LLM 回填都是追加新事件，不是改旧事件。

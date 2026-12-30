@@ -185,7 +185,25 @@ String fileSizeText(int bytes) {
     value /= 1024;
     unit++;
   }
-  final fixed = value >= 100 ? value.toStringAsFixed(0) : value.toStringAsFixed(1);
+  // 先按「本单位的显示精度」四舍五入，再判断是否已够 1024：
+  // 否则 1023.999KB 会先被显示成 "1024" 却仍挂着 KB（审核 #82）。
+  //   * >= 100 只留整数位（保留一位小数会把 1024.0 写成 1024.0KB 占宽）；
+  //   * 其余保留一位小数，进位判断也按这一位的值来做。
+  bool roundToUnit = value >= 100;
+  var rounded = roundToUnit
+      ? value.roundToDouble()
+      : double.parse(value.toStringAsFixed(1));
+  while (rounded >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+    roundToUnit = value >= 100;
+    rounded = roundToUnit
+        ? value.roundToDouble()
+        : double.parse(value.toStringAsFixed(1));
+  }
+  final fixed = roundToUnit
+      ? rounded.toStringAsFixed(0)
+      : rounded.toStringAsFixed(1);
   final trimmed = fixed.endsWith('.0')
       ? fixed.substring(0, fixed.length - 2)
       : fixed;

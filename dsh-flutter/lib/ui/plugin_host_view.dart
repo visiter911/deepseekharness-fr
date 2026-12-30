@@ -22,6 +22,7 @@ library;
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart'
     show ByteData, HardwareKeyboard, KeyDownEvent, KeyEvent, LogicalKeyboardKey, rootBundle;
@@ -42,6 +43,9 @@ import '../react/element.dart';
 import '../render/decorations.dart';
 import '../render/pseudo.dart';
 import '../render/widget_builder.dart';
+
+/// 一个盒子的宽高（这里只关心尺寸，坐标由布局解算负责）。
+typedef _BoxRect = ({double width, double height});
 
 /// 一次渲染所需的全部输入：元素树 + 样式表 + 图标几何。
 class PluginFrameSource {
@@ -200,8 +204,8 @@ class PluginHostView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     // 关键帧表交给渲染层：@keyframes 只存在于样式表里，而 lib/render 不认识
-    // CssStyleSheet，所以走一次性的静态注入（见 widget_builder 的 AnimationRuntime）。
-    AnimationRuntime.keyframeSheet = source.sheet;
+    // CssStyleSheet —— 按**这棵树的**样式表显式传下去（不是全局静态：同一屏上
+    // 多个 PluginHostView 的 @keyframes 不能互相覆盖）。
     final MediaContext media = MediaContext.fromViewport(
       viewportWidth,
       viewportHeight,
@@ -254,7 +258,7 @@ class PluginHostView extends StatelessWidget {
           child: Stack(
             clipBehavior: Clip.none,
             children: <Widget>[
-              buildTree(root),
+              buildTree(root, keyframeSheet: source.sheet),
               ...iconLayers,
               ...hitLayers,
             ],
@@ -302,6 +306,10 @@ class _PaintTree {
   /// 共用一套排序规则（见 lib/layout/node.dart 的 siblingPaintOrders）。
   final Map<int, int> _paintOrders = <int, int>{};
 
+  /// 节点 id → 百分比 inset / 尺寸要相对的包含块内容尺寸（见 [_containingBases]）。
+  final Map<int, ({double w, double h})> _percentBases =
+      <int, ({double w, double h})>{};
+
   /// 根节点：元素树 → 计算样式 + 布局树 → 绝对坐标 → 绘制树。
   RenderNode? build() {
     final ReactElement element = view.source.element;
@@ -317,6 +325,12 @@ class _PaintTree {
     //    position-area / anchor()）。锚点矩形取自上一步已经落位的节点。
     //    没有定位节点时整趟跳过（绝大多数插件界面都用不上，不做无谓的镜像树）。
     if (_hasPositioned) {
+      // 百分比 inset / 尺寸的基数是**包含块的内容盒**，必须先把整棵树的包含块尺寸
+      // 算出来（见 [_containingBases]），再进定位解算 —— 否则 top: 100% 会被当成 0。
+      // 根节点的子节点按「父内容盒」取基数：根没有定位祖先，若根自身不是定位元素，
+      // 普通流子节点相对根内容盒；但根自身若是绝对定位，它的包含块就是初始包含块
+      // （视口），见 _assignBases 里按 position 的分支。
+      _containingBases(layout, view.viewportWidth, view.viewportHeight);
       _resolvePositioned(layout, view.viewportWidth, result.height, 0, 0,
           topLevel: true);
     }
@@ -433,9 +447,113 @@ class _PaintTree {
         _collect(child, childBox, x, y);
       }
       // 子树里可能还有嵌套的定位节点：以本节点为根再解一次。
+      // 本节点此时才真正有了盒子，先重算它的子节点包含块基数（百分比 top: 100%
+      // 要按这个定位元素自己的尺寸与定位祖先来解），再递归。
+      final bool thisPositioned = _styles[node.id]?.position == 'absolute' ||
+          _styles[node.id]?.position == 'fixed';
+      final _BoxRect? childPositionedBox = thisPositioned
+          ? (width: box.width, height: box.height)
+          : _nearestPositionedBox(node.id);
+      _assignBases(node, math.max(0.0, box.width - node.style.horizontalInsets),
+          math.max(0.0, box.height - node.style.verticalInsets), childPositionedBox);
       _resolvePositioned(node, box.width, box.height, x, y);
     }
   }
+
+  /// 每个节点「百分比尺寸要相对的包含块内容尺寸」。CSS 2.1 §10.1：
+  ///
+  /// - 绝对 / 固定定位元素：相对最近一个**定位**祖先的 padding box；没有定位祖先时
+  ///   相对初始包含块（视口）；`position: fixed` 一律用视口。
+  /// - 普通流元素：相对父元素的**内容盒**（父元素是 flex / grid 容器时按规范仍是
+  ///   其内容盒，行为一致）。
+  ///
+  /// 只对本趟定位解算的子树（[root] + 其未定位的后代）有意义，值写进 [_percentBases]。
+  /// 尺寸无法确定（例如祖先还没布局出来）时记 null，调用方把对应的百分比判成 auto。
+  void _containingBases(LayoutNode root, double rootWidth, double rootHeight) {
+
+    final LayoutResult? rootBox = _boxes[root.id];
+    // 根节点自己也可能是绝对 / 固定定位：此时它的包含块是初始包含块（视口）。
+    final String? rootPosition = _styles[root.id]?.position;
+    if (rootPosition == 'absolute' || rootPosition == 'fixed') {
+      _percentBases[root.id] = (w: rootWidth, h: rootHeight);
+      _assignBases(root, rootBox?.width ?? rootWidth, rootBox?.height ?? rootHeight,
+          (width: rootWidth, height: rootHeight));
+      return;
+    }
+    // 根节点自身是否为「最近定位祖先」由 position 决定：static 的根只是一个普通块，
+    // 不能算作包含块（否则 absolute 子级的百分比会按父内容盒而不是初始包含块解析）。
+    final bool rootIsPositioned = rootPosition == 'relative' ||
+        rootPosition == 'absolute' ||
+        rootPosition == 'fixed';
+    _assignBases(root, rootBox?.width ?? rootWidth, rootBox?.height ?? rootHeight,
+        rootIsPositioned ? _positionedContentBoxRect(rootBox) : null);
+  }
+
+  /// 递归给 [node] 的**子节点**登记包含块基数。
+  ///
+  /// [normalBaseW] / [normalBaseH] 是普通流子节点的基数（父内容盒）；
+  /// [positionedBox] 是最近定位祖先的 padding box（没有则 null，表示用视口）。
+  void _assignBases(
+    LayoutNode node,
+    double normalBaseW,
+    double normalBaseH,
+    _BoxRect? positionedBox,
+  ) {
+    for (final LayoutNode child in node.children) {
+      final LayoutResult? childBox = _boxes[child.id];
+      final String? position = _styles[child.id]?.position;
+      if (position == 'absolute' || position == 'fixed') {
+        final _BoxRect base =
+            position == 'fixed' ? _viewportRect() : (positionedBox ?? _viewportRect());
+        _percentBases[child.id] = (w: base.width, h: base.height);
+      } else {
+        _percentBases[child.id] = (w: normalBaseW, h: normalBaseH);
+      }
+      final double ownW = childBox?.width ?? 0;
+      final double ownH = childBox?.height ?? 0;
+      final LayoutStyle ownStyle = child.style;
+      final double contentW = ownW - ownStyle.horizontalInsets;
+      final double contentH = ownH - ownStyle.verticalInsets;
+      // 只有定位元素才成为后代的「最近定位祖先」；static 子级继承上面的包含块。
+      final bool childPositioned =
+          position == 'absolute' || position == 'fixed' || position == 'relative';
+      final _BoxRect? childPositionedRect = childPositioned
+          ? _positionedContentBoxRect(childBox)
+          : positionedBox;
+      _assignBases(child, math.max(0.0, contentW), math.max(0.0, contentH),
+          childPositionedRect);
+    }
+  }
+
+  /// 从 [id] 往上找最近一个已落位的定位祖先的 padding box（找不到 → null，用视口）。
+  _BoxRect? _nearestPositionedBox(int id) {
+    int? current = _parents[id];
+    while (current != null) {
+      final String? position = _styles[current]?.position;
+      if (position == 'absolute' || position == 'fixed' || position == 'relative') {
+        final LayoutResult? box = _boxes[current];
+        if (box != null) {
+          return (width: box.width, height: box.height);
+        }
+        return null;
+      }
+      current = _parents[current];
+    }
+    return null;
+  }
+
+  /// 某个盒子的 padding box 尺寸（绝对定位元素的包含块就是它的 padding box；
+  /// 插件 CSS 里 border 通常只用于描边，padding box 与 border box 差一个描边宽）。
+  _BoxRect? _positionedContentBoxRect(LayoutResult? box) {
+    if (box == null) {
+      return null;
+    }
+    return (width: box.width, height: box.height);
+  }
+
+  /// 初始包含块（视口）。
+  _BoxRect _viewportRect() =>
+      (width: view.viewportWidth, height: view.viewportHeight);
 
   /// 把 LayoutNode 树适配成 lib/layout/absolute.dart 的节点模型。
   ///
@@ -446,7 +564,15 @@ class _PaintTree {
     final ComputedStyle? css = _styles[node.id];
     final LayoutResult? box = _boxes[node.id];
     final ValueContext ctx = css?.context ?? const ValueContext();
-    double? inset(CssDimension? value) => value?.pxOrNull(ctx, percentBase: 0);
+    // 百分比 inset / 尺寸的基数来自 [_containingBases]：水平方向用包含块宽度、
+    // 垂直方向用高度。以前写死 percentBase: 0，于是 top: 100% / left: 50% 全被算成
+    // 0.0（不是 null，不触发 auto 兜底），下拉菜单直接盖在按钮上、居中浮层跑左上角。
+    // 基数不确定时返回 null，让布局层按 auto 处理（CSS 里 auto 才是「未指定」。
+    final ({double w, double h})? base = _percentBases[node.id];
+    double? insetX(CssDimension? value) =>
+        value?.pxOrNull(ctx, percentBase: base?.w);
+    double? insetY(CssDimension? value) =>
+        value?.pxOrNull(ctx, percentBase: base?.h);
     // 内容尺寸只在「还没布局过」的节点上需要（absolute 子树），别对整棵树都算：
     // intrinsicBorderBox 会递归子树，全算一遍是 O(n²)。
     final IntrinsicSize intrinsic =
@@ -454,13 +580,13 @@ class _PaintTree {
     return abs.LayoutNode(
       id: node.id,
       position: _absPositionOf(css?.position),
-      top: inset(css?.top),
-      left: inset(css?.left),
-      right: inset(css?.right),
-      bottom: inset(css?.bottom),
+      top: insetY(css?.top),
+      left: insetX(css?.left),
+      right: insetX(css?.right),
+      bottom: insetY(css?.bottom),
       // 流式布局已经定尺寸的节点用实测值；定位子树尚未布局时退回显式尺寸 / 内容尺寸。
-      width: box?.width ?? inset(css?.width),
-      height: box?.height ?? inset(css?.height),
+      width: box?.width ?? insetX(css?.width),
+      height: box?.height ?? insetY(css?.height),
       intrinsicWidth: box?.width ?? intrinsic.width,
       intrinsicHeight: box?.height ?? intrinsic.height,
       zIndex: css?.zIndex ?? 0,
@@ -565,6 +691,8 @@ class _PaintTree {
     int? parentId, {
     double? containingWidth,
     double? containingHeight,
+    /// 父容器的主轴是否为 row（决定本元素 flex-basis %} 的基数轴）。
+    bool? parentMainAxisIsRow,
   }) {
     final int id = _nextId++;
     _parents[id] = parentId;
@@ -580,12 +708,21 @@ class _PaintTree {
     // 事件派发要的是**原始** props：_attributesOf 会把函数值过滤掉
     //（字符串属性表用不着函数），而命中检测恰恰只认函数。
     _rawProps[id] = element.props;
-    // 本元素的**内容盒宽度**：子元素的百分比尺寸相对它求解（CSS 的包含块
+    // 本元素的**内容盒宽高**：子元素的百分比尺寸相对它求解（CSS 的包含块
     // 语义）。padding/border 在 border-box 下要先扣掉。
+    //
+    // 高度与宽度对称收窄：以前只算 contentWidth、containingHeight 原样透传，
+    // 于是 `height: 120px` 的卡片里 `height: 100%` / `50%` 的子元素会按外层
+    //（最终是视口）高度求解，尺寸离谱。显式高度（含 SVG 的 props 尺寸）收窄
+    // 到本节点的内容盒；没有显式高度时才沿用外层包含块。
+    // 本元素是否 row 主轴（CSS 初始值 row）：子元素的 flex-basis 百分比按它解析。
+    final bool ownMainAxisIsRow = !((style.flexDirection ?? '').trim().toLowerCase())
+        .startsWith('column');
     final LayoutStyle ownStyle = _layoutStyleOf(
       style,
       containingWidth: containingWidth,
       containingHeight: containingHeight,
+      flexMainAxisIsRow: parentMainAxisIsRow,
     );
     final double? declaredWidth = ownStyle.width;
     final double contentWidth = declaredWidth == null
@@ -593,6 +730,12 @@ class _PaintTree {
         : (ownStyle.boxSizingBorderBox
             ? declaredWidth - ownStyle.horizontalInsets
             : declaredWidth);
+    final double? declaredHeight = svgHeight ?? ownStyle.height;
+    final double contentHeight = declaredHeight == null
+        ? (containingHeight ?? view.viewportHeight)
+        : (ownStyle.boxSizingBorderBox
+            ? declaredHeight - ownStyle.verticalInsets
+            : declaredHeight);
     final List<LayoutNode> children = <LayoutNode>[];
     ElementPath? previous;
     for (final ReactElement child in element.children) {
@@ -613,7 +756,9 @@ class _PaintTree {
           childStyle,
           id,
           containingWidth: contentWidth.clamp(0.0, double.infinity),
-          containingHeight: containingHeight,
+          containingHeight: contentHeight.clamp(0.0, double.infinity),
+          // 子元素的 flex-basis 百分比看**本元素**（它的父容器）的主轴。
+          parentMainAxisIsRow: ownMainAxisIsRow,
         ),
       );
     }
@@ -621,6 +766,7 @@ class _PaintTree {
       style,
       containingWidth: containingWidth,
       containingHeight: containingHeight,
+      flexMainAxisIsRow: parentMainAxisIsRow,
     );
     if (layoutStyle.position == 'absolute') {
       _hasPositioned = true;
@@ -701,6 +847,7 @@ class _PaintTree {
     ComputedStyle style, {
     double? containingWidth,
     double? containingHeight,
+    bool? flexMainAxisIsRow,
   }) {
     final ValueContext ctx = style.context;
     // 没有包含块时（树的根）才回退到视口，与 Web 上根元素 % 相对初始包含块一致。
@@ -711,7 +858,22 @@ class _PaintTree {
     double? opt(CssDimension? value) => value?.pxOrNull(ctx, percentBase: pctW);
     double? optV(CssDimension? value) => value?.pxOrNull(ctx, percentBase: pctH);
     final CssDimension? gap = style.gap;
-    return LayoutStyle(
+    final bool borderBox = style.boxSizing != 'content-box';
+    final double insetsW = dim(style.paddingLeft) + dim(style.paddingRight) +
+        dim(style.borderLeftWidth) + dim(style.borderRightWidth);
+    final double insetsH = dim(style.paddingTop) + dim(style.paddingBottom) +
+        dim(style.borderTopWidth) + dim(style.borderBottomWidth);
+    final double? declaredW = opt(style.width);
+    final double? declaredH = optV(style.height);
+    // 本元素自身可用于百分比 gap 的尺寸：显式尺寸优先（border-box 扣内边距），
+    // 没有就退回包含块尺寸。
+    final double ownWidthForPercent =
+        declaredW == null ? pctW : (borderBox ? declaredW - insetsW : declaredW);
+    final double ownHeightForPercent =
+        declaredH == null ? pctH : (borderBox ? declaredH - insetsH : declaredH);
+    final bool isGridDisplay =
+        (style.display ?? '').trim().toLowerCase().endsWith('grid');
+    final LayoutStyle out = LayoutStyle(
       width: opt(style.width),
       height: optV(style.height),
       minWidth: opt(style.minWidth),
@@ -741,15 +903,31 @@ class _PaintTree {
       display: _displayOf(style.display),
       flexDirection: style.flexDirection ?? 'row',
       flexWrap: style.flexWrap ?? 'nowrap',
-      justifyContent: style.justifyContent ?? 'flex-start',
+      // 未声明时的取值取决于 display：
+      //   * flex 容器：CSS 初始值 normal 等价 flex-start（flex.dart 的 switch 落到
+      //     default）；
+      //   * grid 容器：normal 等价 stretch，auto 轨道吃满剩余空间
+      //     （grid.dart 的 _alignTracks 认 normal）。
+      // 不能一起写成 normal —— 布局层不区分容器类型，flex 容器会跟着变。
+      justifyContent: style.justifyContent ??
+          (isGridDisplay ? 'normal' : 'flex-start'),
       alignItems: style.alignItems ?? 'stretch',
       alignSelf: style.alignSelf ?? 'auto',
-      alignContent: style.alignContent ?? 'flex-start',
+      alignContent: style.alignContent ?? (isGridDisplay ? 'normal' : 'flex-start'),
       flexGrow: style.flexGrow ?? 0,
       flexShrink: style.flexShrink ?? 1,
-      flexBasis: opt(style.flexBasis),
-      rowGap: (style.rowGap ?? gap) == null ? null : dim(style.rowGap ?? gap),
-      columnGap: (style.columnGap ?? gap) == null ? null : dim(style.columnGap ?? gap),
+      // 百分比 flex-basis 相对**容器主轴的尺寸**（CSS Flexbox 第 7.2.3 节）。
+      // 主轴由**父容器**的 flex-direction 决定（本元素的 flex-direction 描述的是
+      // 它自己的子项怎么排），所以由调用方按父方向传 flexMainAxisIsRow；
+      // 根节点 / 父容器不是 flex 时按 CSS 初始值 row 取宽度基数。
+      flexBasis: (flexMainAxisIsRow ?? true)
+          ? opt(style.flexBasis)
+          : optV(style.flexBasis),
+
+      // gap 的百分比按容器的**自身**尺寸算：row-gap（块轴）用本元素高度，column-gap
+      // （行内轴）用本元素宽度 —— 既不是包含块，也不是视口。
+      rowGap: _gapPx(style.rowGap ?? gap, ownHeightForPercent, ctx),
+      columnGap: _gapPx(style.columnGap ?? gap, ownWidthForPercent, ctx),
       position: (style.position == 'absolute' || style.position == 'fixed')
           ? 'absolute'
           : 'relative',
@@ -771,7 +949,15 @@ class _PaintTree {
       zIndexApplies: _zIndexApplies(style),
       blocksZIndexPropagation: _createsStackingContext(style),
     );
+    // CSS 初始值是 row：本层若没解析出 flex-direction 也不能留空传给布局层，
+    // 否则 isRowDirection 判成 false 会把 row 容器当成 column（主轴错位）。
+    out.flexDirection = style.flexDirection ?? 'row';
+    return out;
   }
+
+  /// gap 的百分比按容器自身对应轴换算；null 表示未声明。
+  double? _gapPx(CssDimension? value, double base, ValueContext ctx) =>
+      value == null ? null : value.pxOrNull(ctx, percentBase: base) ?? 0;
 
   /// 该样式的 z-index 是否生效（生效才参与兄弟排序）。
   ///
@@ -1259,15 +1445,29 @@ List<BoxShadow>? _shadowsOf(ComputedStyle style, ValueContext ctx) {
 }
 
 /// CSS 行高 → TextStyle.height 所需的倍数。
+///
+/// CSS 的三种写法（CSS 2.1 §10.8）：
+/// * 数字 `1.5`：倍数直接用；
+/// * 长度 `24px`：相对元素自身 font-size 求倍数；
+/// * 百分比 `150%`：**基数是元素自身的计算 font-size**，等价于 1.5 —— 之前没给
+///   percentBase，`pxOrNull` 返回 null，于是静默回退到 1.2。
 double _lineHeightFactor(ComputedStyle style) {
   final double? factor = style.lineHeightFactor;
   if (factor != null && factor > 0) {
     return factor;
   }
   final double fontSize = style.fontSize?.pxOrNull(style.context) ?? 14;
-  final double? lineHeight = style.lineHeight?.pxOrNull(style.context);
-  if (lineHeight != null && lineHeight > 0 && fontSize > 0) {
-    return lineHeight / fontSize;
+  final CssDimension? lineHeight = style.lineHeight;
+  if (lineHeight != null) {
+    // 百分比直接就是倍数（基数 = 自身 fontSize，乘完再除回来等于它自己）。
+    final double? percent = lineHeight.percent;
+    if (percent != null && percent > 0) {
+      return percent / 100.0;
+    }
+    final double? px = lineHeight.pxOrNull(style.context, percentBase: fontSize);
+    if (px != null && px > 0 && fontSize > 0) {
+      return px / fontSize;
+    }
   }
   return 1.2;
 }
@@ -1982,7 +2182,11 @@ class _PluginIconPainter extends CustomPainter {
       if (d is! String) {
         continue;
       }
-      final Path path = _parseSvgPath(d);
+      final Path? path = parseSvgIconPath(d);
+      if (path == null) {
+        // 结构不合法的 path（参数不足 / 未实现命令）：跳过该条，不打断整帧。
+        continue;
+      }
       final bool filled = entry['fill'] == 'currentColor';
       canvas.drawPath(path, filled ? fill : stroke);
     }
@@ -2010,8 +2214,14 @@ double? _viewBoxMember(Map<Object?, Object?> raw, int index) {
   return double.tryParse(parts[index]);
 }
 
-/// 一个够用的 SVG path 解析器（M/L/H/V/C/Z，绝对与相对）。
-Path _parseSvgPath(String d) {
+/// 一个够用的 SVG path 解析器（M/L/H/V/C/S/Q/T/A/Z，绝对与相对）。
+///
+/// 结构不合法（参数个数不足 / 该有数字的地方读到命令字母 / 未实现的命令）时
+/// 返回 null：调用方跳过这条 path，而不是让 paint() 抛异常打断整帧。
+/// 以前 `number()` 直接 `tokens[i++]`：`M0 0 L` 会 RangeError、`C 1 2` 会读到
+/// 下一条命令字母抛 FormatException；S/Q/T/A 又走 default 被静默跳过，图标
+/// 缺笔画却毫无提示。
+Path? parseSvgIconPath(String d) {
   final Path path = Path();
   final List<String> tokens = <String>[
     for (final RegExpMatch m in RegExp(r'[a-zA-Z]|-?\d*\.?\d+(?:e[-+]?\d+)?')
@@ -2022,56 +2232,166 @@ Path _parseSvgPath(String d) {
   double cy = 0;
   double sx = 0;
   double sy = 0;
+  // 上一个控制点（C/S 与 Q/T 的平滑反射用）与上一条命令的大写字母。
+  double ctrlX = 0;
+  double ctrlY = 0;
+  String prev = '';
   String command = '';
   int i = 0;
-  double number() => double.parse(tokens[i++]);
-  bool hasNumber() => i < tokens.length && double.tryParse(tokens[i]) != null;
+  bool bad = false;
 
-  while (i < tokens.length) {
+  /// 读一个数：越界或不是数字 -> 标记 bad（解析到此为止，最终返回 null）。
+  double number() {
+    if (i >= tokens.length) {
+      bad = true;
+      return 0;
+    }
+    final double? value = double.tryParse(tokens[i]);
+    if (value == null) {
+      bad = true;
+      return 0;
+    }
+    i++;
+    return value;
+  }
+
+  while (i < tokens.length && !bad) {
     if (double.tryParse(tokens[i]) == null) {
       command = tokens[i++];
     }
     final bool relative = command.toLowerCase() == command;
-    switch (command.toUpperCase()) {
+    final String upper = command.toUpperCase();
+    switch (upper) {
       case 'M':
-        cx = relative ? cx + number() : number();
-        cy = relative ? cy + number() : number();
+        final double x = number();
+        final double y = number();
+        cx = relative ? cx + x : x;
+        cy = relative ? cy + y : y;
         path.moveTo(cx, cy);
         sx = cx;
         sy = cy;
+        // 后续隐式坐标按 L 处理（SVG 规范）。
         command = relative ? 'l' : 'L';
       case 'L':
-        cx = relative ? cx + number() : number();
-        cy = relative ? cy + number() : number();
+        final double x = number();
+        final double y = number();
+        cx = relative ? cx + x : x;
+        cy = relative ? cy + y : y;
         path.lineTo(cx, cy);
       case 'H':
-        cx = relative ? cx + number() : number();
+        final double x = number();
+        cx = relative ? cx + x : x;
         path.lineTo(cx, cy);
       case 'V':
-        cy = relative ? cy + number() : number();
+        final double y = number();
+        cy = relative ? cy + y : y;
         path.lineTo(cx, cy);
       case 'C':
-        final double c1x = relative ? cx + number() : number();
-        final double c1y = relative ? cy + number() : number();
-        final double c2x = relative ? cx + number() : number();
-        final double c2y = relative ? cy + number() : number();
-        final double x = relative ? cx + number() : number();
-        final double y = relative ? cy + number() : number();
-        path.cubicTo(c1x, c1y, c2x, c2y, x, y);
-        cx = x;
-        cy = y;
+        final double x1 = number();
+        final double y1 = number();
+        final double x2 = number();
+        final double y2 = number();
+        final double x = number();
+        final double y = number();
+        if (bad) break;
+        final double c1x = relative ? cx + x1 : x1;
+        final double c1y = relative ? cy + y1 : y1;
+        final double c2x = relative ? cx + x2 : x2;
+        final double c2y = relative ? cy + y2 : y2;
+        final double ex = relative ? cx + x : x;
+        final double ey = relative ? cy + y : y;
+        path.cubicTo(c1x, c1y, c2x, c2y, ex, ey);
+        ctrlX = c2x;
+        ctrlY = c2y;
+        cx = ex;
+        cy = ey;
+      case 'S':
+        final double x2 = number();
+        final double y2 = number();
+        final double x = number();
+        final double y = number();
+        if (bad) break;
+        // 上一段是 C/S 才反射控制点，否则第一控制点就是当前点。
+        final bool smooth = prev == 'C' || prev == 'S';
+        final double c1x = smooth ? 2 * cx - ctrlX : cx;
+        final double c1y = smooth ? 2 * cy - ctrlY : cy;
+        final double c2x = relative ? cx + x2 : x2;
+        final double c2y = relative ? cy + y2 : y2;
+        final double ex = relative ? cx + x : x;
+        final double ey = relative ? cy + y : y;
+        path.cubicTo(c1x, c1y, c2x, c2y, ex, ey);
+        ctrlX = c2x;
+        ctrlY = c2y;
+        cx = ex;
+        cy = ey;
+      case 'Q':
+        final double qx = number();
+        final double qy = number();
+        final double x = number();
+        final double y = number();
+        if (bad) break;
+        final double c1x = relative ? cx + qx : qx;
+        final double c1y = relative ? cy + qy : qy;
+        final double ex = relative ? cx + x : x;
+        final double ey = relative ? cy + y : y;
+        path.quadraticBezierTo(c1x, c1y, ex, ey);
+        ctrlX = c1x;
+        ctrlY = c1y;
+        cx = ex;
+        cy = ey;
+      case 'T':
+        final double x = number();
+        final double y = number();
+        if (bad) break;
+        final bool smooth = prev == 'Q' || prev == 'T';
+        final double qx = smooth ? 2 * cx - ctrlX : cx;
+        final double qy = smooth ? 2 * cy - ctrlY : cy;
+        final double ex = relative ? cx + x : x;
+        final double ey = relative ? cy + y : y;
+        path.quadraticBezierTo(qx, qy, ex, ey);
+        ctrlX = qx;
+        ctrlY = qy;
+        cx = ex;
+        cy = ey;
+      case 'A':
+        final double rx = number().abs();
+        final double ry = number().abs();
+        final double rotation = number();
+        final double largeArc = number();
+        final double sweep = number();
+        final double x = number();
+        final double y = number();
+        if (bad) break;
+        final double ex = relative ? cx + x : x;
+        final double ey = relative ? cy + y : y;
+        if (ex != cx || ey != cy) {
+          if (rx == 0 || ry == 0) {
+            path.lineTo(ex, ey);
+          } else {
+            // Flutter 的 rotation 就是度、clockwise 对应 sweep=1；半径不足时
+            // arcToPoint 自己按规范放大。
+            path.arcToPoint(
+              Offset(ex, ey),
+              radius: Radius.elliptical(rx, ry),
+              rotation: rotation,
+              largeArc: largeArc != 0,
+              clockwise: sweep != 0,
+            );
+          }
+        }
+        cx = ex;
+        cy = ey;
       case 'Z':
         path.close();
         cx = sx;
         cy = sy;
       default:
-        // 未实现的命令：跳过它的参数，保持解析继续（不抛异常）。
-        while (hasNumber()) {
-          i++;
-        }
+        // 未实现的命令：整条 path 作废（调用方跳过该图标），不能静默缺笔画。
+        bad = true;
     }
+    if (!bad) prev = upper;
   }
-  return path;
+  return bad ? null : path;
 }
 
 /// 诊断入口：把一次渲染里每个节点的 LayoutStyle 关键字段打成文本行。

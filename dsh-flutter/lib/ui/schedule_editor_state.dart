@@ -26,6 +26,22 @@ import 'package:material_ui/material_ui.dart';
 /// 执行位置的三档（原版 TaskEditorDraft.target，TaskEditorFields.tsx:28）。
 enum ScheduleTarget { session, newOnce, newSession }
 
+/// 时间规则的形状（审计 round3 #91）：**显式**记录，不再靠 `dailyTime.isNotEmpty` 猜。
+///
+/// 原版 TimingDraft 本身就带 `frequency` 字段（TaskEditorFields.tsx:25-31 的 TimingDraft），
+/// 本端早先把这一维省掉了，于是「是不是每日规则」只能从 `dailyTime` 是否为空反推：
+/// 一旦 daily 任务的 `time` 缺失（内核序列化差异 / 旧数据缺字段），草稿就退化成一次性，
+/// 保存后把每日循环**静默改写**成某个具体日期的单次任务。显式 kind 彻底断掉这条路。
+///
+/// 只区分本端表单支持的两种形状：每日（daily）与一次性（once，可带日期时间）。
+enum ScheduleTimingKind {
+  /// 每日规则：只关心 `dailyTime`（HH:MM）。
+  daily,
+
+  /// 一次性：关心 `start`（YYYY-MM-DDTHH:MM:SS）。
+  once,
+}
+
 /// 执行位置的 wire 取值（内核 store.h:37-44 的 target_kind）。
 String scheduleTargetWire(ScheduleTarget target) => switch (target) {
       ScheduleTarget.session => 'session',
@@ -75,6 +91,7 @@ class ScheduleEditorDraft {
     this.sessionId = '',
     this.start = '',
     this.dailyTime = '',
+    this.kind = ScheduleTimingKind.once,
   });
 
   final String title;
@@ -90,6 +107,9 @@ class ScheduleEditorDraft {
   /// 每日规则的 HH:MM（原版 draft.dailyTime）。
   final String dailyTime;
 
+  /// 规则形状（审计 round3 #91）。**分支一律看它**，不看 `dailyTime` 空不空。
+  final ScheduleTimingKind kind;
+
   ScheduleEditorDraft copyWith({
     String? title,
     String? prompt,
@@ -97,6 +117,7 @@ class ScheduleEditorDraft {
     String? sessionId,
     String? start,
     String? dailyTime,
+    ScheduleTimingKind? kind,
   }) {
     return ScheduleEditorDraft(
       title: title ?? this.title,
@@ -105,6 +126,7 @@ class ScheduleEditorDraft {
       sessionId: sessionId ?? this.sessionId,
       start: start ?? this.start,
       dailyTime: dailyTime ?? this.dailyTime,
+      kind: kind ?? this.kind,
     );
   }
 }
@@ -124,8 +146,13 @@ Map<String, Object?> scheduleDraftPatch(
   final String prompt = draft.prompt.trim();
   if (title != seed.title.trim()) patch['title'] = title;
   if (prompt != seed.prompt.trim()) patch['prompt'] = prompt;
-  if (draft.start != seed.start || draft.dailyTime != seed.dailyTime) {
-    patch['timing'] = scheduleTimingOf(draft);
+  if (draft.start != seed.start ||
+      draft.dailyTime != seed.dailyTime ||
+      draft.kind != seed.kind) {
+    // timing 不成形时**不下发**（scheduleDraftIssue 已让保存按钮不可点；这里再挡一次，
+    // 免得有别的调用方把 null 写进 patch 变成「timing: null」）。
+    final Map<String, Object?>? timing = scheduleTimingOf(draft);
+    if (timing != null) patch['timing'] = timing;
   }
   if (draft.target != seed.target || draft.sessionId != seed.sessionId) {
     patch['target'] = scheduleTargetRequest(draft);
@@ -169,7 +196,14 @@ bool scheduleTitleTooLong(String title) => title.trim().length > 120;
 
 /// 表单是否可以整体保存（原版 taskDraftIssue:69-85 里手机端能判的部分）：
 ///   * 名称、指令 trim 后不能为空；session 档必须有会话 id（:69）；
-///   * 名称不超过 120 字（:70）。
+///   * 名称不超过 120 字（:70）；
+///   * **时间必须成形**（审计 round3 #90 / #91）：每日档要 `HH:MM`，一次性档要能
+///     解析成真实时刻。
+///
+/// 最后一条是本端新增的：原版 timing 由 TimingDraft 的类型系统保证成形，本端早先
+/// 用字符串暂存又完全不校验，于是「日期被清空/写坏」的表单看起来可保存，保存后
+/// 却被 `scheduleTimingOf` 兜底成 `after_seconds: 0`（立刻执行）。这里把同一份
+/// 判定前置到「能不能点保存」，见 [scheduleTimingOf] 的 null 语义。
 String? scheduleDraftIssue(ScheduleEditorDraft draft) {
   if (draft.title.trim().isEmpty ||
       draft.prompt.trim().isEmpty ||
@@ -177,6 +211,10 @@ String? scheduleDraftIssue(ScheduleEditorDraft draft) {
     return 'incomplete';
   }
   if (scheduleTitleTooLong(draft.title)) return 'invalidTitle';
+  // 时间不成形 -> 与「必填没填」同一档：不允许保存。
+  if (scheduleTimingOf(draft) == null) {
+    return draft.kind == ScheduleTimingKind.daily ? 'invalidTime' : 'invalidStart';
+  }
   return null;
 }
 
@@ -189,16 +227,38 @@ Map<String, Object?> scheduleTargetRequest(ScheduleEditorDraft draft) {
 }
 
 /// 表单的 timing（只取内核 store.h:30-36 支持的五种之一：这里只处理 once/daily）。
-Map<String, Object?> scheduleTimingOf(ScheduleEditorDraft draft) {
-  if (draft.dailyTime.isNotEmpty) {
-    return <String, Object?>{'kind': 'daily', 'time': draft.dailyTime};
+///
+/// **分支看显式的 [ScheduleEditorDraft.kind]，不看 `dailyTime` 空不空**（审计 #91）。
+///
+/// @returns 成形的 timing；输入不成形时返回 **null**。
+///   * 一次性档 `start` 解析不出真实时刻 -> null（审计 #90）。早先这里兜底成
+///     `{'kind': 'after', 'after_seconds': 0}`，等于把「日期坏了」静默改写成「立刻
+///     执行」—— 一个不该现在跑的任务会当场触发。宁可让调用方看到 null。
+///   * 每日档 `dailyTime` 不是 `HH:MM` -> null（审计 #91）。早先这里按
+///     `dailyTime.isNotEmpty` 判分支，daily 任务的 time 一空就落入一次性分支，把每日
+///     循环改写成单次任务；现在 daily 永远走 daily 分支，缺时间就是 null。
+Map<String, Object?>? scheduleTimingOf(ScheduleEditorDraft draft) {
+  if (draft.kind == ScheduleTimingKind.daily) {
+    final String? clock = scheduleDailyClock(draft.dailyTime);
+    if (clock == null) return null;
+    return <String, Object?>{'kind': 'daily', 'time': clock};
   }
   // 一次性：把 start 换算成 RFC3339 UTC（内核 store.cc:851-860 只吃 at.at）。
   final DateTime? at = DateTime.tryParse(draft.start);
-  if (at == null) {
-    return <String, Object?>{'kind': 'after', 'after_seconds': 0};
-  }
+  if (at == null) return null;
   return <String, Object?>{'kind': 'at', 'at': at.toUtc().toIso8601String()};
+}
+
+/// `HH:MM` 是否成形；成形时归一成 `HH:MM`（去掉可能带的 `:SS`），否则 null。
+///
+/// 约束与内核 store.cc 的每日规则解析一致：两位小时 00-23、两位分钟 00-59。
+String? scheduleDailyClock(String dailyTime) {
+  final RegExpMatch? m = RegExp(r'^(\d{2}):(\d{2})(?::\d{2})?$').firstMatch(dailyTime);
+  if (m == null) return null;
+  final int hour = int.parse(m.group(1)!);
+  final int minute = int.parse(m.group(2)!);
+  if (hour > 23 || minute > 59) return null;
+  return '${m.group(1)}:${m.group(2)}';
 }
 
 /// 从库里的一条任务还原成表单（原版 timingFromRecord + taskDraft，
@@ -218,6 +278,9 @@ ScheduleEditorDraft scheduleDraftFromRecord(ScheduleRecordLike task) {
     sessionId: target == ScheduleTarget.session ? task.targetSessionId : '',
     start: start,
     dailyTime: task.kind == 'daily' ? (task.time ?? '') : '',
+    // 审计 #91：**按记录的 kind 显式定形**，而不是等下游看 dailyTime 是否为空。
+    // 这样即使 task.time 缺失，草稿仍自认是 daily，保存时不会退化成一次性任务。
+    kind: task.kind == 'daily' ? ScheduleTimingKind.daily : ScheduleTimingKind.once,
   );
 }
 
@@ -257,25 +320,36 @@ String scheduleDateRowText(String start) => start.length >= 10
 
 /// 时间行显示的文（原版 TaskEditorFields.tsx:147：每日规则 dailyTime + :00，
 /// 否则取 start 第 11 位起）。
+///
+/// 分支看 [kind]（审计 #91）：daily 即使 `dailyTime` 为空也走每日分支（显示空串，
+/// 而不是偷偷换成 start 的时钟）。[kind] 缺省为 once，保持既有调用方的行为。
 String scheduleTimeRowText({
   required String start,
   required String dailyTime,
+  ScheduleTimingKind kind = ScheduleTimingKind.once,
 }) {
-  if (dailyTime.isNotEmpty) return '$dailyTime:00';
+  if (kind == ScheduleTimingKind.daily) {
+    return dailyTime.isEmpty ? '' : '$dailyTime:00';
+  }
   return start.length >= 11 ? start.substring(11) : '';
 }
 
 /// 时间行是否给秒列（原版 TaskEditorFields.tsx:232：seconds 只在非每日规则时为真）。
-bool scheduleTimeRowShowsSeconds({required String dailyTime}) =>
-    dailyTime.isEmpty;
+bool scheduleTimeRowShowsSeconds({
+  required String dailyTime,
+  ScheduleTimingKind kind = ScheduleTimingKind.once,
+}) =>
+    kind == ScheduleTimingKind.once && dailyTime.isEmpty;
 
 /// 日期行选定后写回 start（原版 TaskEditorFields.tsx:222：date + T + clock）。
 String scheduleStartAfterDatePick(
   String start,
   String date, {
   required String dailyTime,
+  ScheduleTimingKind kind = ScheduleTimingKind.once,
 }) {
-  final String clock = scheduleTimeRowText(start: start, dailyTime: dailyTime);
+  final String clock =
+      scheduleTimeRowText(start: start, dailyTime: dailyTime, kind: kind);
   return '${date}T$clock';
 }
 
@@ -285,7 +359,9 @@ ScheduleEditorDraft scheduleAfterTimePick(
   ScheduleEditorDraft draft,
   String time,
 ) {
-  if (draft.dailyTime.isNotEmpty) {
+  // 分支看显式 kind（审计 #91）：daily 缺 time 时选完时钟仍然落在 dailyTime 上，
+  // 不会因为 `dailyTime` 为空就把时钟写进 start、把规则变成一次性。
+  if (draft.kind == ScheduleTimingKind.daily) {
     return draft.copyWith(
       dailyTime: time.length >= 5 ? time.substring(0, 5) : time,
     );

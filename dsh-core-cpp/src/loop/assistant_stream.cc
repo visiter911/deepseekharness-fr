@@ -75,11 +75,19 @@ void AssistantStream::Usage(const Json& usage) {
   chunks_.push_back(Json(std::move(o)));
 }
 
-void AssistantStream::Finish() {
+void AssistantStream::Finish(const std::string& reason_kind, std::int64_t reason_max_tokens) {
   if (finished_) return;
   finished_ = true;
   JsonObject o;
   o.emplace_back("type", Json(std::string("finish")));
+  // 0.4：带终止原因与（仅在调低时）实际上限 —— 客户端 `max-tokens` 判定与
+  // request-finish 的截断重发都读这两个字段。空 kind = 老行为（只发 type）。
+  if (!reason_kind.empty()) {
+    JsonObject reason;
+    reason.emplace_back("kind", Json(reason_kind));
+    if (reason_max_tokens > 0) reason.emplace_back("maxTokens", Json(reason_max_tokens));
+    o.emplace_back("reason", Json(std::move(reason)));
+  }
   chunks_.push_back(Json(std::move(o)));
 }
 

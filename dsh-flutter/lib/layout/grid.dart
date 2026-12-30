@@ -286,6 +286,7 @@ _GridOutput _layoutGridContainer(
     items,
     columns,
     rows.length,
+    columnGap,
     rowGap,
   );
   final _AxisResult rowAxis = _sizeAxis(
@@ -335,8 +336,9 @@ _GridOutput _layoutGridContainer(
       maxHeight: usableH.isFinite ? usableH : double.infinity,
     );
 
+    // ignore: avoid_print
     final double itemW = _resolveItemSize(
-      explicit: styleBorderBoxWidth(childStyle),
+    explicit: styleBorderBoxWidth(childStyle),
       intrinsic: intrinsic.width,
       usable: usableW,
       align: justify,
@@ -677,9 +679,11 @@ List<GridTrack> _expandTracks(
 }
 
 int _autoRepeatCount(List<GridTrack> inner, double available, double gap) {
+  // 百分比轨道的下限要靠容器主轴尺寸换算，所以 available 必须传下去：
+  // repeat(auto-fit, minmax(50%, 1fr)) 传 0 会得到 unit<=0 而被判成 1 次重复。
   var minTrack = 0.0;
   for (final GridTrack track in inner) {
-    minTrack += _trackMinContentPx(track, 0);
+    minTrack += _trackMinContentPx(track, available);
   }
   if (!available.isFinite || available <= 0) {
     return 1;
@@ -793,13 +797,16 @@ List<double> _rowContributions(
   List<_GridItem> items,
   _AxisResult columns,
   int rowCount,
+  double columnGap,
   double rowGap,
 ) {
   final List<double> contrib = List<double>.filled(rowCount, 0);
   for (final _GridItem item in items) {
     final LayoutStyle style = item.style;
+    // 跨列项的可用宽度必须含内部列间距，否则 colSpan>1 的条会少算
+    // (colSpan-1)*columnGap，被误判换行（行高偏大）。
     final double areaW =
-        _spanSize(columns.sizes, item.colStart, item.colSpan, 0);
+        _spanSize(columns.sizes, item.colStart, item.colSpan, columnGap);
     final double marginW = style.marginLeft + style.marginRight;
     final double intrinsicH = styleBorderBoxHeight(style) ??
         intrinsicBorderBox(
@@ -864,7 +871,7 @@ _AxisResult _sizeAxis({
     growable: growable,
     gap: gap,
     available: available,
-    justify: justify ?? 'flex-start',
+    justify: justify ?? 'normal',
   );
 
   return _AxisResult(aligned.sizes, aligned.offsets);
@@ -879,6 +886,10 @@ class _Aligned {
 }
 
 /// 按 justify-content / align-content 分配轨道之外的剩余空间。
+///
+/// 缺省值按 CSS Grid 的初始值 `normal` 解释：对 grid 容器等价于 `stretch`，
+/// 即 auto 轨道吃掉剩余空间（插件里 `grid-template-columns: auto auto` 与
+/// 纯隐式列的容器都依赖这条）。`flex-start` 会把这些轨道压成内容宽。
 _Aligned _alignTracks({
   required List<double> sizes,
   required List<bool> growable,

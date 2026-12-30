@@ -8,7 +8,9 @@ import 'package:flutter/foundation.dart';
 
 import 'bridge_transport.dart';
 import 'diff_hunk.dart';
+import 'inbox_queue.dart';
 import 'models.dart';
+import 'process_groups.dart' show isProcessMember;
 import 'session_stats.dart';
 // 压缩卡的折叠与数据类型（渲染层提供，数据层只在行里存引用）。
 import '../ui/compaction_card.dart';
@@ -18,6 +20,8 @@ import 'question.dart';
 import 'session_info.dart';
 import 'slash_command.dart';
 import 'turn_changes.dart';
+import 'turn_outline.dart' show TurnOutlineEntry, TurnOutlineFolder;
+import '../ui/turn_navigator.dart' show TurnRailItem, mergeTurnRailItems;
 import 'turn_usage.dart';
 import 'user_content.dart' show UserContentParts, splitUserContent;
 import 'trajectory.dart';
@@ -121,6 +125,12 @@ class PluginNeedsRender {
 /// `Bad state: rpc <endpoint>: <code> <message>` 的文本解析
 /// （`plugins_install_page.dart` 的 `_InstallFailure.from`），`toString()`
 /// 与改动前逐字一致。
+/// 一条一元 RPC 的整体超时（连接+响应读取）。
+///
+/// 取值依据：内核的 RPC 都是本地/局域网往返，正常几十毫秒；30s 已经远超任何
+/// 正常值，只用来把「卡死」变成「可报错」（审计 #9）。流式不进这条路径。
+const Duration kRpcOverallTimeout = Duration(seconds: 30);
+
 class DshRpcError extends StateError {
   DshRpcError(
     super.message, {
@@ -329,7 +339,80 @@ class DshClient extends ChangeNotifier {
   ///
   /// 为什么在这算而不在 UI 算：轮次是事件折叠的产物（turn/start 递增），
   /// UI 没有原始事件；而预览截断要用原版同一套阈值，放一处才不会漂。
-  List<({int turn, String prompt, String response})> get turnRailItems {
+  /// `turnOutline` 投影（原版 session-turn-outline 的客户端折叠）。
+  ///
+  /// 原版客户端从 Host 的投影值读它（`turn-rail-items.ts:63-89` 的
+  /// `mergeTurnRailItems(loaded, outline)`）；本内核不推 projection，所以这里
+  /// 按同一套 apply 规则在事件流上折一份（见 `lib/dsh/turn_outline.dart`），
+  /// 字段名与 wire 值完全一致。内核将来补上投影推送时，调用
+  /// [applyTurnOutlineProjection] 即可整体替换，UI 侧无需改动。
+  final TurnOutlineFolder _turnOutlineFolder = TurnOutlineFolder();
+
+  /// 当前 `turnOutline` 投影值（原版 `useProjection('turnOutline')`）。
+  List<TurnOutlineEntry> get turnOutline => _turnOutlineFolder.turns;
+
+  /// 写入 Host 推来的 `turnOutline` 投影值（null = 缺席，按原版回落到折叠结果）。
+  ///
+  /// 原版 `projection.ts` 的 `wire` 值就是 `TurnOutlineEntry[]`；缺席或坏值时
+  /// `turn-rail-items.ts:66-68` 的 `outlineEntries` 返回空表 —— 这里连同
+  /// 「回落」一起表达成 null，UI 侧照旧只用折叠结果。
+  void applyTurnOutlineProjection(Object? wire) {
+    if (wire == null) return;
+    if (_turnOutlineFolder.replaceFromWire(wire)) notifyListeners();
+  }
+
+  /// 轨道条目（原版 `mergeTurnRailItems(loaded, outline)` 的产物）。
+  ///
+  /// 两侧合并：每一轮都来自 Host 的 `turnOutline`（本端是等价折叠），
+  /// 已载入窗口的行提供锚点与更丰富的预览（`loaded = true`）；只在投影里有、
+  /// 当前窗口没有载入的轮是 `loaded = false`（原版 `anchor.kind = 'unloaded'`，
+  /// 点它要先按 seq 分页）。
+  ///
+  /// **不再**把折叠行当成「投影」本身：早先 `turnRailItems` 直接拿聊天行的
+  /// turnId 反推轮号、用行文本截断出预览，既没有 `seq` 锚点，也不遵守原版
+  /// 「只在轮末提交回复预览」的语义（`projection.ts:100-113`）。
+  List<TurnRailItem> get turnRailItems {
+    final List<TurnRailItem> loaded = turnRailItemsFromRows;
+    return mergeTurnRailItems(loaded, turnOutline);
+  }
+
+  /// 已载入窗口的轨道条目（原版 `TurnNavigationItem[]`，snapshot 里的
+  /// prompt / response 预览由 `conversation-nodes/turn-navigation.ts` 提供）。
+  ///
+  /// 口径：该轮首条 user 行作 prompt、**轮末**那条 assistant 行作 response
+  /// （与原版「turn/end 提交最终回复」一致），两者都过原版的两档预算。
+  List<TurnRailItem> get turnRailItemsFromRows {
+    final out = <TurnRailItem>[];
+    var current = '';
+    var prompt = '';
+    var response = '';
+    void flush() {
+      if (current.isEmpty) return;
+      final n = int.tryParse(current.substring(1));
+      if (n == null) return;
+      out.add(TurnRailItem(turn: n, prompt: prompt, response: response));
+    }
+
+    for (final row in _rows) {
+      if (row.turnId != current) {
+        flush();
+        current = row.turnId;
+        prompt = '';
+        response = '';
+      }
+      if (row.kind == ChatRowKind.user && prompt.isEmpty) {
+        prompt = _preview(row.text, 50);
+      } else if (row.kind == ChatRowKind.assistant) {
+        response = _preview(row.text, 120);
+      }
+    }
+    flush();
+    return out;
+  }
+
+  /// （旧的、只从聊天行派生的轨道数据；保留给依赖它的调用方，
+  /// 界面已改用 [turnRailItems]。）
+  List<({int turn, String prompt, String response})> get turnRailItemsLegacy {
     final out = <({int turn, String prompt, String response})>[];
     var current = '';
     var prompt = '';
@@ -576,6 +659,49 @@ class DshClient extends ChangeNotifier {
     );
   }
 
+  /// 置顶会话 id 集合，**顺序即展示顺序**（最近的在前）。
+  ///
+  /// 来源：`workspace/follow` 的 baseline（`pinnedSessionIds`），以及
+  /// `workspace/pinSession` / `workspace/unpinSession` 的返回值（完整集合回填）。
+  /// 归档时内核会同时清掉该会话的置顶（workspace.h:138-141），所以归档成功后
+  /// 本地也要把它摘掉，否则侧栏会留一条指向已归档会话的置顶行。
+  List<String> get pinnedSessionIds => UnmodifiableListView(_pinnedSessionIds);
+
+  /// 置顶集合的可覆写品种（`@visibleForTesting`）。
+  ///
+  /// 为什么做成 getter 而不是直接读字段：与 [visibleSessions] 同一个理由 ——
+  /// 测试里的假客户端覆写它就能注入置顶状态，不必走真 HTTP 的 baseline 帧。
+  @protected
+  @visibleForTesting
+  List<String> get pinnedSessionIdSource => _pinnedSessionIds;
+  final List<String> _pinnedSessionIds = [];
+
+  /// 该会话是否置顶。
+  bool isPinned(String sessionId) => pinnedSessionIdSource.contains(sessionId);
+
+  /// 侧栏行：**置顶的排在最前**（组内仍按 updatedAt 倒序），其余照常。
+  ///
+  /// 原版把置顶做成独立分组（`tree.ts` 的 pinned group）；本内核的侧栏是平铺列表，
+  /// 用「置顶段 + 其余段」等价表达，行本身不变，只是顺序与图钉标记不同。
+  List<SessionInfo> get orderedVisibleSessions {
+    final rows = visibleSessions;
+    final pinnedIds = pinnedSessionIdSource;
+    if (pinnedIds.isEmpty) return rows;
+    final pinned = <SessionInfo>[];
+    final rest = <SessionInfo>[];
+    for (final row in rows) {
+      (pinnedIds.contains(row.id) ? pinned : rest).add(row);
+    }
+    // 置顶段按**置顶集合的顺序**（最近的在前），不是按 updatedAt —— 否则
+    // 「刚置顶的行」会立刻掉到组内末尾，用户看不到自己的动作。
+    final byId = {for (final row in pinned) row.id: row};
+    final orderedPinned = <SessionInfo>[
+      for (final id in pinnedIds)
+        if (byId.containsKey(id)) byId[id]!,
+    ];
+    return UnmodifiableListView<SessionInfo>([...orderedPinned, ...rest]);
+  }
+
   /// 轨迹行：由同一批事件并行折叠出来。
   ///
   /// 原版轨迹页只读自己的投影（`TrajectorySnapshot`），不读聊天快照；
@@ -610,6 +736,42 @@ class DshClient extends ChangeNotifier {
   List<WorkspaceInfo> get workspaces => UnmodifiableListView(_workspaces);
   final List<WorkspaceInfo> _workspaces = [];
 
+  /// 各工作区的默认环境（原版 `IWorkspaces.environments`，0.4 新增）。
+  ///
+  /// 数据来自 `workspace/follow` 的 `baseline.environments[]`（必填，与 `items`
+  /// 一一对应）以及增量 `environment` / `environmentRemoved`
+  /// （`api/workspace-controller/src/types.ts` 的 `WorkspaceFollowIncrement`）。
+  ///
+  /// 只保留下发给本端的那些工作区的环境（0.4 指南第 2 条：「调用方只收到
+  /// 下发给它的那些 Workspace 的环境」）——孤儿环境在读 baseline 时按
+  /// `items[].defaultEnvironmentId` 过滤掉。
+  Map<String, EnvironmentInfo> get environments =>
+      Map<String, EnvironmentInfo>.unmodifiable(_environments);
+  final Map<String, EnvironmentInfo> _environments = <String, EnvironmentInfo>{};
+
+  /// 某个工作区的默认环境；不存在（还没收到 baseline / 环境被删）时为 null。
+  EnvironmentInfo? environmentOf(String workspaceId) {
+    for (final w in _workspaces) {
+      if (w.id == workspaceId) return _environments[w.defaultEnvironmentId];
+    }
+    return null;
+  }
+
+  /// 某个工作区的主目录（默认环境 `resources.first.path`）。
+  ///
+  /// 0.4 起这是「新会话的起点」（指南：`path` 就是默认环境的主目录，
+  /// 内核 `WorkspaceView::ToJson` 用 `MainDirectory()` 填它）；环境还没到时
+  /// 回落到 `WorkspaceView.path`，与旧版行为一致。
+  String? mainDirectoryOf(String workspaceId) {
+    for (final w in _workspaces) {
+      if (w.id != workspaceId) continue;
+      final env = _environments[w.defaultEnvironmentId];
+      final main = env?.mainDirectory ?? '';
+      return main.isNotEmpty ? main : (w.path.isEmpty ? null : w.path);
+    }
+    return null;
+  }
+
   /// 当前选中的工作区 id；null 表示还没选。
   String? get selectedWorkspaceId => _selectedWorkspaceId;
   String? _selectedWorkspaceId;
@@ -638,11 +800,55 @@ class DshClient extends ChangeNotifier {
   WebSocket? _ws;
   String? _followStreamId;
   bool _closed = false;
+
+  /// 连接代数：每次建/拆 ws **自增**，socket 回调只认自己那一代（审计 #2）。
+  ///
+  /// 为什么必须要有：`reconnect()` 关掉旧 ws 后立刻建新的，而旧 socket 的
+  /// `onDone`/`onError` 是**异步**投递的 —— 它可能在**新连接已经成功之后**才跑，
+  /// 于是把状态改成 disconnected、把状态栏写成「连接已关闭」，界面说断了但实际
+  /// 连着；更糟的是旧 socket 排队中的帧还会继续进 `_onFrame`，把旧会话内容折进
+  /// 新会话。给每个 ws 捕获建立时的代数，回调里先比对，不等就直接丢。
+  int _generation = 0;
   int _rpcId = 0;
 
   // ---- 会话自动续跑（原版 session-auto-resume 的 `sessionAutoResume` 命名空间）----
 
   /// 最新一帧视图；null = 卡片不显示（原版 `mount.ts:32` 的 snapshot 初值）。
+  /// 待发队列（inbox 投影的 next-turn + next-step）。
+  ///
+  /// 内核推 `{type:'inbox', value:{'next-turn':[…],'next-step':[…]}}` 时整份替换；
+  /// 不推就恒为空（`QueueDock` 走「rowCount === 0 → 整块不画」）。
+  List<InboxItem> _inbox = const <InboxItem>[];
+
+  /// `session/resumeQueue` 是否在途（防重入，审计 L10）。
+  bool _resumeQueueInFlight = false;
+
+  // ---- 取消抑制闩锁（复审返工）----
+  //
+  // 早先用的是「cancel 后 3 秒时间窗」，被判出两个毛病：
+  //   1. 本地时钟的 3 秒可能在**真实 turn 尚未结束前**就过期 → 抑制提前失效，
+  //      队列被立刻拉起，用户按的「停止」失效；
+  //   2. 重连后重新收到 snapshot 时窗口可能早就过了 → 刚被用户停止的队列又被
+  //      自动拉起。
+  //
+  // 现在改成**闩锁**：用户按下取消就置位，此后自动恢复一律不触发，直到用户
+  // 做出**显式新动作**（发新消息 / 显式点恢复）才解除。这样「停止」的语义是
+  // 稳定的、与本地时钟无关，也不会被一次 snapshot 绕过。
+  bool _cancelSuppressResume = false;
+
+  /// 用户是否已按下取消、且之后还没做出显式新动作（自动恢复被抑制中）。
+  bool get resumeSuppressed => _cancelSuppressResume;
+
+  /// 解除取消抑制（用户显式新动作或显式恢复时调用）。
+  void clearResumeSuppression() {
+    if (!_cancelSuppressResume) return;
+    _cancelSuppressResume = false;
+    notifyListeners();
+  }
+
+  /// 队列条数据（`QueueDock.items` 的来源）。
+  List<InboxItem> get inbox => _inbox;
+
   AutoResumeView? _autoResumeView;
 
   /// watch 流的 streamId；null = 没有打开的流。
@@ -840,6 +1046,11 @@ class DshClient extends ChangeNotifier {
   /// @param token 启动 token
   /// @return 成功时返回 null，失败返回错误描述
   Future<String?> connect(String token) async {
+    // 审计 #10：上一次连接留下的 HttpClient 必须先关掉再建新的。
+    // 早先失败路径（凭据交换/建会话/开流任一失败）直接 `return`，`_http` 既没关也
+    // 没置空 —— 于是「已连接」判据 `_http != null` 恒真，十几个入口会照常发请求；
+    // 再次 connect 又会直接覆盖旧的 HttpClient，套接字池泄漏。
+    _teardownTransport();
     try {
       debugPrint('[dsh] connect baseUrl=$baseUrl bridge=${bridgeTransport != null}');
       // 三态进 connecting（原版 connection.ts:185 的 emitState('connecting')
@@ -866,7 +1077,10 @@ class DshClient extends ChangeNotifier {
         _setStatus('交换凭据…');
         final cookie = await _exchangeCookie(token);
         debugPrint('[dsh] cookie=${cookie == null ? "null" : "got"}');
-        if (cookie == null) return '凭据交换失败';
+        if (cookie == null) {
+          _teardownTransport();
+          return '凭据交换失败';
+        }
         _cookie = cookie;
       }
 
@@ -876,7 +1090,10 @@ class DshClient extends ChangeNotifier {
 
       _setStatus('创建会话…');
       final sid = await _createSession();
-      if (sid == null) return '会话创建失败';
+      if (sid == null) {
+        _teardownTransport();
+        return '会话创建失败';
+      }
       _sessionId = sid;
 
       _setStatus('打开事件流…');
@@ -900,8 +1117,35 @@ class DshClient extends ChangeNotifier {
       // 一次失败就是 disconnected，等用户点「立即重连」）。
       setConnectionState(DshConnectionState.disconnected);
       _setStatus('连接失败: $e');
+      // 失败时必须把半建成的**网络载体**拆干净（审计 #10）。
+      //
+      // 但只有在**本地模式**才连 `_http` 一起清：远控（bridge）下 `_http` 不是
+      // 真的 HTTP 客户端，而是本类内部的「已就绪」标记（见上面 :1017-1025 的
+      // 注释）—— 桥接的会话列表/重命名等一元调用走传输层，本来就不需要它。
+      // 若在这里一起清掉，浏览器的 mux 打不开时 `bridge.invoke` 明明可用，
+      // 上层却会全部回「未连接」（r11_bridge_sessions_test 实测会挂）。
+      _generation++;
+      _ws?.close();
+      _ws = null;
+      if (bridgeTransport == null) {
+        // 本地模式：`_http` 是真载体，失败后必须关闭并置空，否则「未连接」判据失真。
+        _http?.close(force: true);
+        _http = null;
+      }
       return e.toString();
     }
+  }
+
+  /// 拆掉半建成/失效的连接载体（审计 #10）。
+  ///
+  /// 语义：关 ws、关 HttpClient、两者都置空，并自增代数让在途回调作废。
+  /// 幂等 —— 没连上也随便调。**不**动 `_closed`、不动三态、不动会话数据。
+  void _teardownTransport() {
+    _generation++;
+    _ws?.close();
+    _ws = null;
+    _http?.close(force: true);
+    _http = null;
   }
 
   /// `/?token=` 换 Cookie；`/connect` 在新版内核上也支持，按顺序试。
@@ -991,13 +1235,52 @@ class DshClient extends ChangeNotifier {
       'method': endpoint,
       'payload': {'args': args},
     });
+    // 审计 #9：整条 RPC 必须有超时与兜底，否则内核/桥卡住时调用方永远挂起，
+    // 而返回 HTML 错误页时 jsonDecode 抛的 `FormatException` 会被各调用方
+    // `catch (e) => e.toString()` 变成一句谁也看不懂的格式错误。
     final req = await _http!.postUrl(Uri.parse('$baseUrl/api/$endpoint'));
     req.headers.set('content-type', 'application/json');
     if (_cookie.isNotEmpty) req.headers.set('cookie', _cookie);
     req.add(utf8.encode(body));
-    final res = await req.close();
-    final text = await res.transform(utf8.decoder).join();
-    final decoded = jsonDecode(text) as Map<String, dynamic>;
+    final HttpClientResponse res;
+    final String text;
+    try {
+      res = await req.close().timeout(kRpcOverallTimeout);
+      text = await res.transform(utf8.decoder).join().timeout(kRpcOverallTimeout);
+    } on TimeoutException {
+      throw DshRpcError(
+        'rpc $endpoint: 超时（${kRpcOverallTimeout.inSeconds}s）',
+        endpoint: endpoint,
+        code: 'gateway/timeout',
+      );
+    } on IOException catch (e) {
+      throw DshRpcError('rpc $endpoint: 网络错误 $e',
+          endpoint: endpoint, code: 'gateway/network');
+    }
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      // 非 2xx：把正文（可能是一页 HTML）截一小段放进消息，便于排查。
+      final String brief = text.length > 200 ? '${text.substring(0, 200)}…' : text;
+      throw DshRpcError(
+        'rpc $endpoint: HTTP ${res.statusCode} $brief',
+        endpoint: endpoint,
+        code: 'gateway/http-error',
+        details: <String, dynamic>{'status': res.statusCode},
+      );
+    }
+    final Map<String, dynamic> decoded;
+    try {
+      final Object? parsed = jsonDecode(text);
+      if (parsed is! Map<String, dynamic>) throw const FormatException('not a JSON object');
+      decoded = parsed;
+    } on FormatException {
+      final String brief = text.length > 200 ? '${text.substring(0, 200)}…' : text;
+      throw DshRpcError(
+        // 服务端回了 HTTP 200 但不是 JSON：通常是代理/网关的错误页。
+        'rpc $endpoint: bad response $brief',
+        endpoint: endpoint,
+        code: 'gateway/bad-response',
+      );
+    }
     final result = decoded['result'] as Map<String, dynamic>?;
     if (result == null) throw StateError('rpc $endpoint: no result');
     if (result['ok'] != true) {
@@ -1488,11 +1771,21 @@ class DshClient extends ChangeNotifier {
             '${baseUrl.replaceFirst('http', 'ws')}/api/remote.mux',
             headers: {if (_cookie.isNotEmpty) 'cookie': _cookie},
           );
+    // **本代代数**：下面所有回调都只认这一代（审计 #2）。
+    // 旧 socket 在 reconnect 之后迟到的 onDone/onError/frame 一律丢弃。
+    final int gen = ++_generation;
     _ws = ws;
     ws.listen(
-      _onFrame,
-      onDone: _onSocketDone,
+      (dynamic data) {
+        if (gen != _generation) return;
+        _onFrame(data);
+      },
+      onDone: () {
+        if (gen != _generation) return;
+        _onSocketDone();
+      },
       onError: (Object e) {
+        if (gen != _generation) return;
         // 载体断了：三态进 disconnected（原版把 generation 丢失后的
         // 重试前状态发成 'connecting'、彻底不可用时是 'disconnected'，
         // 见 connection.ts:167-185；这里没有自动重试循环，所以直接落
@@ -1644,7 +1937,9 @@ class DshClient extends ChangeNotifier {
     setConnectionState(DshConnectionState.connecting);
     _setStatus('正在重连…');
     // 丢在途的那一代：旧 ws 不再推帧，旧 HttpClient 的连接也放掉。
-    // 与 dispose 的两句同源（:3100-3101），只是不清 _closed。
+    // 与 dispose 的两句同源，只是不清 _closed。
+    // **代数自增**：旧 socket 的 onDone/onError 与新连接无关，必须作废（审计 #2）。
+    _generation++;
     _ws?.close();
     _ws = null;
     _http?.close(force: true);
@@ -1660,8 +1955,19 @@ class DshClient extends ChangeNotifier {
     }
   }
 
+  /// 测试抓手：把一条 wire 帧喂给本客户端（与 WS 收到的字符串同一条路径）。
+  ///
+  /// 生产代码只经 [_onFrame] 调用；这里只是给 `test/` 开一个口，
+  /// 免得用假 WebSocket 拼帧把用例变复杂。
+  @visibleForTesting
+  void feedFrameForTest(String frame) => _onFrame(frame);
+
   /// 处理一条 WebSocket 文本帧。
   void _onFrame(dynamic data) {
+    // dispose 之后到达的帧必须直接丢弃（审计 #8）：控制器已 close，
+    // 往它上面 add 会抛 `StateError: Cannot add event after closing`，
+    // 而那是未捕获的异步错误（整进程被打红）。
+    if (_closed) return;
     if (data is! String) return;
     Map<String, dynamic> frame;
     try {
@@ -1691,6 +1997,17 @@ class DshClient extends ChangeNotifier {
           }
           break;
         }
+        // 审计 #3：其余流帧一律按 **follow 流 id** 校验。
+        // switchSession 发 cancel 后立即清行、换 sessionId、开新流；旧 follow 流
+        // 已经在途的 `snapshot`/`event` 帧会在切换之后才到达 —— 不校验就会把
+        // **旧会话**的快照重放进新会话（清空新行、并推进 _cursor，让新会话真正的
+        // 事件被当成重复丢弃）。
+        final Object? sid = frame['streamId'];
+        final String? follow = _followStreamId;
+        if (follow != null && sid is String && sid != follow) {
+          // 只放行“没有 streamId”的帧（少数内部推送不带），带 id 且对不上一律丢。
+          break;
+        }
         _onItem(asMap(frame['value']));
         break;
       case 'error':
@@ -1707,8 +2024,10 @@ class DshClient extends ChangeNotifier {
             _autoResumeStreamEnded();
             break;
           }
-          if (streamId.startsWith('follow')) {
-            _switching = false;
+          // 审计 #13：只认**当前** follow 流（早先按 `startsWith('follow')` 判，
+          // 旧会话迟到的 error 也会把新会话的 _switching 清掉）。
+          if (streamId.isNotEmpty && streamId == _followStreamId) {
+            _onFollowStreamClosed(streamId, '切换会话失败: $code $message');
             _rows.add(
               ChatRow(
                 id: 'e:switch:${DateTime.now().microsecondsSinceEpoch}',
@@ -1739,11 +2058,30 @@ class DshClient extends ChangeNotifier {
         // `Engine::OpenAutoResumeWatch` :243-248 的 end 帧）。
         if (frame['streamId'] == _autoResumeStreamId) {
           _autoResumeStreamEnded();
+          break;
         }
+        // 审计 #13：follow 流被服务端**正常** end（会话被归档/删除、内核重启）
+        // 时也要收尾。早先只处理 error，正常 end 会让 _switching 永远为真，
+        // 界面停在「正在载入会话」上不再出来。
+        _onFollowStreamClosed(frame['streamId'] as String? ?? '', 'follow 流已结束');
         break;
       default:
         break;
     }
+  }
+
+  /// follow 流结束/出错时的统一收尾（审计 #13）。
+  ///
+  /// 只处理「确实是当前 follow 流」的那些帧：旧会话的迟到 end 不该影响新会话。
+  void _onFollowStreamClosed(String streamId, String why) {
+    final String? follow = _followStreamId;
+    if (follow == null || streamId != follow) return;
+    _switching = false;
+    // follow 已经没了，指针一并清掉：否则后续 `sid != _followStreamId` 的判定
+    // 会把**新**打开的流的帧也当成「不匹配」丢掉。
+    _followStreamId = null;
+    _setStatus(why);
+    notifyListeners();
   }
 
   // -------------------------------------------------------------- 交互问答
@@ -2051,6 +2389,12 @@ class DshClient extends ChangeNotifier {
       notifyListeners();
       return null;
     } catch (e) {
+      // 审计 #12：作答失败必须**恢复** wait 流与倒计时。
+      // 早先这里只返回错误串：wait 流已被关、倒计时定时器已取消，而
+      // `_pendingQuestion` 仍非空 —— 面板照旧显示这道题，但剩余时间冻在取消前的
+      // 数值不再走动，用户也收不到内核后续的结算帧（例如别处答完/超时）。
+      // 恢复后语义回到「什么都没发生」：题目还在、倒计时继续、还能再答一次。
+      if (q.agentId.isNotEmpty) _openWaitStream(q.agentId, q.callId);
       return e.toString();
     }
   }
@@ -2102,6 +2446,14 @@ class DshClient extends ChangeNotifier {
       case 'remove':
         _onWorkspaceRemove(value);
         break;
+      // 0.4 新增两种增量（`api/workspace-controller/src/types.ts` 的
+      // `WorkspaceFollowIncrement`）：环境资源被替换 / 环境被删。
+      case 'environment':
+        _onWorkspaceEnvironment(value);
+        break;
+      case 'environmentRemoved':
+        _onWorkspaceEnvironmentRemoved(value);
+        break;
       case 'replace':
         _onWorkspaceBaseline(value);
         break;
@@ -2120,6 +2472,12 @@ class DshClient extends ChangeNotifier {
       // {type:'kernel/dataChanged', kind, sessionId?, goalId?, eventType?}
       case 'kernel/dataChanged':
         _onKernelDataChanged(value);
+        break;
+      // inbox 投影（原版 `useProjection('inbox')`）。契约见 `dsh/inbox_queue.dart`；
+      // 内核不推这一帧时「待发队列」恒为空，`QueueDock` 整块不画。
+      case 'inbox':
+        _inbox = inboxFromValue(value['value'] ?? value['inbox']);
+        notifyListeners();
         break;
       default:
         break;
@@ -2152,7 +2510,15 @@ class DshClient extends ChangeNotifier {
 
   /// `workspace/follow` 的 baseline：`{items:[WorkspaceView], archivedSessionIds, pinnedSessionIds}`。
   void _onWorkspaceBaseline(Map<String, dynamic> value) {
-    final items = value['items'] as List? ?? const [];
+    // 线上形状与 `WorkspaceBaseline` 的字段名**不完全同层**：内核把
+    // `{type:'baseline', items, environments}` 整块放进 item 帧的 `value`
+    // （`dsh-core-cpp/src/core/engine.cc:2229-2246`），所以 `items` 在
+    // `value['items']`；但旧版内核/少数网关还会再包一层 `value`，这里两种都认。
+    Map<String, dynamic> root = value;
+    if (value['items'] is! List && value['value'] is Map) {
+      root = Map<String, dynamic>.from(value['value'] as Map);
+    }
+    final items = root['items'] as List? ?? const [];
     _workspaces
       ..clear()
       ..addAll(
@@ -2160,6 +2526,26 @@ class DshClient extends ChangeNotifier {
             .map((e) => WorkspaceInfo.fromJson(asMap(e)))
             .where((w) => w.id.isNotEmpty),
       );
+    // 0.4：`baseline.environments` 与 `items` 同序、必填（指南第 2 条），
+    // 每个 item 的 `defaultEnvironmentId` 指向其中一条。
+    // 只收集「当前列出的工作区确实持有的」环境：孤儿环境不下发也不保留。
+    // 0.4 rc.1：置顶集合随 baseline 下发（`{archivedSessionIds, pinnedSessionIds}`，
+    // dsh-core-cpp/src/workspace/workspace.cc:448）。顺序即展示顺序，最近的在前。
+    final rawPinned = root['pinnedSessionIds'] as List? ?? const [];
+    _pinnedSessionIds
+      ..clear()
+      ..addAll(rawPinned.whereType<String>().where((id) => id.isNotEmpty));
+    final rawEnvs = root['environments'] as List? ?? const [];
+    final parsed = <String, EnvironmentInfo>{};
+    for (final e in rawEnvs) {
+      final env = EnvironmentInfo.fromJson(asMap(e));
+      if (env.id.isNotEmpty) parsed[env.id] = env;
+    }
+    _environments.clear();
+    for (final w in _workspaces) {
+      final env = parsed[w.defaultEnvironmentId];
+      if (env != null) _environments[w.defaultEnvironmentId] = env;
+    }
     // 没选过就默认第一个：原版会 `workspace/initializeDefault`，
     // 这里退一步——直接选 baseline 首项，省一次 RPC。
     _selectedWorkspaceId ??= _workspaces.isEmpty ? null : _workspaces.first.id;
@@ -2170,6 +2556,15 @@ class DshClient extends ChangeNotifier {
     final ws = asMap(value['workspace']);
     final info = WorkspaceInfo.fromJson(ws);
     if (info.id.isEmpty) return;
+    _applyWorkspaceUpsert(info);
+    notifyListeners();
+  }
+
+  /// 把一行 WorkspaceView 落到本地清单（增量 `upsert` 与 `workspace/edit` 共用）。
+  ///
+  /// 0.4：`defaultEnvironmentId` 若指向一个本地还没有的环境，不动 [_environments]，
+  /// 等 `environment` 增量或下一次 baseline 补齐——绝不编造空环境。
+  void _applyWorkspaceUpsert(WorkspaceInfo info) {
     final idx = _workspaces.indexWhere((w) => w.id == info.id);
     if (idx >= 0) {
       _workspaces[idx] = info;
@@ -2177,17 +2572,75 @@ class DshClient extends ChangeNotifier {
       _workspaces.add(info);
     }
     _selectedWorkspaceId ??= info.id;
+    _pruneOrphanEnvironments();
+  }
+
+  /// 丢掉不再被任何工作区持有的环境（工作区被删 / 换了默认环境）。
+  void _pruneOrphanEnvironments() {
+    final held = <String>{
+      for (final w in _workspaces)
+        if (w.defaultEnvironmentId.isNotEmpty) w.defaultEnvironmentId,
+    };
+    final orphans = <String>[];
+    for (final id in _environments.keys) {
+      if (!held.contains(id)) orphans.add(id);
+    }
+    for (final id in orphans) {
+      _environments.remove(id);
+    }
+  }
+
+  /// RPC 失败的可读文案：内核 `error.message` 已经可读，`details.message` 更具体。
+  /// （与 [_uploadErrorText] 同一口径，只是那份领了 Object 且专供上传。）
+  String _rpcErrorText(DshRpcError e) {
+    final Map<String, dynamic> details = e.details ?? const <String, dynamic>{};
+    final String detailMessage = details['message'] as String? ?? '';
+    if (detailMessage.isNotEmpty) return detailMessage;
+    if (e.message.isNotEmpty) return e.message;
+    return e.code ?? '未知错误';
+  }
+
+  /// 增量 `environment`：某环境的资源被替换（`workspace/updateEnvironment` 的
+  /// 结果也走这里）。按 `environmentId` 覆盖本地那一份。
+  ///
+  /// 不是本端任何工作区默认环境的（未下发给本端）就忽略——但若本端正持有它
+  /// 就照常更新，保证「先 updateEnvironment 再收到本端工作区的环境」也新鲜。
+  void _onWorkspaceEnvironment(Map<String, dynamic> value) {
+    final env = EnvironmentInfo.fromJson(asMap(value['environment']));
+    if (env.id.isEmpty) return;
+    final held = _environments.containsKey(env.id) ||
+        _workspaces.any((w) => w.defaultEnvironmentId == env.id);
+    if (!held) return;
+    _environments[env.id] = env;
     notifyListeners();
+  }
+
+  /// 增量 `environmentRemoved`：工作区被删时先推它的环境。
+  void _onWorkspaceEnvironmentRemoved(Map<String, dynamic> value) {
+    final id = value['environmentId'] as String? ?? '';
+    if (id.isEmpty) return;
+    if (_environments.remove(id) != null) notifyListeners();
   }
 
   void _onWorkspaceRemove(Map<String, dynamic> value) {
     final id = value['workspaceId'] as String? ?? '';
     if (id.isEmpty) return;
+    _applyWorkspaceRemoved(id);
+    notifyListeners();
+  }
+
+  /// 摘掉一个工作区行并维护选中与环境（增量 `remove` 与 `workspace/delete` 共用）。
+  ///
+  /// 选中项被删时回落到第一项（`_onWorkspaceRemove` 原本就这口径）；环境按
+  /// 默认环境归属清理，孤儿环境一并丢掉。
+  void _applyWorkspaceRemoved(String id) {
     _workspaces.removeWhere((w) => w.id == id);
     if (_selectedWorkspaceId == id) {
       _selectedWorkspaceId = _workspaces.isEmpty ? null : _workspaces.first.id;
     }
-    notifyListeners();
+    // 工作区没了，它的默认环境也不再有人持有：丢掉（内核在删工作区时也会
+    // 补推 `environmentRemoved`，两条路径结果一致，不做特例）。
+    _pruneOrphanEnvironments();
   }
 
   /// 选定工作区（只影响本地选择；新建会话时随 `session/create` 一起下发）。
@@ -2238,6 +2691,129 @@ class DshClient extends ChangeNotifier {
     return createWorkspace(path);
   }
 
+
+  /// `workspace/delete`：只删工作区注册与它的环境（**不删目录、不删会话**）。
+  ///
+  /// args：内核注册形状是 **`kFlat`**（`endpoints.cc:288`），即 args 就是
+  /// `{workspaceId}` 本身，**绝不能**再包 `request` 层 —— Router 在进 handler
+  /// 之前就会把带 `request` 键的 kFlat 请求拒成 `unexpected "request"`。
+  /// （早先这里发 `{request:{workspaceId}}`，真机 100% 失败，见审计 L1。）
+  ///
+  /// 返回 `{deleted: true}`；成功时本地**立即**摘掉该行并清理它的环境、把选中
+  /// 回落到第一项（不依赖 follow 的 remove / environmentRemoved 先到）。
+  /// 失败返回内核的错误消息（未知 id 是 `workspace/not-found`）。
+  Future<({bool deleted, String? error})> deleteWorkspace(
+    String workspaceId,
+  ) async {
+    if (workspaceId.isEmpty) {
+      return (deleted: false, error: '工作区 id 为空');
+    }
+    try {
+      final v = await rpc('workspace/delete', <String, dynamic>{
+        'workspaceId': workspaceId,
+      });
+      final bool deleted = v['deleted'] == true;
+      if (!deleted) {
+        return (deleted: false, error: '内核未确认删除');
+      }
+      _applyWorkspaceRemoved(workspaceId);
+      notifyListeners();
+      return (deleted: true, error: null);
+    } on DshRpcError catch (e) {
+      return (deleted: false, error: _rpcErrorText(e));
+    } catch (e) {
+      return (deleted: false, error: e.toString());
+    }
+  }
+
+  // ---------------------------------------------- 工作区编辑（0.4）
+
+  /// `workspace/edit`：改某个工作区的标题（0.4 允许与其它工作区同名）。
+  ///
+  /// args：内核注册形状是 **`kFlat`**（`endpoints.cc:283`），即 `{workspaceId, title}`
+  /// 两个**并列**键；不能套 `request` 层，也不能把 workspaceId 放在外层、title 塞
+  /// 进 `request` —— 两种写法都会被 Router 判 `unexpected "request"`。
+  ///
+  /// 返回 `{workspace: WorkspaceView}`；失败返回内核的错误消息。
+  Future<({WorkspaceInfo? workspace, String? error})> editWorkspace(
+    String workspaceId, {
+    required String title,
+  }) async {
+    if (workspaceId.isEmpty) {
+      return (workspace: null, error: '工作区 id 为空');
+    }
+    try {
+      final v = await rpc('workspace/edit', <String, dynamic>{
+        'workspaceId': workspaceId,
+        'title': title,
+      });
+      final ws = WorkspaceInfo.fromJson(asMap(v['workspace']));
+      if (ws.id.isEmpty) {
+        return (workspace: null, error: '内核未返回工作区');
+      }
+      _applyWorkspaceUpsert(ws);
+      notifyListeners();
+      return (workspace: ws, error: null);
+    } on DshRpcError catch (e) {
+      return (workspace: null, error: _rpcErrorText(e));
+    } catch (e) {
+      return (workspace: null, error: e.toString());
+    }
+  }
+
+  /// `workspace/updateEnvironment`：替换某环境的资源（有序非空 `{kind:'dir',path}`）。
+  ///
+  /// args：内核注册形状是 **`kFlat`**（`endpoints.cc:284-285`），即
+  /// `{environmentId, resources}` 两个并列键，**不套** `request` 层。
+  /// 返回 `{environment: EnvironmentView}`；失败返回错误码对应的可读消息
+  /// （`workspace/environment-resources-invalid` / `workspace/environment-not-found`）。
+  Future<({EnvironmentInfo? environment, String? error})> updateWorkspaceEnvironment(
+    String environmentId, {
+    required List<EnvironmentResource> resources,
+  }) async {
+    if (environmentId.isEmpty) {
+      return (environment: null, error: '环境 id 为空');
+    }
+    try {
+      final v = await rpc('workspace/updateEnvironment', <String, dynamic>{
+        'environmentId': environmentId,
+        'resources': <Object?>[for (final r in resources) r.toJson()],
+      });
+      final env = EnvironmentInfo.fromJson(asMap(v['environment']));
+      if (env.id.isEmpty) {
+        return (environment: null, error: '内核未返回环境');
+      }
+      _environments[env.id] = env;
+      notifyListeners();
+      return (environment: env, error: null);
+    } on DshRpcError catch (e) {
+      return (environment: null, error: _rpcErrorText(e));
+    } catch (e) {
+      return (environment: null, error: e.toString());
+    }
+  }
+
+  /// `workspace/checkResources`：报告哪些资源在当前 Host 上不可用。
+  ///
+  /// args：内核 `Engine::WorkspaceCheckResources`（`endpoints.cc:1717-1744`），
+  /// 返回 `{unavailable: [{kind,path}]}`，按入参顺序。列表不必属于任何已存环境。
+  /// 失败（内核不接受该入参）返回空表——不可用提示只是辅助，不该让对话框崩。
+  Future<List<EnvironmentResource>> checkWorkspaceResources(
+    List<EnvironmentResource> resources,
+  ) async {
+    try {
+      final v = await rpc('workspace/checkResources', {
+        'resources': <Object?>[for (final r in resources) r.toJson()],
+      });
+      final list = v['unavailable'] as List? ?? const [];
+      return list
+          .map(EnvironmentResource.fromJson)
+          .whereType<EnvironmentResource>()
+          .toList(growable: false);
+    } catch (_) {
+      return const [];
+    }
+  }
   /// 内核的配置文件路径（设置页「打开配置文件」显示用）。
   ///
   /// 桌面宿主能直接打开它；手机上只能把路径给用户看（可复制）。
@@ -2255,13 +2831,15 @@ class DshClient extends ChangeNotifier {
   /// 当前工作区路径（没有工作区时为 null）。
   ///
   /// `@` 引用菜单要用它列目录；UI 的工作区胶囊也用它显示目录名。
+  ///
+  /// 0.4：取**默认环境的主目录**（`environments[defaultEnvironmentId].
+  /// resources.first.path`），这与 `WorkspaceView.path` 同值（内核用
+  /// `MainDirectory()` 填 `path`），但表述更贴近「新会话从哪里开始」；
+  /// 环境还没下发时回落到 `path`（旧版行为）。
   String? get currentWorkspacePath {
     final id = _selectedWorkspaceId;
     if (id == null) return null;
-    for (final w in _workspaces) {
-      if (w.id == id) return w.path;
-    }
-    return null;
+    return mainDirectoryOf(id);
   }
 
   /// 列目录（`@` 引用用）。
@@ -2326,9 +2904,66 @@ class DshClient extends ChangeNotifier {
     _reindex();
   }
 
+  /// 测试入口：直接喂一个 snapshot 的 value 本体（验证 baseline 的投影合并顺序）。
+  @visibleForTesting
+  void applySnapshotForTest(Map<String, dynamic> value) => _onSnapshot(value);
+
+  /// 测试入口：直接指定会话 id（不经过 session/open 往返）。
+  @visibleForTesting
+  void setSessionIdForTest(String sid) => _sessionId = sid;
+
+  /// 测试入口：喂一帧到 `_onFrame`（验证 streamId 过滤 / dispose 闸门等）。
+  @visibleForTesting
+  void frameForTest(Map<String, dynamic> frame) => _onFrame(jsonEncode(frame));
+
+  /// 测试入口：直接把 follow 流 id 设成指定值（不经过 switchSession）。
+  @visibleForTesting
+  void setFollowStreamIdForTest(String id) => _followStreamId = id;
+
+  /// 测试入口：直接置 `_switching`（验证 follow end/error 的收尾）。
+  @visibleForTesting
+  void setSwitchingForTest(bool value) => _switching = value;
+
+  /// 测试入口：喂一个 assistant-stream chunk 帧（验证丢帧后仍能接上，#6）。
+  @visibleForTesting
+  void assistantChunkForTest({
+    required String attemptId,
+    required int revision,
+    required int index,
+    required String text,
+  }) {
+    _onAssistantStream(<String, dynamic>{
+      'type': 'chunk',
+      'attemptId': attemptId,
+      'revision': revision,
+      'index': index,
+      'chunk': <String, dynamic>{'type': 'text', 'text': text},
+    });
+  }
+
   void _onSnapshot(Map<String, dynamic> value) {
     _switching = false;
     _rows.clear();
+    // ---- 流式/轮次状态统一复位（审计 #7）----
+    //
+    // 早先这里只清行表与用量，attempt 三件套**只有**在 baseline 带 activeAttempt
+    // 时才会被重设：没有 activeAttempt 时旧值原样留着。于是 reconnect / 同会话重推
+    // snapshot（断线后重新 follow）这条路径上：
+    //   * `_attemptId` 残留 → `streaming` 恒真（主按钮一直显示「停止」），
+    //     且 `_appendDelta` 继续往**已经不在行表里**的旧行 id 写；
+    //   * `_turnOpen` 残留 → 状态栏一直「深度求索中」；
+    //   * `_retryChain` 不清 → 上一轮的重试行带进新快照。
+    // switchSession 自己清了一部分，但 reconnect 走不到它 —— 所以必须在这里统一清。
+    // 复位后由下面的 records 重放（含 turn/start→turn/end）与 activeAttempt 填回真值。
+    _attemptId = '';
+    _attemptRowId = null;
+    _reasoningRowId = null;
+    _attemptIndex = 0;
+    _revision = 0;
+    _turnOpen = false;
+    _retryChain = RetryChain();
+    _turnStartedAt = null;
+    _turnStartedAtMs = null;
     // 统计折叠器与行表同生命周期：切会话就是换一份日志，旧会话的计数
     // 绝不能带进新会话（否则「476 轮」会显示在新开的会话上）。
     _statsFolder.reset();
@@ -2347,6 +2982,8 @@ class DshClient extends ChangeNotifier {
     // 上下文投影也是「会话态」：换会话必须清，否则新会话会显示旧会话的占用率。
     _contextPressure = null;
     _contextBreakdown = null;
+    // 轮次大纲同样是会话态：换会话必须从零重折，否则轨道会带着旧会话的轮。
+    _turnOutlineFolder.reset();
     _traj.reset();
     _cursor = asInt(value['cursor'], -1);
     final records = value['records'] as List? ?? const [];
@@ -2355,6 +2992,21 @@ class DshClient extends ChangeNotifier {
       if (rm['type'] != 'event') continue;
       _foldEvent(SessionEvent.fromEnvelope(rm), recordChanges: false);
     }
+    // **必须在重放尾部事件之后**再整体替换 turnOutline：snapshot 只带尾部
+    // maxMessages（约 60 条）事件，重放只能折出最近几轮；而 baseline 的
+    // `projections.turnOutline` 是整份投影（覆盖全部轮次）。顺序若反过来，
+    // 重放会把整份投影覆盖成「只剩最近几轮」—— 长会话（20~30 轮）导航因此
+    // 只看得见最后几轮（原位写在这条注释里的缺陷）。
+    // 缺席（null）时不动：保持重放折出来的结果，与原版「无投影则回落折叠」一致。
+    final Map<String, dynamic> projections = asMap(value['projections']);
+    applyTurnOutlineProjection(projections['turnOutline']);
+    // inbox 投影同处读取：内核只在 follow baseline 的 `projections.inbox` 下发
+    // 队列（`dsh-core-cpp/src/core/engine.cc:2469-2475` 的 `InboxWireView` =
+    // `{next-turn:[…], next-step:[…]}`），**从不推 `type:'inbox'` 增量**。
+    // 只挂增量分支会让 `QueueDock` 永远空 —— 必须在每个 snapshot 重新读取。
+    // 缺席时不动（保持上一次的值），与 turnOutline 同口径。
+    final Object? inboxWire = projections['inbox'];
+    if (inboxWire != null) _inbox = inboxFromValue(inboxWire);
     // 打开时可能已有正在进行的 attempt，从 baseline 恢复。
     final baseline = asMap(value['assistantStream']);
     final active = asMap(baseline['activeAttempt']);
@@ -2372,6 +3024,10 @@ class DshClient extends ChangeNotifier {
       }
     }
     notifyListeners();
+    // 快照落定后再判断「队列非空且没有轮次在跑」——这时 inbox 投影与
+    // assistantStream baseline 都已是最终值，判定才可靠（审计 L10）。
+    // 不 await：恢复是影子路径，不该拖住快照处理。
+    unawaited(_maybeResumeQueue());
   }
 
   void _onEvent(Map<String, dynamic> envelope) {
@@ -2390,6 +3046,9 @@ class DshClient extends ChangeNotifier {
     // 统计折叠与轨迹同源：都是「每条持久事件进来就折一次」，
     // 顺序与日志一致，所以折叠结果与内核重放同一份日志等价。
     _statsFolder.apply(event);
+    // turnOutline 投影：与原版同样的 apply 规则（turn/start 建条目、
+    // user/message 补 prompt、assistant/message 攒 draft、turn/end 提交 response）。
+    _turnOutlineFolder.apply(event);
     _sessionEvents.add(event);
     if (_sessionEvents.length > _kSessionEventCap) {
       _sessionEvents.removeRange(0, _sessionEvents.length - _kSessionEventCap);
@@ -2476,6 +3135,12 @@ class DshClient extends ChangeNotifier {
         // 「本轮是否还有收尾动作行」。内核侧同语义见
         // dsh-core-cpp/src/session/events.cc:116-125（turn/start 置真、turn/end 置假）。
         _turnOpen = false;
+        // 轮末兜底：turn/end 到了，任何仍标着 running 的工具/思考行都必须落定。
+        // 否则 summarizeProcess 会把「running 的工具行」继续算作 running，
+        // 组关闭后 running 被清空 → 组头回落到 thinking 文案；而未关闭的组头
+        // （以及组内成员行）仍显示「正在运行命令」。内核在任何原因收尾时都应当
+        // 补发 tool/result，这里只是不让「漏发」变成界面上的假运行态。
+        _settleRunningProcessRows();
         _retryChain.closeBoundary();
         // 轮末结局三项：结束时刻、原因 kind、原因全载荷。
         // 原版 `TurnProcessNodeView.tsx:20-25` 靠 turn.end 的 **time** 与
@@ -2500,6 +3165,21 @@ class DshClient extends ChangeNotifier {
         // （`turn-usage.ts:416` 的 `!sawEnd` 直接判不可用）。
         _pushUsageEvent(event.type, data);
         _settleTurnUsage();
+        // ---- 审计 L3：轮末兜底清掉残留 attempt ----
+        //
+        // 内核「模型正常结束但正文/思考/工具调用全空」时不发 `assistant/attempt`，
+        // 也不发 stream 的 `end` 帧（agent_loop 在 emit_assistant_message 返回 -1 时
+        // 走不到 settle 分支）。客户端收过 `start`，于是 `_attemptId` 非空；而
+        // `streaming => _attemptId.isNotEmpty || _turnOpen` 会**永久为 true**：
+        // 主按钮一直显示「停止」，用户点它只会发 cancel（服务端这轮早结束了）。
+        // 这里在 turn/end（本轮无论如何都结束了）兜底收尾，与 `assistant/attempt`
+        // 锚点走同一条 `_retireAttemptRows` 路径（摘掉未提交的流式半截行）。
+        if (_attemptId.isNotEmpty) {
+          _retireAttemptRows(_attemptId, remove: true);
+          _attemptRowId = null;
+          _reasoningRowId = null;
+          _attemptId = '';
+        }
         {
           final reason = asMap(data['reason']);
           // 原版五类分流 + max-tokens 档（turn-error.ts:36-51 / turn-max-tokens.ts:41-44）。
@@ -2519,6 +3199,17 @@ class DshClient extends ChangeNotifier {
               ),
             );
           }
+          // ---- 复审返工：turn/end 之后也要试着恢复队列 ----
+          //
+          // 早先只挂在 `_onSnapshot` 末尾，于是「正常一轮跑完、队列里还留着
+          // next-turn 条目」这个最常见的场景根本不会触发 resumeQueue —— 消息
+          // 会一直躺在队列里，直到用户手动再发一条。这里在 turn/end 收尾后补一次；
+          // 此时 `_turnOpen` 已置假、残留 attempt 也已清（`streaming` 归零），
+          // 判定与快照路径用的是同一个 [queueStalled]。
+          //
+          // 「用户取消的那一轮」不在这里额外区分：cancel 已置了抑制闩锁
+          // （`_cancelSuppressResume`），[queueStalled] 会直接返回 false。
+          unawaited(_maybeResumeQueue());
           break;
         }
       // 步边界：用量状态机按 step/start 开尝试、按 step/end 收尝试
@@ -2642,6 +3333,23 @@ class DshClient extends ChangeNotifier {
           );
         }
         break;
+      // 失败/重试前的**锚点**：内核在结束旧 attempt 之前先落一条
+      // `assistant/attempt`（v2 settlement 的 eventType 就是它，见上游
+      // `session-controller/src/client/sessions/assistant-stream.ts:224-228`
+      // 的 `assistantSettlementEntry`）。它**没有正文内容**，因此不建任何行；
+      // 它的作用只是把当前活动 attempt 的流式行结掉 —— 否则失败重试后旧半截
+      // 行会留在界面上，新一轮内容接在它后面（「半截 + 重来」）。
+      //
+      // 幂等：锚点到达时对应 attempt 可能已经由 end 帧收尾（`_attemptId` 已清），
+      // 这时没有可清的身份，直接返回。
+      case 'assistant/attempt':
+        if (_attemptId.isNotEmpty) {
+          _retireAttemptRows(_attemptId, remove: true);
+          _attemptRowId = null;
+          _reasoningRowId = null;
+          _attemptId = '';
+        }
+        break;
       case 'assistant/message':
         // 原版一轮可以有**多条** assistant/message：每个 step 结束发一条
         // （dsh-agent-loop/lib/index.js:954-968），content 来自该 step 的
@@ -2751,12 +3459,20 @@ class DshClient extends ChangeNotifier {
         if (oldA != null && asText.isEmpty && streamAIdx >= 0) {
           _rows.removeWhere((r) => identical(r, oldA));
         }
-        // 流式身份**不要**在这里清空：一次 attempt 覆盖整轮（内核 start 帧每个
-        // RunPrompt 只发一次，见 dsh-core-cpp/src/core/engine.cc:3894-3902、
-        // 4122-4132 的 revision/index 跨 step 连续约定）。上面把 'as:<attemptId>'
-        // 就地改名为 'a:<seq>' 之后，下一个 step 的 delta 找不到该行，会自愈成
-        // 一条新的 'as:<attemptId>' 行 —— 这正是多 step 各自成行所需的顺序。
-        // 若在这里清空 _attemptRowId，后续 step 的流式增量会全部被丢掉。
+        // 流式身份**不要**在这里清空。
+        //
+        // 已提交的那条流式行在上面的折叠里已经**就地改名**成 `a:<seq>` /
+        // `r:<seq>`，所以 `as:<attemptId>` 这个 id 此刻在表里已经不存在了。
+        // 但 `_attemptRowId` 仍指向它：同一 attempt 内后续 step 的 delta 找不到
+        // 该行时会自愈出一条新的 `as:<attemptId>` 行 —— 这正是多 step 各自成行、
+        // 顺序与日志一致的机制。
+        //
+        // 若在这里清空 `_attemptRowId` / `_reasoningRowId`，`_appendDelta` 会因为
+        // 失去目标 id 而直接丢弃同一 attempt 内后续 step 的全部增量。
+        //
+        // 注意「每个 attempt 一条 start 帧」与这里并不矛盾：attempt 隔离由新 start
+        // 与 end outcome 两条路径负责（见 `_onAssistantStream` 与
+        // `_retireAttemptRows`），本分支只处理**同一 attempt 内**的提交。
         _reindex();
         // callIds 只做一致性诊断：一条 assistant/message 里的 tool-call 块
         // 应当随后由 tool/call 事件建行；数量不符说明内核漏发，留痕便于核对。
@@ -3092,6 +3808,13 @@ class DshClient extends ChangeNotifier {
 
     if (type == 'start') {
       final attemptId = frame['attemptId'] as String? ?? '';
+      // 原版 `ClientAssistantStream.acceptFrame` 的 'start'（assistant-stream.ts:
+      // 131-142）：上一个 attempt 还开着就 rebaseline。这里不重拉快照，但**必须**
+      // 先把旧 attempt 的流式行摘干净 —— 否则重试/新一轮会在旧半截行后面接着画，
+      // 界面留下「半截 + 重来」两段并存。
+      if (_attemptId.isNotEmpty && _attemptId != attemptId) {
+        _retireAttemptRows(_attemptId, remove: true);
+      }
       // 新 attempt 的起点：锚定 revision 基准并重置稠密序号。
       // 旧实现把 revision 当成会话级 +1 计数，第二轮（revision 从 0 重开）
       // 的第一帧就被判「非稠密」→ 丢掉整帧并清空 attemptId，之后再无 start
@@ -3109,13 +3832,23 @@ class DshClient extends ChangeNotifier {
       if (attempt != _attemptId) {
         return;
       }
-      // 同一 attempt 内：revision 必须 +1、index 必须接上，否则是乱序/重放，
-      // 丢弃但不打断当前 attempt（行还在，后续正常帧可以继续接上）。
-      if (revision != _revision + 1 || index != _attemptIndex) {
-        return;
-      }
+      // 同一 attempt 内只防「重复/乱序」，**不要求帧帧连续**（审计 #6）。
+      //
+      // 早先要求 `revision == _revision + 1 && index == _attemptIndex`：只要丢一帧
+      // （UDP/桥接丢包、一帧解析失败、token 合并跳号），后续帧的 revision 与 index
+      // 都已越过被丢的那帧，**永远不再匹配** → 整段流式停下来，只能等 turn/end 的
+      // assistant/message 一次性落地。这比「少一段字」严重得多。
+      //
+      // 现在的口径：
+      //   * 严格更旧（index < _attemptIndex，或 revision 不变的重放帧）→ 丢弃；
+      //   * 否则接受并把基准追到该帧（跳过丢失区间，后续继续接得上）。
+      final bool stale = index >= 0 && index < _attemptIndex;
+      if (stale) return;
+      // revision 只用来判「同一 attempt 内的重放」：倒退视为乱序，丢弃。
+      if (revision < _revision) return;
       _revision = revision;
-      _attemptIndex++;
+      // index 追到该帧之后（丢帧时它可能跳过若干号）。
+      _attemptIndex = index >= 0 ? index + 1 : _attemptIndex + 1;
       final (text, isReasoning) = chunkText(asMap(frame['chunk']));
       if (text.isNotEmpty) _appendDelta(text, isReasoning);
     } else if (type == 'end') {
@@ -3123,25 +3856,76 @@ class DshClient extends ChangeNotifier {
       // 新 attempt 的流式行摘掉（否则新一轮刚开始就被标成「已结束」）。
       final attempt = frame['attemptId'] as String? ?? '';
       if (_attemptId.isNotEmpty && attempt != _attemptId) return;
-      // 收尾：把本次 attempt 的思考行/正文行从「运行中」摘下来。
+      // 原版对 end 的 outcome 分流（assistant-stream.ts:170-195）：
+      //   * `abandoned` → 整段 transient 丢弃（`abandonment`）；
+      //   * `committed` 且 eventType 为 `assistant/attempt` → 落 settlement，
+      //     同样没有可见正文；
+      //   * `committed` 且 eventType 为 `assistant/message` → 只有**已提交**
+      //     的记忆保留 transient 行（`:189-192` 的 retainedAttempt）。
+      // 我们这边已经提交的持久行由 `assistant/message` 的事件折叠就地改名为
+      // 'a:<seq>' / 'r:<seq>'（不 startsWith('as:')/('rs:')），所以「摘掉流式行」
+      // 天然不会再动到已提交的内容 —— 两件事互不干扰。
+      final outcome = asMap(frame['outcome']);
+      final kind = outcome['kind'] as String? ?? '';
+      final committedMessage = kind == 'committed' &&
+          (outcome['eventType'] as String? ?? '') == 'assistant/message';
+      // 本次 attempt 的流式行：提交到 `assistant/message` 的那些已经被折叠改名
+      // 成 'a:<seq>' / 'r:<seq>'，剩下的就是**没提交的**残留（半截）。
+      //   * committed(assistant/message)：保留（已经被改名成持久行了）；
+      //   * abandoned / committed(assistant/attempt) / 其它：摘掉整行。
       //
-      // 为什么必须在这里清：_appendDelta 新建的行 running=true，而旧实现
-      // 只把 _reasoningRowId 置空就完事，行上的 running 永远留在 true。
-      // 后果不只是「三个跳动的点」不消失 —— 思考块的自动展开（见
-      // chat_row.dart 的 _autoOpen）也依赖 running，于是流结束后思考块
-      // 永远保持展开、再也折不上。
-      for (final id in [_reasoningRowId, _attemptRowId]) {
-        if (id == null) continue;
-        final idx = _indexOfRow(id);
-        if (idx >= 0 && _rows[idx].running) {
-          _rows[idx] = _rows[idx].copyWith(running: false);
-        }
-      }
+      // 早先这里只把 running 置 false（行还留着），于是失败重试后旧半截行
+      // 永远钉在界面上，新一轮内容接在它后面 —— 就是「半截 + 重来」。
+      _retireAttemptRows(attempt, remove: !committedMessage);
       _attemptRowId = null;
       _reasoningRowId = null;
       _attemptId = '';
     }
     notifyListeners();
+  }
+
+  /// 轮末把仍标着 `running` 的过程行摘掉（见 turn/end 分支的调用说明）。
+  void _settleRunningProcessRows() {
+    var changed = false;
+    for (int i = 0; i < _rows.length; i++) {
+      final ChatRow row = _rows[i];
+      if (!row.running) continue;
+      if (!isProcessMember(row.kind)) continue;
+      _rows[i] = row.copyWith(running: false);
+      changed = true;
+    }
+    if (changed) _reindex();
+  }
+
+  /// 摘掉一个 attempt 留下的流式行，并清掉指向它们的身份。
+  ///
+  /// [remove] 为真时**删行**（未提交的半截内容不该留在对话里）；为假时只把
+  /// `running` 摘掉（内容已经在别处成为持久行的除外 —— 调用方负责判断）。
+  ///
+  /// 只动 `as:<attemptId>` / `rs:<attemptId>` 这两个 id：已提交的行在
+  /// `assistant/message` 折叠时就地改名成 `a:<seq>` / `r:<seq>`，不会再被这里误伤。
+  void _retireAttemptRows(String attemptId, {required bool remove}) {
+    if (attemptId.isEmpty) return;
+    final ids = <String>['as:$attemptId', 'rs:$attemptId'];
+    if (remove) {
+      final had = _rows.any((r) => ids.contains(r.id));
+      if (had) {
+        _rows.removeWhere((r) => ids.contains(r.id));
+        _reindex();
+      }
+    } else {
+      // 为什么必须摘 running：_appendDelta 新建的行 running=true，而旧实现
+      // 只把 _reasoningRowId 置空就完事，行上的 running 永远留在 true。
+      // 后果不只是「三个跳动的点」不消失 —— 思考块的自动展开（见
+      // chat_row.dart 的 _autoOpen）也依赖 running，于是流结束后思考块
+      // 永远保持展开、再也折不上。
+      for (final id in ids) {
+        final idx = _indexOfRow(id);
+        if (idx >= 0 && _rows[idx].running) {
+          _rows[idx] = _rows[idx].copyWith(running: false);
+        }
+      }
+    }
   }
 
   /// id -> 行下标 的索引，避免逐 token 做 O(n) 的 indexWhere。
@@ -3421,6 +4205,53 @@ class DshClient extends ChangeNotifier {
 
   /// 归档会话：`session/archive`，args `{request:{sessionId}}`。
   ///
+  /// 置顶一个会话：`workspace/pinSession`，args 扁平 `{sessionId}`。
+  ///
+  /// 契约：请求 `{sessionId}`，返回 `{pinnedSessionIds}`（**完整集合，最近的在前**）。
+  /// 这里直接用返回值回填本地集合（而不是乐观前插），因为内核会把新置顶放在最前，
+  /// 且「已归档拒绝 / 会话不存在」这类失败必须原样告诉用户、不能先改 UI 再回滚。
+  /// @return 失败文本；null 表示成功。
+  Future<String?> pinSession(String sid) async {
+    if (_http == null) return '未连接';
+    try {
+      final v = await rpc('workspace/pinSession', {'sessionId': sid});
+      _applyPinnedSessionIds(v);
+      notifyListeners();
+      return null;
+    } catch (e) {
+      return e.toString();
+    }
+  }
+
+  /// 取消置顶：`workspace/unpinSession`，args 扁平 `{sessionId}`。
+  ///
+  /// 内核侧幂等（不在集合里也算成功，workspace.h:154-157），所以这里不需要
+  /// 「本来就没置顶」的前置判断。
+  /// @return 失败文本；null 表示成功。
+  Future<String?> unpinSession(String sid) async {
+    if (_http == null) return '未连接';
+    try {
+      final v = await rpc('workspace/unpinSession', {'sessionId': sid});
+      _applyPinnedSessionIds(v);
+      notifyListeners();
+      return null;
+    } catch (e) {
+      return e.toString();
+    }
+  }
+
+  /// 用 `{pinnedSessionIds}` 响应回填本地置顶集合。
+  ///
+  /// 只认数组形态；字段缺失/形状异常时**不动**现有集合（宁可保持现状，
+  /// 也不要因为一次解析失败把用户的置顶全清空）。
+  void _applyPinnedSessionIds(Map<String, dynamic> v) {
+    final raw = v['pinnedSessionIds'];
+    if (raw is! List) return;
+    _pinnedSessionIds
+      ..clear()
+      ..addAll(raw.whereType<String>().where((id) => id.isNotEmpty));
+  }
+
   /// 原版归档行会从默认列表里消失（`Rows.module.css:238-247` 只保留灰色行
   /// 给「显示已归档」过滤），所以这里直接把它从本地列表摘掉；
   /// 不重新拉 `session/list`，否则刚归档的行可能被再次带回来。
@@ -3431,6 +4262,9 @@ class DshClient extends ChangeNotifier {
         'request': {'sessionId': sid},
       });
       _sessions.removeWhere((s) => s.id == sid);
+      // 内核归档时同一次写入会清掉置顶（workspace.h:138-141 的「置顶与归档互斥」），
+      // 本地必须同步摘掉，否则置顶段会留着一条指向已归档会话的悬空行。
+      _pinnedSessionIds.removeWhere((id) => id == sid);
       notifyListeners();
       return null;
     } catch (e) {
@@ -3468,21 +4302,40 @@ class DshClient extends ChangeNotifier {
     try {
       final v = await rpc('session/search', {'query': q, 'limit': 20});
       final items = v['items'] as List? ?? const [];
-      final out = <SessionInfo>[];
+      // 新契约（P1）：每项是 `{sessionId, title?, field, snippet,
+      // highlights:[{start,end}], archived, seen, expanded}`，高亮区间是
+      // **相对 snippet 的 UTF-16 半开区间**。
+      //
+      // 兼容：老内核只回 summary 形状（`{sessionId, updatedAt, ...}`、没有 snippet），
+      // 那时 snippet/field 为空，抽屉自动退回改动前的「标题 + 工作区分段」渲染。
+      final out = <SearchHit>[];
       for (final raw in items) {
         final m = asMap(raw);
         final id = m['sessionId'] as String? ?? '';
         if (id.isEmpty) continue;
+        // 本地列表行（用于标题/运行态/工作区回退）；命中自带的 title 优先。
         final idx = _sessions.indexWhere((s) => s.id == id);
-        // 命中项本身只有 sessionId + snippet，没有标题/时间：
-        // 本地列表有这一行就复用它，否则造一个占位行（label 退回 id 尾号）。
+        final local = idx >= 0 ? _sessions[idx] : null;
         out.add(
-          idx >= 0
-              ? _sessions[idx]
-              : SessionInfo(id: id, updatedAt: 0, running: false, blank: false),
+          SearchHit(
+            sessionId: id,
+            session: local ??
+                SessionInfo(id: id, updatedAt: 0, running: false, blank: false),
+            title: _nonEmptyString(m['title']),
+            field: asMap(m['field']).isEmpty
+                ? _nonEmptyString(m['field'])
+                : _nonEmptyString(asMap(m['field'])['kind']),
+            snippet: _nonEmptyString(m['snippet']),
+            highlights: SearchHighlight.listFrom(m['highlights']),
+            archived: m['archived'] == true,
+            seen: m['seen'] == true,
+            expanded: m['expanded'] == true,
+          ),
         );
       }
-      return SessionSearchResult(items: out, hasMore: v['hasMore'] == true);
+      final hasMore = v['hasMore'] == true ||
+          (v['complete'] == false && out.isNotEmpty);
+      return SessionSearchResult(items: out, hasMore: hasMore);
     } catch (_) {
       // 搜索失败不该打断抽屉：当作没有命中。
       return const SessionSearchResult(items: [], hasMore: false);
@@ -3698,6 +4551,9 @@ class DshClient extends ChangeNotifier {
     if (sid == null) return '会话未就绪';
     // 纯附件消息允许空正文；既没正文也没附件才算空。
     if (text.trim().isEmpty && attachments.isEmpty) return null;
+    // 用户显式发新消息 = 显式新动作：解除「刚取消」的自动恢复抑制。
+    // 否则用户停一轮后想继续，排队消息会永远不自动跑（只能靠显式恢复）。
+    clearResumeSuppression();
 
     // 斜杠命令走 commands/execute，不直接发 prompt。
     // 原版也是这样：`/goal x` 由命令层解析，产出的 prompt 才进模型。
@@ -3710,9 +4566,11 @@ class DshClient extends ChangeNotifier {
     // 附件也要带上：否则纯图片/纯文件消息在服务端事件回来之前是一个**空白气泡**
     // （1.9.17 真机上用户先看到空白框，回放事件又曾被整条丢掉）。带的是同形的
     // `{type, attachment}` 块，聊天行据此直接用上传回执里的 attachmentId 取缩略图。
+    // 乐观行的 id 必须留住：发送失败要能精确摘掉**这一条**（审计 #11）。
+    final String optimisticId = 'local:${DateTime.now().microsecondsSinceEpoch}';
     _rows.add(
       ChatRow(
-        id: 'local:${DateTime.now().microsecondsSinceEpoch}',
+        id: optimisticId,
         kind: ChatRowKind.user,
         text: text,
         turnId: _turnKey,
@@ -3738,6 +4596,14 @@ class DshClient extends ChangeNotifier {
       });
       return null;
     } catch (e) {
+      // 审计 #11：发送失败必须把这条乐观行摘掉。
+      // 早先只是返回错误串：气泡留在列表里，和「已发送」在界面上无法区分，
+      // 用户重发就出现两条重复本地行，而这条永远不会被 user/message 回显替换
+      // （服务端根本没收到）。摘掉之后调用方（ChatPage）拿到的 err 会弹提示，
+      // 输入框里的原文也还在，用户可以直接重试。
+      _rows.removeWhere((ChatRow r) => r.id == optimisticId);
+      if (_rows.isNotEmpty) _reindex();
+      notifyListeners();
       return e.toString();
     }
   }
@@ -4175,6 +5041,9 @@ class DshClient extends ChangeNotifier {
   Future<void> cancel() async {
     final sid = _sessionId;
     if (sid == null) return;
+    // 置取消抑制闩锁：直到用户做出显式新动作前，自动 resumeQueue 一律不触发。
+    // 这样「停止」不会被本地时钟的窗口提前解除，也不会被重连 snapshot 绕过。
+    _cancelSuppressResume = true;
     try {
       await rpc('session/cancel', {
         'request': {'sessionId': sid},
@@ -4184,15 +5053,153 @@ class DshClient extends ChangeNotifier {
     }
   }
 
+  /// 变更一条待发队列条目（原版 `updateQueue`，`session-controller/src/commands.ts:449-521`）。
+  ///
+  /// 返回 null 表示受理成功；否则是错误码/文案。本地先按契约做两道前置校验
+  /// （[inboxEditAllowed] / [inboxSteerAllowed]），把注定被拒的请求拦在发出去之前：
+  ///   * edit 必须有非空白文本（内核抛 `session/attachment-invalid` / `gateway/bad-request`）；
+  ///   * steer 要求本轮还在跑、且条目属于 next-turn（内核抛 `session/steer-unavailable`）。
+  ///
+  /// 成功不在这里改状态：队列是内核的投影，等 `inbox` 帧回来统一刷新
+  /// （原版同样 `await updateQueue(...)` 后由 projection 推新值）。
+  Future<String?> updateQueue(
+    InboxItem item, {
+    required InboxActionKind kind,
+    String text = '',
+  }) async {
+    final String? sid = _sessionId;
+    if (sid == null) return '会话未就绪';
+    if (kind == InboxActionKind.edit && !inboxEditAllowed(text)) {
+      return '编辑内容不能为空';
+    }
+    if (kind == InboxActionKind.steer &&
+        !inboxSteerAllowed(placement: item.placement, running: streaming)) {
+      return '当前轮次已不再接受引导';
+    }
+    try {
+      // 内核注册的是 `session/updateQueue`（`dsh-core-cpp/src/core/endpoints.cc:253`），
+      // 与同族端点一样带 `session/` 前缀；裸名 `updateQueue` 会 not-found。
+      //
+      // **形状是 `kRequest`**：`inboxUpdateQueueRequest(...)` 返回的是一份**扁平**
+      // 请求体 `{sessionId, itemId, action}`，必须再包一层 `request` 才是 Router 认的
+      // 形状（kRequest 要求 args 唯一键为 request）。早先直接把扁平体发出去，
+      // 真机必然 `missing "request"`（审计 L1）。
+      await rpc('session/updateQueue', <String, dynamic>{
+        'request': inboxUpdateQueueRequest(
+          sessionId: sid,
+          itemId: item.id,
+          kind: kind,
+          text: text,
+        ),
+      });
+      return null;
+    } catch (e) {
+      return e.toString();
+    }
+  }
+
+  /// 让内核重新拉起 inbox driver：`session/resumeQueue`（审计 L10）。
+  ///
+  /// 什么时候需要它：driver 已停（没有 turn 在跑）但队列里还留着 `next-turn`
+  /// / `next-step` 条目。内核侧只有收到这个 RPC 才会 `SpawnInboxDriver`
+  /// （`session_ops.cc:591-611`），否则那些消息会一直躺在队列里不动，直到用户
+  /// 手动再发一条 —— 表现为「排队消息永久卡住」。
+  ///
+  /// args 形状是 **`kRequest`**（`endpoints.cc:254`），所以要套 `request` 层。
+  /// @param sid 会话 id；缺省用当前会话。
+  /// @return 失败文本；null 表示已受理。
+  Future<String?> resumeQueue({String? sid}) async {
+    final String? id = sid ?? _sessionId;
+    if (id == null) return '会话未就绪';
+    // 显式调用本身就是用户动作：解除抑制闩锁（之后自动路径也恢复可用）。
+    _cancelSuppressResume = false;
+    if (_http == null) return '未连接';
+    try {
+      await rpc('session/resumeQueue', <String, dynamic>{
+        'request': <String, dynamic>{'sessionId': id},
+      });
+      return null;
+    } on DshRpcError catch (e) {
+      return _rpcErrorText(e);
+    } catch (e) {
+      return e.toString();
+    }
+  }
+
+  /// 是否「队列里有消息、但没有任何轮次在跑」。
+  ///
+  /// 判据三条都要满足：
+  ///   * `streaming == false`（用已有的 real 状态，`_attemptId` 空且 `_turnOpen` 假）；
+  ///   * inbox 里至少有一条**还没被 driver 取走**的条目（queued / steering / context
+  ///     都算 —— 只要投影里还在，就说明内核没消费它）；
+  ///   * **取消抑制闩锁未置位**（用户主动停止后不该被自动拉起；解除要等用户
+  ///     显式新动作，而不是等本地时钟走完某个窗口）。
+  bool get queueStalled {
+    if (streaming) return false;
+    if (_inbox.isEmpty) return false;
+    if (_cancelSuppressResume) return false;
+    return true;
+  }
+
+  /// 满足 [queueStalled] 时自动调一次 `session/resumeQueue`（审计 L10）。
+  ///
+  /// 调用时机由客户端自己掌握：snapshot 落地后、follow 流重开后。**不**在每条
+  /// inbox 增量里触发 —— 那时候内核往往正在跑，`streaming` 已经把它挡住了，
+  /// 但多一次抖动没意义。
+  ///
+  /// 防重入：`_resumeQueueInFlight` 保证并发只发一次；失败只记一条 notice，
+  /// 不抛给调用方（恢复是尽力而为的影子路径，失败不该打断主流程）。
+  Future<void> _maybeResumeQueue() async {
+    if (!queueStalled) return;
+    if (_resumeQueueInFlight) return;
+    _resumeQueueInFlight = true;
+    try {
+      final String? err = await resumeQueue();
+      if (err != null) {
+        noteNotice('队列恢复失败：$err', error: true);
+      }
+    } finally {
+      _resumeQueueInFlight = false;
+    }
+  }
+
+  /// 测试入口：直接跑一次自动恢复判定（审计 L10 的回归用）。
+  @visibleForTesting
+  Future<void> maybeResumeQueueForTest() => _maybeResumeQueue();
+
+  /// 上屏一条提示行（失败原因、命令回执等）。
+  ///
+  /// 与 `_runCommand` 里那几条 notice 行同一形状；抽出来是因为队列操作的失败
+  /// 提示（原版 `QueueDock` 的 `notify`）不该由 UI 层自己拼行。
+  void noteNotice(String text, {bool error = false}) {
+    if (text.trim().isEmpty) return;
+    _rows.add(
+      ChatRow(
+        id: 'n:${DateTime.now().microsecondsSinceEpoch}',
+        kind: error ? ChatRowKind.failure : ChatRowKind.notice,
+        text: text,
+        turnId: _turnKey,
+      ),
+    );
+    notifyListeners();
+  }
+
   @override
   void dispose() {
     _closed = true;
+    // 代数自增：dispose 之后到达的任何 socket 回调/帧都作废（审计 #2/#8）。
+    _generation++;
     // 先关两条推送流：slot 宿主的订阅会在它之后被取消。
     unawaited(_needsRender.close());
     unawaited(_dataChanged.close());
     // 自动续跑的退避定时器随连接一起停（原版 `mount.ts:72-77` 的 disposer）。
     _autoResumeRetry?.cancel();
     _autoResumeRetry = null;
+    // 提问倒计时同样要停（审计 #5）：它是 `Timer.periodic(500ms)`，不取消就会在
+    // dispose 之后继续 notifyListeners —— debug 下「used after being disposed」，
+    // release 下持续泄漏并反复唤醒 UI。
+    _questionTick?.cancel();
+    _questionTick = null;
     _ws?.close();
     _http?.close(force: true);
     super.dispose();
@@ -4258,16 +5265,158 @@ class AttachmentBlock {
       };
 }
 
+/// 取非空字符串：不是 String 或 trim 后为空都返回 null。
+///
+/// 搜索命中里的 `title / field / snippet` 都是「有值才展开」的可选键，
+/// 空串与缺省在这里等价（渲染时都当没有）。
+String? _nonEmptyString(Object? v) {
+  if (v is! String) return null;
+  final t = v.trim();
+  return t.isEmpty ? null : v;
+}
+
 /// `session/search` 的结果：命中行 + 是否还有更多。
 ///
-/// 对应内核 `SessionSearchValue`（`api/session-controller/src/types.ts:253-257`）：
-/// `{items, hasMore}`，`items` 是 `{sessionId, snippet}` 命中片段，
-/// 这里已按本地列表还原成 [SessionInfo]，抽屉直接当行渲染。
+/// 对应内核 `SessionSearchValue`：`{items, available?, complete?, hasMore}`。
+/// P1 之后 `items` 是 [SearchHit]（带 snippet/高亮/命中字段），抽屉据此渲染
+/// 摘要行；老内核的 summary 形状也能被 [SearchHit] 解析成「无 snippet」的行。
 class SessionSearchResult {
-  const SessionSearchResult({required this.items, required this.hasMore});
+  const SessionSearchResult({
+    required this.items,
+    required this.hasMore,
+    this.available = true,
+    this.complete = true,
+  });
 
-  final List<SessionInfo> items;
+  final List<SearchHit> items;
+
+  /// 内核是否真的做了搜索（`available:false` 表示该后端不支持/未就绪）。
+  /// 抽屉据此区分「没有匹配」与「搜索不可用」。
+  final bool available;
+
+  /// 这次结果是否覆盖了全部命中（`complete:false` 等价「还有更多」）。
+  final bool complete;
+
+  /// 是否还有更多结果没返回；抽屉显示「请缩小搜索范围」的提示。
   final bool hasMore;
+}
+
+/// 一个高亮区间：相对 [SearchHit.snippet] 的 **UTF-16 半开区间** `[start, end)`。
+///
+/// 为什么是 UTF-16 而不是码点：内核按 JS 字符串语义切区间（原版同一口径），
+/// 而 Dart 的 `String` 索引本来就是 UTF-16 码元 —— 两边直接对齐，不需要换算。
+class SearchHighlight {
+  const SearchHighlight({required this.start, required this.end});
+
+  final int start;
+  final int end;
+
+  /// 解析 `[{start,end}]`；非法项（非整数、负、start>=end）丢弃。
+  static List<SearchHighlight> listFrom(Object? raw) {
+    if (raw is! List) return const [];
+    final out = <SearchHighlight>[];
+    for (final item in raw) {
+      final m = asMap(item);
+      final start = asInt(m['start'], -1);
+      final end = asInt(m['end'], -1);
+      if (start < 0 || end < 0 || start >= end) continue;
+      out.add(SearchHighlight(start: start, end: end));
+    }
+    // 区间必须能叠加到 snippet 上才安全：重叠/逆序的区间会让着色越界，
+    // 这里按 start 排序并把重叠的合并成一段。
+    out.sort((a, b) => a.start.compareTo(b.start));
+    final merged = <SearchHighlight>[];
+    for (final h in out) {
+      if (merged.isNotEmpty && h.start < merged.last.end) {
+        final prev = merged.removeLast();
+        merged.add(SearchHighlight(
+          start: prev.start,
+          end: h.end > prev.end ? h.end : prev.end,
+        ));
+      } else {
+        merged.add(h);
+      }
+    }
+    return merged;
+  }
+}
+
+/// 一条搜索命中（`session/search` 的 items[] 项）。
+///
+/// 字段对应 P1 契约：`sessionId / title? / field / snippet / highlights /
+/// archived / seen / expanded`。老内核不给 snippet 时 [hasSnippet] 为 false，
+/// 抽屉退回「标题 + 工作区分段」的老渲染。
+class SearchHit {
+  const SearchHit({
+    required this.sessionId,
+    required this.session,
+    this.title,
+    this.field,
+    this.snippet,
+    this.highlights = const [],
+    this.archived = false,
+    this.seen = false,
+    this.expanded = false,
+  });
+
+  final String sessionId;
+
+  /// 本地列表里还原出来的行（标题回退、运行态、cwd 都取它）。
+  final SessionInfo session;
+
+  /// 命中项自带的标题（有就用它，胜过本地缓存）。
+  final String? title;
+
+  /// 命中的字段名（如 `title` / `message` / `cwd`）；缺省为空。
+  final String? field;
+
+  /// 命中片段；老内核/无片段时为 null。
+  final String? snippet;
+
+  /// 片段内的高亮区间（UTF-16 半开）。
+  final List<SearchHighlight> highlights;
+
+  /// 命中的会话是否已归档（归档命中在内核里也可能被返回）。
+  final bool archived;
+
+  /// 是否已读（原版 seen 语义，供行上弱化显示）。
+  final bool seen;
+
+  /// 是否已展开（原版 expanded 语义）。
+  final bool expanded;
+
+  /// 有可渲染的片段。
+  bool get hasSnippet {
+    final s = snippet;
+    return s != null && s.isNotEmpty;
+  }
+
+  /// 标题口径：命中自带 > 本地行。
+  String get displayLabel {
+    final t = title;
+    if (t != null && t.isNotEmpty) return t;
+    final local = session.title?.trim();
+    if (local != null && local.isNotEmpty) return local;
+    return session.label;
+  }
+
+  /// 命中字段的本地化标签；未知/缺省字段返回 null（不渲染标签）。
+  String? get fieldLabel {
+    switch (field) {
+      case 'title':
+        return '标题';
+      case 'message':
+      case 'content':
+        return '内容';
+      case 'cwd':
+      case 'workspace':
+        return '工作区';
+      case 'id':
+        return '会话 ID';
+      default:
+        return null;
+    }
+  }
 }
 
 /// `bridge/import` 的结果：错误文本 + 真实事件数 + 电脑侧新会话 id。

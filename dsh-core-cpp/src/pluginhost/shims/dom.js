@@ -247,7 +247,8 @@
     function fileURLToPath(href) {
       var text = String(href);
       if (text.indexOf('file://') === 0) text = text.slice(7);
-      return decodeURIComponent(text);
+      // 畸形 '%' 不能把调用方炸掉：与 Node 一样把 decode 失败按键原样返回。
+      try { return decodeURIComponent(text); } catch (error) { return text; }
     }
     var urlApi = {
       pathToFileURL: pathToFileURL,
@@ -263,14 +264,87 @@
     };
     global.__dshRegister('url', function (module) { module.exports = urlApi; });
     global.__dshRegister('node:url', function (module) { module.exports = urlApi; });
+    // ---- path：按 Node posix 语义归一化（join/resolve 正确处理 '..'/'.'/绝对路径/尾斜杠）----
+    // 为什么不能直接 join：插件用 node:path 算真实路径，未归一化的 '..' 会让它算到别处。
+    function posixNormalize(text) {
+      // 去掉重复的 '/'，再逐段消解 '.' 与 '..'（'..' 在根处丢弃）。
+      var parts = String(text).split('/');
+      var out = [];
+      for (var i = 0; i < parts.length; i++) {
+        var part = parts[i];
+        if (part === '' || part === '.') continue;
+        if (part === '..') { if (out.length > 0) out.pop(); continue; }
+        out.push(part);
+      }
+      return out.join('/');
+    }
+    function isAbsolute(p) { return String(p).charAt(0) === '/'; }
     var pathApi = {
       sep: '/',
-      join: function () { return Array.prototype.slice.call(arguments).join('/'); },
-      resolve: function () { return Array.prototype.slice.call(arguments).join('/'); },
-      basename: function (p) { var s = String(p).split('/'); return s[s.length - 1]; },
-      dirname: function (p) { var s = String(p).split('/'); s.pop(); return s.join('/'); },
-      extname: function (p) { var base = String(p); var at = base.lastIndexOf('.'); return at < 0 ? '' : base.slice(at); },
+      delimiter: ':',
+      posix: null,  // 下方回填自身
+      normalize: function (p) {
+        var text = String(p);
+        if (text === '') return '.';
+        var normalized = posixNormalize(text);
+        if (isAbsolute(text)) return '/' + normalized;
+        return normalized === '' ? '.' : normalized;
+      },
+      join: function () {
+        var args = Array.prototype.slice.call(arguments);
+        var segs = [];
+        for (var i = 0; i < args.length; i++) segs.push(String(args[i]));
+        if (segs.length === 0) return '.';
+        // join 不看绝对性：所有段都参与拼接，再统一归一化。
+        var joined = posixNormalize(segs.join('/'));
+        return joined === '' ? '.' : joined;
+      },
+      resolve: function () {
+        var args = Array.prototype.slice.call(arguments);
+        var resolved = '';
+        for (var i = args.length - 1; i >= 0; i--) {
+          var seg = String(args[i]);
+          if (seg === '') continue;
+          resolved = seg + '/' + resolved;
+          if (isAbsolute(seg)) break;  // 从右往左，遇到绝对路径就停（它已成为根）
+        }
+        if (resolved === '') return '/';  // 没有绝对段：以根为基准（与 Node posix 一致）
+        var normalized = posixNormalize(resolved);
+        return isAbsolute(resolved) ? '/' + normalized : normalized;
+      },
+      relative: function (from, to) {
+        // 最小实现：仅处理 from 是 to 前缀的常见情形，其余原样返回 to 的归一化值。
+        var a = pathApi.resolve(from).split('/').filter(function (x) { return x !== ''; });
+        var b = pathApi.resolve(to).split('/').filter(function (x) { return x !== ''; });
+        var i = 0;
+        while (i < a.length && i < b.length && a[i] === b[i]) i++;
+        var up = a.slice(i).map(function () { return '..'; });
+        return up.concat(b.slice(i)).join('/');
+      },
+      basename: function (p, ext) {
+        var text = String(p).replace(/[\\/]+$/, '');  // 尾斜杠去掉
+        var at = text.lastIndexOf('/');
+        var base = at < 0 ? text : text.slice(at + 1);
+        if (typeof ext === 'string' && ext !== '' && base.slice(-ext.length) === ext) {
+          return base.slice(0, base.length - ext.length);
+        }
+        return base;
+      },
+      dirname: function (p) {
+        var text = String(p);
+        var at = text.lastIndexOf('/');
+        if (at < 0) return '.';
+        var head = text.slice(0, at);
+        if (head === '') return '/';  // '/a' -> '/'
+        return posixNormalize(head) === '' ? '/' : posixNormalize(head);
+      },
+      extname: function (p) {
+        var base = pathApi.basename(p);
+        var at = base.lastIndexOf('.');
+        return at <= 0 ? '' : base.slice(at);
+      },
     };
+    pathApi.posix = pathApi;
     global.__dshRegister('path', function (module) { module.exports = pathApi; });
     global.__dshRegister('node:path', function (module) { module.exports = pathApi; });
   })();
@@ -315,10 +389,23 @@
     }
     if (typeof init === 'string') push(init);
     else if (init !== null && init !== undefined && typeof init.length === 'number') {
-      for (var k = 0; k < init.length; k++) entries.push([String(init[k][0]), String(init[k][1])]);
+      // 序列（数组 / 有 length 的类数组）：每项是 [名, 值] 二元组。
+      for (var k = 0; k < init.length; k++) {
+        var pair = init[k];
+        entries.push([String(pair[0]), String(pair[1])]);
+      }
     } else if (init !== null && init !== undefined && typeof init === 'object') {
+      // 记录初始化：值是数组时**展开成重复键**（与 WHATWG 一致，{a:[1,2]} => a=1&a=2），
+      // 直接 String(value) 会得到 'a=1,2'，读是通过 getAll 拿不到第二项。
       var keys = Object.keys(init);
-      for (var j = 0; j < keys.length; j++) entries.push([keys[j], String(init[keys[j]])]);
+      for (var j = 0; j < keys.length; j++) {
+        var raw = init[keys[j]];
+        if (typeof raw.length === 'number' && typeof raw !== 'string') {
+          for (var q = 0; q < raw.length; q++) entries.push([keys[j], String(raw[q])]);
+        } else {
+          entries.push([keys[j], String(raw)]);
+        }
+      }
     }
     var api = {
       get size() { return entries.length; },
@@ -365,31 +452,66 @@
   }
 
   /// 极简 URL：解析 + 常用属性 + searchParams（见上面的边界说明）。
+  ///
+  /// 与 WHATWG 对齐的三件事（其余仍是「够用」级）：
+  ///   1) 相对地址按 RFC 3986 §5.3 合并：`?x`/`#h` 这类空路径引用**保留 base 的路径与查询**；
+  ///   2) 非法输入抛 TypeError（插件里 `try { new URL(x) } catch` 才能真的生效）；
+  ///   3) `..`/`.` 在路径段内归一化。
+  function isValidAbsolute(text) {
+    // 至少要有一个 scheme:，且 http(s)/file 需要 authority（file 允许 file:/x）。
+    var m = /^(?:([a-zA-Z][a-zA-Z0-9+.-]*):)(.*)$/.exec(String(text));
+    if (m === null) return false;
+    var scheme = m[1].slice(0, -1).toLowerCase();
+    var rest = m[2];
+    if (scheme === 'file') return true;
+    if (rest.slice(0, 2) !== '//') return false;
+    var authority = rest.slice(2).split(/[/?#]/)[0];
+    return authority !== '';
+  }
+  function removeDotSegments(text) {
+    return posixNormalize(text);
+  }
+  function pathToFileHref(p) {
+    var text = String(p).replace(/\\/g, '/');
+    if (text.charAt(0) === '/') return 'file://' + text;
+    return 'file:///' + text;
+  }
   function makeURL(input, base) {
     var href = String(input === undefined || input === null ? '' : input);
-    // 相对路径 + base：按 base 的 origin/path 拼接（不做完整 RFC 归一化）。
-    if (base !== undefined && base !== null && !/^(?:[a-zA-Z][a-zA-Z0-9+.-]*:)/.test(href)) {
-      var baseText = String(base);
-      var baseMatch = /^(?:([a-zA-Z][a-zA-Z0-9+.-]*):)?(?:\/\/([^/?#]+))?(.*)$/.exec(baseText);
-      if (baseMatch !== null) {
-        if (href.charAt(0) === '/' || href.charAt(0) === '?' || href.charAt(0) === '#') {
-          var origin = baseMatch[0] === '' ? '' : baseMatch[0];
-          var schemePart = baseMatch[1] === undefined ? '' : baseMatch[1] + '://';
-          var authority = baseMatch[2] === undefined ? '' : baseMatch[2];
-          var basePath = baseMatch[3] || '/';
-          if (href.charAt(0) === '/') {
-            href = schemePart + authority + href;
-          } else {
-            var at = basePath.indexOf('?');
-            if (at >= 0) basePath = basePath.slice(0, at);
-            var lastSlash = basePath.lastIndexOf('/');
-            if (lastSlash >= 0) basePath = basePath.slice(0, lastSlash + 1);
-            href = schemePart + authority + basePath + href;
-          }
-        } else {
-          href = baseText.replace(/[^/]*$/, '') + href;
-        }
+    var baseText = base === undefined || base === null ? undefined : String(base);
+    if (baseText !== undefined && !isValidAbsolute(href)) {
+      // 相对引用：先把 base 拆成 scheme/authority/path/query/fragment。
+      var bm = /^(?:([a-zA-Z][a-zA-Z0-9+.-]*):)(?:\/\/([^/?#]*))?(.*)$/.exec(baseText);
+      if (bm === null) throw new TypeError('Invalid base URL');
+      var scheme = bm[1] + '://';
+      var authority = bm[2] === undefined ? '' : bm[2];
+      var baseRest = bm[3] || '';
+      var baseHashAt = baseRest.indexOf('#');
+      var baseFrag = baseHashAt >= 0 ? baseRest.slice(baseHashAt) : '';
+      if (baseHashAt >= 0) baseRest = baseRest.slice(0, baseHashAt);
+      var baseQueryAt = baseRest.indexOf('?');
+      var baseQuery = baseQueryAt >= 0 ? baseRest.slice(baseQueryAt) : '';
+      var basePath = baseQueryAt >= 0 ? baseRest.slice(0, baseQueryAt) : baseRest;
+      if (basePath === '') basePath = '/';
+      var prefix = scheme + authority;
+      if (href.charAt(0) === '#') {
+        // 空路径 + 片段：路径与查询都沿用 base。
+        href = prefix + basePath + baseQuery + href;
+      } else if (href.charAt(0) === '?') {
+        // 空路径 + 查询 + 可选片段：路径沿用 base，查询被替换。
+        href = prefix + basePath + href;
+      } else if (href.charAt(0) === '/') {
+        href = prefix + removeDotSegments(href.split(/[?#]/)[0]) + (href.match(/[?#].*$/g) || [''])[0];
+      } else {
+        var dir = basePath.replace(/[^/]*$/, '');
+        var merged = dir + href;
+        var tail = (merged.match(/[?#].*$/g) || [''])[0];
+        var head = tail === '' ? merged : merged.slice(0, merged.length - tail.length);
+        href = prefix + removeDotSegments(head) + tail;
       }
+    } else if (!isValidAbsolute(href)) {
+      // 没有 base 且不是绝对 URL：WHATWG 抛 TypeError（插件据此校验入参）。
+      throw new TypeError('Invalid URL');
     }
     var match = /^(?:([a-zA-Z][a-zA-Z0-9+.-]*):)?(?:\/\/([^/?#]*))?(.*)$/.exec(href) || ['', undefined, undefined, href];
     var protocol = (match[1] || '') + (match[1] === undefined ? '' : ':');
@@ -420,7 +542,7 @@
       search: search,
       hash: hash,
       searchParams: makeSearchParams(search),
-      origin: protocol + '//' + host,
+      origin: protocol === 'file:' ? 'null' : protocol + '//' + host,
       toString: function () { return href; },
       toJSON: function () { return href; },
     };
@@ -447,9 +569,12 @@
     URL.prototype.toJSON = function () { return this.href; };
     URL.createObjectURL = function () { return 'blob:dsh-quickjs/' + (nextId++); };
     URL.revokeObjectURL = function () {};
-    URL.parse = function (text) { return makeURL(text); };
-    URL.canParse = function (text) {
-      try { makeURL(text); return true; } catch (error) { return false; }
+    URL.parse = function (text, base) {
+      try { return makeURL(text, base); } catch (error) { return null; }
+    };
+    URL.canParse = function (text, base) {
+      // 真实校验：非法时 makeURL 抛 TypeError，这里据此返回 false（旧版恒 true）。
+      try { makeURL(text, base); return true; } catch (error) { return false; }
     };
     URL.__dshURL = true;  // 幂等标记：重复执行 instaldom 不重造
     global.URL = URL;
