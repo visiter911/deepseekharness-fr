@@ -20,6 +20,7 @@
 #include "dsh/core/engine.h"
 #include "dsh/questions/question_answer.h"
 #include "dsh/session/inbox.h"
+#include "dsh/session/search_cache_writeback.h"
 #include "dsh/session/session_search_index.h"
 #include "dsh/session/title.h"
 
@@ -342,19 +343,28 @@ Status Engine::SessionSearch(const Json& args, Json* value, void* user) {
 
     // ---- 回写缓存（短临界区）----
     //
-    // **必须先在同一临界区内复查条目是否还在**。读盘在两段临界区之间（锁外），
-    // 这段时间里：
-    //   * 另一个线程的一次搜索可能因超容量把本条目**淘汰**掉了；
-    //   * 或本条目被 compaction 失效路径整条清掉。
-    // 若此时直接 `search_cache_[id] = ...` 无条件写回，被淘汰的条目会**复活**（
-    // 变成一条不在 LRU 链里的游离 entry，永不失效、永不淘汰）。所以：
-    //     1) 写回前看条目是否仍存在 —— 不存在就**只读不写**（本次搜索照常返回，
-    //        但不把结果塞回一个已被淘汰的表）；
-    //     2) 写回与 trim 都在**同一个临界区**内完成，中间不会被插队。
+    // 是否写回由 `dsh::SearchCacheShouldWriteBack` 判定（**纯函数**，抽到
+    // `dsh/session/search_cache_writeback.h`，单测直接覆盖它 —— 生产代码与测试
+    // 调的是同一个函数，不存在两份逻辑）。判据是**状态感知**的三元组：
+    //
+    //   * 容量 0（缓存关闭）-> 一律不写；
+    //   * **没命中过**（had_cache == false）-> 允许**新建**。
+    //     ★ 这一支是必须的：冷启动时 `search_cache_` 是空 map，若拿「条目是否已存在」
+    //       当写回条件，`find(id) != end()` 在**第一轮永远为假**，而这张表没有别的
+    //       插入点 —— 缓存将 100% miss 且永远空着。判定写反过一次，回归用例钉住。
+    //   * 命中过且条目**仍在** -> 正常更新（增量续读后把新文本写回去）；
+    //   * 命中过但**已被淘汰** -> 不写。读盘在两段临界区之间（锁外），期间另一线程
+    //     的搜索可能因超容量把本条目淘汰；此时若无条件 `search_cache_[id] = ...`，
+    //     会把一条已不在 LRU 链里的 entry 塞回去（复活，既不淘汰也不再失效）。
+    //
+    // `still_present` 必须在**本临界区内**取：锁外看到的值已经可能是过期的。
+    // 写回与 Touch/Trim 也在同一临界区内，中间不会被插队。
     {
       const std::lock_guard<std::mutex> cache_lock(e->search_mu_);
-      if (e->search_cache_capacity_ > 0 &&
-          e->search_cache_.find(candidate.session_id) != e->search_cache_.end()) {
+      const bool still_present =
+          e->search_cache_.find(candidate.session_id) != e->search_cache_.end();
+      if (dsh::SearchCacheShouldWriteBack(e->search_cache_capacity_ > 0, had_cache,
+                                         still_present)) {
         JsonArray snapshot;
         for (const dsh::SessionSearchText& t : texts) {
           JsonObject row;

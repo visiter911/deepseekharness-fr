@@ -5081,8 +5081,15 @@ class DshClient extends ChangeNotifier {
   ///   * edit 必须有非空白文本（内核抛 `session/attachment-invalid` / `gateway/bad-request`）；
   ///   * steer 要求本轮还在跑、且条目属于 next-turn（内核抛 `session/steer-unavailable`）。
   ///
-  /// 成功不在这里改状态：队列是内核的投影，等 `inbox` 帧回来统一刷新
-  /// （原版同样 `await updateQueue(...)` 后由 projection 推新值）。
+  /// **成功后立即就地更新本地队列并 `notifyListeners`**。
+  ///
+  /// 早先这里写的是「等 `inbox` 帧回来统一刷新」—— 那句是错的：本内核**从不推**
+  /// `type:'inbox'` 增量（队列只在打开/重连 follow 的 baseline 里下发一次），
+  /// 所以 updateQueue 成功后队列条 UI 完全不动，用户只能切会话/重连才看到变化。
+  /// 现在按操作语义就地应用（见 [inboxApplyUpdate]）。
+  ///
+  /// 会话切走安全：先比对发起时的 [sid] 与当前 `_sessionId`，不一致就**不**改
+  /// 本地队列（那条可能已经属于别的会话的队列了）。
   Future<String?> updateQueue(
     InboxItem item, {
     required InboxActionKind kind,
@@ -5113,6 +5120,22 @@ class DshClient extends ChangeNotifier {
           text: text,
         ),
       });
+      // ---- 就地更新本地队列（见方法注释）----
+      // 会话在 RPC 在途期间被切走：本次结果不该落到新会话的队列上。
+      if (_sessionId == sid) {
+        final List<InboxItem> next = inboxApplyUpdate(
+          _inbox,
+          itemId: item.id,
+          kind: kind,
+          text: text,
+        );
+        // `inboxApplyUpdate` 在条目已不存在时返回**同一个**实例：那说明内核
+        // 已经把它取走了，本地保持不变即可（不谎报改动）。
+        if (!identical(next, _inbox)) {
+          _inbox = next;
+          notifyListeners();
+        }
+      }
       return null;
     } catch (e) {
       return e.toString();

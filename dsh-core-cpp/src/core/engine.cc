@@ -1722,10 +1722,19 @@ void Engine::AppendEvent(SessionRuntime* session, SessionEvent event) {
   //
   // 只推关键事件：每条事件都推会让热路径上的序列化 + 队列噪声翻倍，而
   // 增量内容（assistant-stream 等）本来就走 followers。
+  //
+  // inbox 的两种「队列变了」事件**都要推**：`spliced`（入队/出队/删除/编辑）与
+  // `moved`（steer：一条消息从 next-turn 搬到 next-step）。漏掉 `moved` 的话，
+  // 客户端在读 server 的 inbox 投影时只会看到「什么都没发生」—— steer 之后
+  // 侧栏/队列面板停在旧值，要等用户手动点一下才刷新。`moved` 是后加的第三种
+  // 落盘事件，本白名单最初只列了 spliced，这里是补漏。
+  //
+  // 全仓排查过：`PublishKernelDataChanged` 的 kSession 分支只此一处
+  // （另一处在 agent_ops.cc，是 kGoal，与本白名单无关），没有别的漏项。
   if (event.type == "session/title" || event.type == "session/archive" ||
       event.type == "turn/start" || event.type == "turn/end" ||
       event.type == "user/message" || event.type == "assistant/message" ||
-      event.type == "agent/inbox/spliced") {
+      event.type == "agent/inbox/spliced" || event.type == "agent/inbox/moved") {
     pluginhost::PublishKernelDataChanged(pluginhost::data_kind::kSession,
                                          session->session_id, std::string(),
                                          event.type);

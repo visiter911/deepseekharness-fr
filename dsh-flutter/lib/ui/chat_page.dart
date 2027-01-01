@@ -3123,7 +3123,22 @@ class _ChatPageState extends State<ChatPage> {
       case QueueActionKind.steer:
         kind = InboxActionKind.steer;
     }
-    await _client.updateQueue(item, kind: kind, text: action.text ?? '');
+    final String? err =
+        await _client.updateQueue(item, kind: kind, text: action.text ?? '');
+    // 失败必须让用户看见（原版 QueueDock.tsx:32 的 `notify` 只在失败时调用，
+    // 成功不弹多余 toast）。早先这里把返回的错误串**直接丢掉**：真机上内核拒绝
+    // （如 `session/steer-unavailable`）时界面毫无反应，用户以为点了没生效。
+    //
+    // 文案口径：优先按操作给原版文案（`QueueStrings.editFailed` 等），
+    // 但内核回来的具体原因（错误码/说明）更有诊断价值，所以拼成「文案（原因）」。
+    if (err != null) {
+      final String base = switch (kind) {
+        InboxActionKind.edit => QueueStrings.editFailed,
+        InboxActionKind.remove => QueueStrings.removeFailed,
+        InboxActionKind.steer => QueueStrings.steerFailed,
+      };
+      _notifyQueue(error: true, text: '$base（$err）');
+    }
   }
 
   /// 队列操作失败的提示（原版 `notify`，`QueueDock.tsx:32`）。

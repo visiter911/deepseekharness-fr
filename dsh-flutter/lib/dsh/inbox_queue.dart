@@ -156,3 +156,69 @@ bool inboxSteerAllowed({
 /// 一个条目的可编辑文本；含非文本块时 null（原版 `textOf()` 的 null 分支）。
 String? inboxEditableText(InboxItem item) =>
     item.nonTextBlocks == 0 ? item.text : null;
+
+/// 把一次**已成功**的 `updateQueue` 结果就地应用到本地队列快照（纯函数）。
+///
+/// 为什么需要它：本内核**从不推 `type:'inbox'` 增量**，队列投影只在打开/重连
+/// follow 的 baseline 里下发一次。于是「updateQueue 成功」在内核侧已改了队列，
+/// 客户端却还显示旧内容 —— 用户点编辑/删除/插话后队列条不动，只能切会话重连。
+/// 原版靠 Host 推投影解决，本内核没有那条推送，只能本地按操作语义就地应用。
+///
+/// 语义（与内核 `SessionUpdateQueue` 的三个分支一一对应）：
+///   * [InboxActionKind.edit]  —— 用提交的纯文本块**替换**该条 content；
+///     保留 id / placement / rpcId。样式块（image/file）会被丢掉：编辑框只取文本，
+///     这是原版 `textOf` 同一口径。
+///   * [InboxActionKind.remove] —— 从队列里删掉该条。
+///   * [InboxActionKind.steer] —— 该条从 queued 变 steering，并**移到末尾**
+///     （内核 `SessionUpdateQueue` 的 steer 分支就是先删再插到 next-step 尾部）。
+///
+/// 条目不在列表里（RPC 在途期间会话切走 / 被 driver 取走）时**原样返回**，
+/// 调用方据返回值判断是否真的有变化（不要谎报成功）。
+/// @param items 当前队列快照（不会被修改）。
+/// @param itemId 目标条目 id。
+/// @param kind 操作类型。
+/// @param text edit 提交的纯文本（其它操作忽略）。
+/// @returns 应用后的新列表；没有可应用的变更时返回**同一个** [items] 实例。
+List<InboxItem> inboxApplyUpdate(
+  List<InboxItem> items, {
+  required String itemId,
+  required InboxActionKind kind,
+  String text = '',
+}) {
+  final int index = items.indexWhere((InboxItem i) => i.id == itemId);
+  if (index < 0) return items;
+  final InboxItem old = items[index];
+  switch (kind) {
+    case InboxActionKind.remove:
+      return <InboxItem>[
+        for (int i = 0; i < items.length; i += 1)
+          if (i != index) items[i],
+      ];
+    case InboxActionKind.edit:
+      // 纯文本块：与 wire 上 `action.content` 的形状一致（task 的编辑框只产出文本）。
+      final InboxItem edited = InboxItem(
+        id: old.id,
+        placement: old.placement,
+        rpcId: old.rpcId,
+        content: <Map<String, dynamic>>[
+          <String, dynamic>{'type': 'text', 'text': text},
+        ],
+      );
+      return <InboxItem>[
+        for (int i = 0; i < items.length; i += 1) if (i == index) edited else items[i],
+      ];
+    case InboxActionKind.steer:
+      // 从原位置摘掉，再追加到末尾（内核 steer = 删 next-turn + 插 next-step 尾）。
+      final InboxItem moved = InboxItem(
+        id: old.id,
+        placement: InboxPlacement.steering,
+        rpcId: old.rpcId,
+        content: old.content,
+      );
+      return <InboxItem>[
+        for (int i = 0; i < items.length; i += 1)
+          if (i != index) items[i],
+        moved,
+      ];
+  }
+}

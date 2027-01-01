@@ -173,6 +173,26 @@ void ApplyEvent(ProjectionState* state, const Json& event) {
     state->queued = std::max<std::int64_t>(0, state->queued - removed_count + inserted);
     return;
   }
+  // 本内核的 steer 落盘的是 `agent/inbox/moved`（0.4 的单事件迁移），不是 spliced。
+  // 它只影响 next-turn 的**条目数**：一条消息从 next-turn 搬到别处时该队列少一条。
+  // 不认它的话 `queued` 会算多，而 queued 直接参与 queuedMessageLimit 限流判定
+  // （kind.cc:173），结果就是「用户已经 steer 走了，却还被当成队列满、拒发卡片」。
+  //
+  // 方向判定要**两端都看**（inbox.h:79-82 的事件契约是 from/to 且两者必须不同）：
+  //   * from=next-turn、to=next-step  -> next-turn 少一条，queued-1；
+  //   * from=next-turn、to=next-turn  -> 不是迁移（伪造/损坏的日志），不扣；
+  //   * to 缺失（非法事件）           -> 不扣；
+  //   * from=next-step（搬到 next-turn 或原地） -> next-turn 不变，不扣。
+  // 只认 from 会在前两种情况**误扣**，把队列算少反过来又会让限流失效。
+  if (type == "agent/inbox/moved") {
+    if (payload.get_string("from") != "next-turn") return;
+    // `to` 必须**存在且不是 next-turn** 才算一次真迁移：键缺失时 get_string 给空串，
+    // 空串同样要挡掉（缺字段的 moved 是非法事件，按 auto 不扣，不能当成合法迁移）。
+    const std::string to = payload.get_string("to");
+    if (to.empty() || to == "next-turn") return;
+    state->queued = std::max<std::int64_t>(0, state->queued - 1);
+    return;
+  }
   // projection.ts:84-88 —— user/message（只认 action-cards 来源的 status 回执）。
   if (type == "user/message") {
     const Json* source = payload.find("source");

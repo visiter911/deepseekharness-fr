@@ -93,11 +93,16 @@ add_executable(dsh_tests
   # 只 include dsh/wire/router.h（dsh_wire 的 PUBLIC 头目录）与 foundation 的 json/status，
   # 链接沿用下面的 dsh_wire（router.cc 的真实实现），无需额外目标。
   router_args_contract_tests.cc
+  # v2：actionCards 投影（17 条）—— 只 include dsh/actioncards/projection.h 与 foundation 的 json.h，
+  # 走 dsh_actioncards 的真实实现（projection.cc / kind.cc 等），故下面补一条 dsh_actioncards 链接；
+  # 该库的 include 目录是 PUBLIC，链接后头文件自然可见。
+  actioncards_projection_tests.cc
 )
 # dsh_llm 只为 include 其公开头（openai.h 的 EndpointPathFor 是 inline，不需要链接实现）。
 # dsh_wire 只依赖 dsh_foundation（1.9.21 审查 #8 的 WS 帧长/分片上限测试在这里跑）。
 # dsh_tools：审查 #15 的 regex_space_tests 走真实 FsTools::Grep。
-target_link_libraries(dsh_tests PRIVATE dsh_foundation dsh_session dsh_llm dsh_wire dsh_tools)
+# dsh_actioncards：v2 的 actioncards_projection_tests 走真实投影实现（只依赖 foundation，MSVC 可编）。
+target_link_libraries(dsh_tests PRIVATE dsh_foundation dsh_session dsh_llm dsh_wire dsh_tools dsh_actioncards)
 # w6：schedule 存储域 v3 的用例要 include dsh/schedule/store.h，且 store.cc 已上面
 # 直接编进 dsh_tests（schedule 模块只依赖 foundation）。
 target_include_directories(dsh_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/schedule/include)

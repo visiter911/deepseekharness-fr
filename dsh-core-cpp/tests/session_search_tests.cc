@@ -15,11 +15,13 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "dsh/core/json.h"
+#include "dsh/session/search_cache_writeback.h"
 #include "dsh/session/session_search_index.h"
 #include "dsh/session/store.h"
 
@@ -723,4 +725,100 @@ RUN_TEST(StoreReadFrom_PartialTrailingLineIsNotConsumed) {
   if (!tail.empty()) EXPECT_EQ(tail[0].get_int64("seq", -1), static_cast<std::int64_t>(2));
   // offset 越过这条完整行（前进了一段，且不超过文件大小）。
   EXPECT_TRUE(tail_cur.offset > cur.offset);
+}
+
+// ---- 搜索缓存写回判定（SessionSearch 的缓存 100% miss 回归）----
+//
+// 被钉住的 bug：回写条件曾写成
+//     if (capacity > 0 && search_cache_.find(id) != end()) { ... }
+// 冷启动时 search_cache_ 是空 map，find 永远返回 end() -> 一次都写不进去，
+// 而且顶层没有其它插入点 -> 缓存 100% miss 且永远空着（hit 分支根本走不到）。
+//
+// 现在判定抽成纯函数 dsh::SearchCacheShouldWriteBack，生产代码（session_ops.cc）
+// 调用的是**同一个**函数。下面按真值表逐格覆盖，包括边界。
+//
+// 为什么要抽成纯函数：dsh_tests 不链接 core engine（Engine::SessionSearch 在 MSVC
+// 上编不出来 —— core engine 依赖 quickjs，见 tests/CMakeLists.txt 的链接列表），
+// 所以「两次 SessionSearch 后 SearchCacheSize() > 0」这条端到端断言无法在此环境
+// 运行。抽纯函数是为了让这段判定**有真实覆盖**，而不是留一个测不到的洞。
+
+RUN_TEST(SearchCacheWriteBack_ColdStartInsertsOnEmptyMap) {
+  // ★ 原 bug 的直接回归：容量正常、**没命中过**、表里也没有该条目。
+  // 旧实现返回 false（永远写不进去）；正确行为是 true（新建）。
+  EXPECT_TRUE(dsh::SearchCacheShouldWriteBack(true, /*had_cache=*/false,
+                                             /*still_present=*/false));
+  // 表恰好有同名条目（例如别的线程刚插了一条）也同样允许覆盖成自己读到的结果。
+  EXPECT_TRUE(dsh::SearchCacheShouldWriteBack(true, false, true));
+}
+
+RUN_TEST(SearchCacheWriteBack_CachedEntryStillPresentUpdates) {
+  // 命中且条目仍在 -> 正常更新（增量续读后把新文本写回）。
+  EXPECT_TRUE(dsh::SearchCacheShouldWriteBack(true, /*had_cache=*/true,
+                                             /*still_present=*/true));
+}
+
+RUN_TEST(SearchCacheWriteBack_EvictedAfterHitIsNotResurrected) {
+  // 命中过、但读盘期间（锁外）被另一线程按容量淘汰 -> **不写回**。
+  // 这是上一轮为「复活」加的竞态修复，必须保留：无条件写回会把一条已不在
+  // LRU 链里的 entry 塞回去，它既不淘汰也不再失效。
+  EXPECT_TRUE(!dsh::SearchCacheShouldWriteBack(true, /*had_cache=*/true,
+                                              /*still_present=*/false));
+}
+
+RUN_TEST(SearchCacheWriteBack_CapacityZeroDisablesCache) {
+  // 容量 0 = 关闭缓存：无论命中与否、条目在不在，一律不写。
+  EXPECT_TRUE(!dsh::SearchCacheShouldWriteBack(false, false, false));
+  EXPECT_TRUE(!dsh::SearchCacheShouldWriteBack(false, false, true));
+  EXPECT_TRUE(!dsh::SearchCacheShouldWriteBack(false, true, false));
+  EXPECT_TRUE(!dsh::SearchCacheShouldWriteBack(false, true, true));
+}
+
+RUN_TEST(SearchCacheWriteBack_FullTruthTableHasNoHole) {
+  // 穷举三元组全部 8 种组合，把真值表钉死。
+  // 只有一种情况「命中过但条目没了」是不写，其余（容量>0 时）都写。
+  for (int cap = 0; cap <= 1; ++cap) {
+    for (int had = 0; had <= 1; ++had) {
+      for (int present = 0; present <= 1; ++present) {
+        const bool expected = (cap == 1) && ((had == 0) || (present == 1));
+        EXPECT_EQ(dsh::SearchCacheShouldWriteBack(cap == 1, had == 1, present == 1), expected);
+      }
+    }
+  }
+}
+
+RUN_TEST(SearchCacheWriteBack_SimulatedCacheGrowsFromEmpty) {
+  // 用一张**模拟的** map 跑两轮 SessionSearch 的写回决策，确认缓存真能从空长起来。
+  //
+  // 这不能覆盖 Engine::SessionSearch 的接线（不链 core engine，见文件头说明），
+  // 但它覆盖了「第一轮冷插入 -> search_cache_ 非空 -> 第二轮命中」这条**因果链**本身：
+  // 旧判定会让第一轮返回 false，于是第二轮 had_cache 仍为 false、表永远空。
+  std::map<std::string, int> cache;  // 用 int 代替 SearchCacheEntry，只验证存在性
+  const std::size_t capacity = 4;
+
+  // 第一轮：表是空的。
+  {
+    const std::size_t before = cache.size();
+    const bool had_cache = cache.find("s1") != cache.end();
+    const bool still_present = cache.find("s1") != cache.end();
+    const bool write = dsh::SearchCacheShouldWriteBack(capacity > 0, had_cache, still_present);
+    if (write) cache["s1"] = 1;
+    EXPECT_TRUE(write);                        // 冷插入必须发生
+    EXPECT_EQ(before, static_cast<std::size_t>(0));
+    EXPECT_EQ(cache.size(), static_cast<std::size_t>(1));
+  }
+  // 第二轮：应该**命中**（缓存非空）并正常更新 —— 这正是旧实现拿不到的状态。
+  {
+    const bool had_cache = cache.find("s1") != cache.end();
+    const bool still_present = cache.find("s1") != cache.end();
+    EXPECT_TRUE(had_cache);                    // ★ 旧实现这里恒为 false
+    const bool write = dsh::SearchCacheShouldWriteBack(capacity > 0, had_cache, still_present);
+    EXPECT_TRUE(write);
+    if (write) cache["s1"] = 2;
+    EXPECT_EQ(cache.size(), static_cast<std::size_t>(1));
+  }
+  // 容量中途调小到 0：下一轮不再写。
+  {
+    const bool write = dsh::SearchCacheShouldWriteBack(/*capacity_positive=*/false, true, true);
+    EXPECT_TRUE(!write);
+  }
 }
