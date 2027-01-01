@@ -127,6 +127,22 @@ Future<_FakeClient> _pump(
 }
 
 void main() {
+  // 「内置插件」页是只读清单：没有任何会落盘的编辑，所以**不应该**有
+  // 页脚「保存」按钮（挂一个永远置灰的假按钮会把用户引到死路）。
+  // 真实开关写入在插件页的 plugin-manager/setEnabled，不在本页。
+  testWidgets('只读清单页：不画页脚「保存」，也不会发任何 settings 写', (
+    WidgetTester tester,
+  ) async {
+    final fake = await _pump(tester);
+    expect(find.byKey(const ValueKey<String>('settings-save-button')),
+        findsNothing,
+        reason: '本页没有可保存的编辑，不许挂假保存按钮');
+    expect(
+        fake.calls.where((String e) => e.startsWith('settings/')).toList(),
+        isEmpty,
+        reason: '本页只读 plugin-inventory/list，不许写设置');
+  });
+
   testWidgets('页头、搜索框与「全局插件」组标题都渲染', (WidgetTester tester) async {
     await _pump(tester);
 

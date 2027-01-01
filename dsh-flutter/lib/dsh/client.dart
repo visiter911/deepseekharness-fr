@@ -637,14 +637,21 @@ class DshClient extends ChangeNotifier {
     return 'none';
   }
 
-  /// 可以选的思考等级：从 none 到能力上限。模型只支持到 low 时，
-  /// 菜单里就只出现「无 / 低」——不列出内核一定会裁掉的高档位。
+  /// 可以选的思考等级。
+  ///
+  /// **1.9.44**：模型若声明了 `reasoning_levels`（非空），就用它 —— 那是用户在
+  /// 模型能力页**手动点亮**的集合（可跨档，如「高 + 最高」），已按升序归一；
+  /// 否则回落到旧逻辑「从 none 到能力上限 `reasoning`」，老数据行为不变。
   List<String> get reasoningChoices {
+    for (final m in _modelOptions) {
+      if (m.id != _selectedModel) continue;
+      if (m.reasoningLevels.isNotEmpty) return m.reasoningLevels;
+      break;
+    }
     final cap = reasoningRankOf(reasoningCap);
-    const all = ['none', 'low', 'medium', 'high'];
-    return [
-      for (var i = 0; i < all.length; i++)
-        if (i <= cap) all[i],
+    return <String>[
+      for (var i = 0; i < kAllReasoningLevels.length; i++)
+        if (i <= cap) kAllReasoningLevels[i],
     ];
   }
 
@@ -893,6 +900,12 @@ class DshClient extends ChangeNotifier {
   int _revision = 0;
   String _attemptId = '';
   int _attemptIndex = 0;
+  /// 当前 attempt 已**应用**到的最大 index（水位，含）。
+  ///
+  /// 与 `_attemptIndex`（下一个期望序号）不同：水位是「已经画进行里」的事实，
+  /// 中途任何一次重排（snapshot 重放 / assistant/message 提交 / 断线重连后继续收
+  /// chunk）都不会让它回退。chunk 只要 `index <= 水位` 就是重复投递，直接丢。
+  int _attemptWatermark = -1;
   String? _attemptRowId;
   String? _reasoningRowId;
   String _turnKey = '';
@@ -2980,6 +2993,7 @@ class DshClient extends ChangeNotifier {
     _attemptRowId = null;
     _reasoningRowId = null;
     _attemptIndex = 0;
+    _attemptWatermark = -1;
     _revision = 0;
     _turnOpen = false;
     _retryChain = RetryChain();
@@ -3843,10 +3857,15 @@ class DshClient extends ChangeNotifier {
       // assistant/message 一次性落地（这就是「第二轮起对话页不流式」）。
       _revision = revision;
       _attemptIndex = 0;
+      _attemptWatermark = -1;
       _attemptId = attemptId;
       _attemptRowId = 'as:$attemptId';
       _reasoningRowId = 'rs:$attemptId';
     } else if (type == 'chunk') {
+    // 按 attempt 的 index 水位去重（_attemptWatermark 见字段注释）：
+    //   * `index <= 水位` → 这条 chunk 的文本已经在行里（或已随持久行提交），
+    //     再 append 就是同一段文字出现两份（1.9.43 实机：代码块每行两次）；
+    //   * 水位只前移、不回退，所以中途重排/重放不会把已应用的 chunk 又放进来。
       final attempt = frame['attemptId'] as String? ?? '';
       final index = asInt(frame['index'], -1);
       // 串话防护：不是当前 attempt 的帧一律不收（不落到别人的行上）。
@@ -3863,6 +3882,8 @@ class DshClient extends ChangeNotifier {
       // 现在的口径：
       //   * 严格更旧（index < _attemptIndex，或 revision 不变的重放帧）→ 丢弃；
       //   * 否则接受并把基准追到该帧（跳过丢失区间，后续继续接得上）。
+      // 水位判据：<= 已应用的最大 index 就是重复（不论起点计数是怎样的）。
+      if (index >= 0 && index <= _attemptWatermark) return;
       final bool stale = index >= 0 && index < _attemptIndex;
       if (stale) return;
       // revision 只用来判「同一 attempt 内的重放」：倒退视为乱序，丢弃。
@@ -3870,6 +3891,7 @@ class DshClient extends ChangeNotifier {
       _revision = revision;
       // index 追到该帧之后（丢帧时它可能跳过若干号）。
       _attemptIndex = index >= 0 ? index + 1 : _attemptIndex + 1;
+      if (index > _attemptWatermark) _attemptWatermark = index;
       final (text, isReasoning) = chunkText(asMap(frame['chunk']));
       if (text.isNotEmpty) _appendDelta(text, isReasoning);
     } else if (type == 'end') {
@@ -3901,6 +3923,8 @@ class DshClient extends ChangeNotifier {
       _attemptRowId = null;
       _reasoningRowId = null;
       _attemptId = '';
+      // 水位**不**清零（见 `_attemptWatermark`）：end 之后同一 attempt 迟到的 chunk
+      // 会因 `attempt != _attemptId` 被拒；新 attempt 在 start 里重置水位。
     }
     notifyListeners();
   }

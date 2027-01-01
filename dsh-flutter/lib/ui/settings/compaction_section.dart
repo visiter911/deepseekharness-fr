@@ -27,8 +27,11 @@ import 'settings_rows.dart';
 /// 所以它们的输入框留空时显示 schema 的 default 作为提示；清空后写回是 unset
 /// （settings/mutate），不是写空串或 0。
 ///
-/// retainRatio 与 retainTokens 互斥（config.ts:292-294）：填其中一个并保存时，
-/// 会用一次 settings/mutate 把另一个清掉（见 [_CompactionSectionState._saveRetention]）。
+/// retainRatio 与 retainTokens 互斥（config.ts:292-294）：两个都填时保存被拒；
+/// 清空其中一个再保存，会在同一次 settings/mutate 里 set 一个、unset/清空另一个。
+///
+/// 所有字段都是本地草稿：文本/开关改动不发 RPC，点页脚「保存」才合成一条
+/// settings/mutate 落盘（见 [_CompactionSectionState._saveAll]）。
 class CompactionSection extends StatefulWidget {
   const CompactionSection({super.key, required this.pal, required this.client});
 
@@ -206,19 +209,31 @@ String _shown(String text) => text.isEmpty ? '空' : text;
 class _CompactionSectionState extends State<CompactionSection> {
   late final SettingsData _data = SettingsData(widget.client);
 
-  /// key -> 输入框控制器；失焦/回车才写回，避免每敲一个字刷一次 CAS 写。
+  /// key -> 输入框控制器；输入只改本地草稿，点页脚「保存」才一次写回。
   final Map<String, TextEditingController> _ctl = <String, TextEditingController>{};
 
-  /// 正在编辑（有焦点）的字段：服务端回包刷新时不覆盖用户还没提交的输入。
-  final Set<String> _editing = <String>{};
+  /// 用户改过、尚未成功保存的文本字段：服务端回包刷新时不覆盖草稿。
+  final Set<String> _touched = <String>{};
 
-  bool _busy = false;
+  /// 开关的本地草稿（未成功保存的改动）；不在表里时读服务端生效值。
+  final Map<String, bool> _boolDraft = <String, bool>{};
+
+  /// 正在把服务端值灌进控制器（此时 controller 的变更通知不算用户编辑）。
+  bool _syncing = false;
+
+  /// 保存中（页脚按钮显示「保存中…」并禁用）。
+  bool _saving = false;
 
   @override
   void initState() {
     super.initState();
     for (final _CompactionField f in _textFields) {
-      _ctl[f.key] = TextEditingController(text: _format(_valueOf(f.key)));
+      final TextEditingController c =
+          TextEditingController(text: _format(_valueOf(f.key)));
+      c.addListener(() {
+        if (!_syncing) _touched.add(f.key);
+      });
+      _ctl[f.key] = c;
     }
     _data.addListener(_onData);
     unawaited(_data.load());
@@ -240,14 +255,22 @@ class _CompactionSectionState extends State<CompactionSection> {
     setState(() {});
   }
 
-  void _syncControllers() {
-    for (final _CompactionField f in _textFields) {
-      if (_editing.contains(f.key)) continue;
-      final String text = _format(_valueOf(f.key));
-      final TextEditingController c = _ctl[f.key]!;
-      if (c.text != text) c.text = text;
+  void _syncControllers({bool force = false}) {
+    _syncing = true;
+    try {
+      for (final _CompactionField f in _textFields) {
+        if (!force && _touched.contains(f.key)) continue;
+        final String text = _format(_valueOf(f.key));
+        final TextEditingController c = _ctl[f.key]!;
+        if (c.text != text) c.text = text;
+      }
+    } finally {
+      _syncing = false;
     }
   }
+
+  /// 开关当前显示值：本地草稿优先，否则服务端生效值。
+  bool _boolOf(String key) => _boolDraft[key] ?? _data.boolOf('compaction', key);
 
   /// 字段当前生效值（含 defaults 合成）。`summaryToolResultLimits.*` 从嵌套对象里取。
   Object? _valueOf(String key) {
@@ -302,12 +325,10 @@ class _CompactionSectionState extends State<CompactionSection> {
 
   /// 按原版 config.ts 的 validatePolicy / resolveConfig 规则校验当前界面上的整份配置。
   ///
-  /// [committing] / [candidate]：正在保存的字段及其候选值（开关是布尔，文本字段是
-  /// 控制器里的文本）。返回 null 表示通过，否则是原版风格的首条错误消息。
-  String? _validateAll({String? committing, Object? candidate}) {
-    final bool retainTail = committing == 'retainTail'
-        ? candidate == true
-        : _data.boolOf('compaction', 'retainTail');
+  /// 校验的是界面上的整份草稿（开关看本地草稿、文本看控制器）。返回 null 表示
+  /// 通过，否则是原版风格的首条错误消息。
+  String? _validateAll() {
+    final bool retainTail = _boolOf('retainTail');
 
     final String thrText = _ctl['thresholdRatio']!.text.trim();
     final double? thr = _ratio(thrText);
@@ -331,18 +352,15 @@ class _CompactionSectionState extends State<CompactionSection> {
     if (tokensText.isNotEmpty && (tokens == null || tokens < 0)) {
       return 'BasicCompactionConfig.retainTokens (${_shown(tokensText)}) must be a non-negative integer';
     }
-    bool ratioExplicit = ratio != null;
-    bool tokensSet = tokens != null;
-    // 正在保存 retainRatio / retainTokens 时，写回会同时清掉互斥的另一个
-    // （见 _saveRetention），所以这里按「保存后的形态」校验。
-    if (committing == 'retainTokens' && tokensSet) ratioExplicit = false;
-    if (committing == 'retainRatio' && ratioExplicit) tokensSet = false;
+    final bool ratioExplicit = ratio != null;
+    final bool tokensSet = tokens != null;
+    // 两个都填 = 互斥（原版 config.ts:292-294）。想换口径要先把另一个清空再保存。
     if (ratioExplicit && tokensSet) {
       return 'BasicCompactionConfig: retainRatio and retainTokens are mutually exclusive';
     }
     // 只有 retainTail=true 才校验 retainRatio < thresholdRatio（config.ts:108/124）。
     if (retainTail && !tokensSet) {
-      final double effective = ratioExplicit ? ratio! : _defaultRetainRatio;
+      final double effective = ratioExplicit ? ratio : _defaultRetainRatio;
       if (effective >= thr) {
         return 'BasicCompactionConfig: retainRatio (${_fmtNum(effective)}) must be less than '
             'the resolved thresholdRatio (${_fmtNum(thr)})';
@@ -473,135 +491,115 @@ class _CompactionSectionState extends State<CompactionSection> {
     }
   }
 
-  /// retainRatio / retainTokens：写自己，同时清掉 user 层里互斥的另一个。
-  Future<String?> _saveRetention(String key) async {
-    final String text = _ctl[key]!.text.trim();
-    final Map<String, dynamic> user = asMap(_data.viewOf('compaction')['user']);
-    final List<Map<String, dynamic>> ops = <Map<String, dynamic>>[];
-    if (key == 'retainRatio') {
-      if (text.isEmpty) {
-        if (!user.containsKey('retainRatio')) return null;
-        ops.add(<String, dynamic>{'op': 'unset', 'path': <String>['retainRatio']});
-      } else {
-        ops.add(<String, dynamic>{
-          'op': 'set',
-          'path': <String>['retainRatio'],
-          'value': double.parse(text),
-        });
-      }
-      // 空串 = 未设置（ParseOptionalInteger 的口径），比 unset 更稳：defaults 里本来就有它。
-      if (user.containsKey('retainTokens') && (user['retainTokens'] ?? '') != '') {
-        ops.add(<String, dynamic>{'op': 'set', 'path': <String>['retainTokens'], 'value': ''});
-      }
-    } else {
-      if (text.isEmpty) {
-        if (!user.containsKey('retainTokens')) return null;
-        ops.add(<String, dynamic>{'op': 'unset', 'path': <String>['retainTokens']});
-      } else {
-        ops.add(<String, dynamic>{'op': 'set', 'path': <String>['retainTokens'], 'value': text});
-      }
-      // retainRatio 不在 defaults 里，只能 unset 才会回到「继承 0.16」。
-      if (user.containsKey('retainRatio')) {
-        ops.add(<String, dynamic>{'op': 'unset', 'path': <String>['retainRatio']});
-      }
-    }
-    if (ops.isEmpty) return null;
-    return _mutate(ops);
+  void _snack(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(content: Text(message, maxLines: 4)),
+    );
   }
 
-  Future<String?> _saveLimits() async {
+  /// 页脚「保存」：把界面上所有与已保存值不同的字段合成**一条** settings/mutate
+  /// （set / unset 同时可能发生，同一个 expectedRevision），成功后整表重拉；
+  /// 校验不过或写失败都不落盘、草稿保留。
+  Future<void> _saveAll() async {
+    if (_saving || !mounted) return;
+    final String? invalid = _validateAll();
+    if (invalid != null) {
+      _notifyError(invalid);
+      return;
+    }
+    final Map<String, dynamic> user = asMap(_data.viewOf('compaction')['user']);
+    final List<Map<String, dynamic>> ops = <Map<String, dynamic>>[];
+    void setOp(String key, Object? value) {
+      ops.add(<String, dynamic>{'op': 'set', 'path': <String>[key], 'value': value});
+    }
+    void unsetOp(String key) {
+      ops.add(<String, dynamic>{'op': 'unset', 'path': <String>[key]});
+    }
+
+    for (final _CompactionField f in _textFields) {
+      final String key = f.key;
+      if (key.startsWith('summaryToolResultLimits.')) continue; // 下面整对象写
+      if (key == 'summarizationProvider' || key == 'summarizationModel') continue; // 成对写
+      final String text = _ctl[key]!.text.trim();
+      switch (f.kind) {
+        case _CompactionKind.ratio:
+        case _CompactionKind.nonNegativeInt:
+        case _CompactionKind.positiveInt:
+          if (text.isEmpty) {
+            // 只有可选字段可能留空（retainRatio / minSummaryTokens）；
+            // 非可选字段的留空已被 _validateAll 拦下。留空 = unset 回继承默认。
+            if (user.containsKey(key)) unsetOp(key);
+          } else if (!_isUnchanged(key, text)) {
+            setOp(key, _typedValue(key, text));
+          }
+        case _CompactionKind.text:
+          if (text.isEmpty) {
+            if (user.containsKey(key)) unsetOp(key);
+          } else if (!_isUnchanged(key, text)) {
+            setOp(key, text);
+          }
+      }
+    }
+
+    // 摘要路由对（config.ts:307-327）：同空或同非空，成对写。
+    final String provider = _ctl['summarizationProvider']!.text.trim();
+    final String model = _ctl['summarizationModel']!.text.trim();
+    if (provider != _data.stringOf('compaction', 'summarizationProvider').trim() ||
+        model != _data.stringOf('compaction', 'summarizationModel').trim()) {
+      setOp('summarizationProvider', provider);
+      setOp('summarizationModel', model);
+    }
+
+    // 三个裁剪子字段在 schema 里是同一个对象：整对象写。
     final Map<String, dynamic> limits = <String, dynamic>{
-      'thresholdChars': int.parse(_ctl['summaryToolResultLimits.thresholdChars']!.text.trim()),
+      'thresholdChars':
+          int.parse(_ctl['summaryToolResultLimits.thresholdChars']!.text.trim()),
       'headChars': int.parse(_ctl['summaryToolResultLimits.headChars']!.text.trim()),
       'tailChars': int.parse(_ctl['summaryToolResultLimits.tailChars']!.text.trim()),
     };
-    final Map<String, dynamic> cur = asMap(
-      _data.valueOf('compaction', 'summaryToolResultLimits'),
-    );
-    if (cur['thresholdChars'] == limits['thresholdChars'] &&
-        cur['headChars'] == limits['headChars'] &&
-        cur['tailChars'] == limits['tailChars']) {
-      return null;
+    final Map<String, dynamic> curLimits =
+        asMap(_data.valueOf('compaction', 'summaryToolResultLimits'));
+    if (curLimits['thresholdChars'] != limits['thresholdChars'] ||
+        curLimits['headChars'] != limits['headChars'] ||
+        curLimits['tailChars'] != limits['tailChars']) {
+      setOp('summaryToolResultLimits', limits);
     }
-    return _data.save('compaction', 'summaryToolResultLimits', limits);
-  }
 
-  /// 摘要路由对（config.ts:307-327）：两格必须同空或同非空，所以成对写回。
-  Future<String?> _saveSummarizationPair() async {
-    final String provider = _ctl['summarizationProvider']!.text.trim();
-    final String model = _ctl['summarizationModel']!.text.trim();
-    if (provider == _data.stringOf('compaction', 'summarizationProvider').trim() &&
-        model == _data.stringOf('compaction', 'summarizationModel').trim()) {
-      return null;
+    for (final String key in <String>[
+      'auto',
+      'retainTail',
+      'quoteBeforeSummary',
+      'includeFailedToolCalls',
+    ]) {
+      final bool? next = _boolDraft[key];
+      if (next != null && next != _data.boolOf('compaction', key)) setOp(key, next);
     }
-    try {
-      await widget.client.rpc('settings/update', <String, dynamic>{
-        'ns': 'compaction',
-        'patch': <String, dynamic>{
-          'summarizationProvider': provider,
-          'summarizationModel': model,
-        },
-        'expectedRevision': asInt(_data.viewOf('compaction')['revision']),
-      });
-      await _data.load();
-      return null;
-    } catch (e) {
-      final String msg = e.toString();
-      if (msg.contains('settings/conflict')) unawaited(_data.load());
-      return msg;
-    }
-  }
 
-  Future<void> _commitText(String key) async {
-    if (_busy || !mounted) return;
-    final String text = _ctl[key]!.text.trim();
-    final String? err = _validateAll(committing: key);
-    if (err != null) {
-      _notifyError(err);
+    if (ops.isEmpty) {
+      _snack('已保存');
       return;
     }
-    if (_isUnchanged(key, text)) return;
-    setState(() => _busy = true);
-    try {
-      String? saveErr;
-      if (key == 'retainRatio' || key == 'retainTokens') {
-        saveErr = await _saveRetention(key);
-      } else if (key == 'summarizationProvider' || key == 'summarizationModel') {
-        saveErr = await _saveSummarizationPair();
-      } else if (key == 'minSummaryTokens' && text.isEmpty) {
-        saveErr = await _mutate(<Map<String, dynamic>>[
-          <String, dynamic>{'op': 'unset', 'path': <String>['minSummaryTokens']},
-        ]);
-      } else if (key.startsWith('summaryToolResultLimits.')) {
-        saveErr = await _saveLimits();
-      } else {
-        saveErr = await _data.save('compaction', key, _typedValue(key, text));
-      }
-      if (saveErr != null) _notifyError('保存失败：$saveErr');
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  Future<void> _setBool(String key, bool next) async {
-    if (_busy) return;
-    final String? err = _validateAll(committing: key, candidate: next);
+    setState(() => _saving = true);
+    final String? err = await _mutate(ops);
+    if (!mounted) return;
     if (err != null) {
-      _notifyError(err);
+      setState(() => _saving = false);
+      _notifyError('保存失败：$err');
       return;
     }
-    setState(() => _busy = true);
-    try {
-      final String? saveErr = await _data.save('compaction', key, next);
-      if (saveErr != null) _notifyError('保存失败：$saveErr');
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
+    setState(() {
+      _saving = false;
+      _touched.clear();
+      _boolDraft.clear();
+      _syncControllers(force: true);
+    });
+    _snack('已保存');
   }
 
   Future<void> _clearLegacy(List<String> keys) async {
-    if (_busy) return;
-    setState(() => _busy = true);
+    if (_saving) return;
+    setState(() => _saving = true);
     try {
       final List<Map<String, dynamic>> ops = <Map<String, dynamic>>[
         for (final String k in keys)
@@ -610,7 +608,7 @@ class _CompactionSectionState extends State<CompactionSection> {
       final String? err = await _mutate(ops);
       if (err != null) _notifyError('清除失败：$err');
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) setState(() => _saving = false);
     }
   }
 
@@ -666,7 +664,7 @@ class _CompactionSectionState extends State<CompactionSection> {
         const SizedBox(height: 4),
         Text(
           '原版 dsh-compaction-basic 0.4 的压缩策略（引用态 / 保留态、引用块预算、摘要与失败暂停）；'
-          '改完下一条消息生效，不用重启内核。',
+          '改完点「保存」，下一条消息生效，不用重启内核。',
           style: TextStyle(fontSize: 14, height: 22 / 14, color: pal.labelTertiary),
         ),
         if (_data.error != null) ...<Widget>[
@@ -721,11 +719,54 @@ class _CompactionSectionState extends State<CompactionSection> {
     rows.add(_textRow(pal, 'summarizationProvider'));
     rows.add(_textRow(pal, 'summarizationModel'));
     rows.add(_statusRow(pal));
+    rows.add(_footer(pal));
     return rows;
   }
 
+  /// 页脚：保存按钮（样式同 shell_section 的 _footer）。
+  Widget _footer(DshPalette pal) {
+    final Color labelOnPrimary =
+        pal.dark ? const Color(0xFF353638) : const Color(0xFFFFFFFF);
+    return Padding(
+      padding: const EdgeInsets.only(top: 16),
+      child: Row(
+        children: <Widget>[
+          const Spacer(),
+          Opacity(
+            opacity: _saving ? 0.4 : 1,
+            child: GestureDetector(
+              key: const ValueKey<String>('compaction-save-button'),
+              onTap: _saving ? null : () => unawaited(_saveAll()),
+              behavior: HitTestBehavior.opaque,
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
+                decoration: BoxDecoration(
+                  color: pal.labelPrimary,
+                  borderRadius: BorderRadius.circular(DshRadius.md),
+                  border: Border.all(
+                    color: const Color(0x00000000),
+                    width: 1,
+                  ),
+                ),
+                child: Text(
+                  _saving ? '保存中…' : '保存',
+                  style: TextStyle(
+                    fontSize: 13,
+                    height: 1.5,
+                    color: labelOnPrimary,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _switchRow(DshPalette pal, String key, String title, String fallbackDesc) {
-    final bool value = _data.boolOf('compaction', key);
+    final bool value = _boolOf(key);
     return SettingsRow(
       pal: pal,
       title: title,
@@ -734,10 +775,11 @@ class _CompactionSectionState extends State<CompactionSection> {
         key: ValueKey<String>('compaction-switch-$key'),
         child: DshSwitch(
           value: value,
-          onChanged: _busy
+          // 只改本地草稿；点页脚「保存」才写回（保存时统一校验）。
+          onChanged: _saving
               ? null
               : (bool next) {
-                  unawaited(_setBool(key, next));
+                  setState(() => _boolDraft[key] = next);
                 },
         ),
       ),
@@ -752,25 +794,13 @@ class _CompactionSectionState extends State<CompactionSection> {
       title: f.title,
       description: _descriptionOf(key, f.fallbackDescription),
       stacked: true,
-      control: Focus(
-        onFocusChange: (bool focused) {
-          if (focused) {
-            _editing.add(key);
-          } else {
-            _editing.remove(key);
-            unawaited(_commitText(key));
-          }
-        },
-        child: SettingsTextField(
-          key: ValueKey<String>('compaction-field-$key'),
-          pal: pal,
-          controller: ctl,
-          hint: f.hint,
-          enabled: !_busy,
-          onSubmitted: (String _) {
-            unawaited(_commitText(key));
-          },
-        ),
+      // 输入只改本地草稿：不再失焦/回车即存，统一由页脚「保存」落盘。
+      control: SettingsTextField(
+        key: ValueKey<String>('compaction-field-$key'),
+        pal: pal,
+        controller: ctl,
+        hint: f.hint,
+        enabled: !_saving,
       ),
     );
   }
@@ -795,7 +825,7 @@ class _CompactionSectionState extends State<CompactionSection> {
           const SizedBox(height: 8),
           OutlinedButton(
             key: const ValueKey<String>('compaction-clear-legacy'),
-            onPressed: _busy ? null : () => unawaited(_clearLegacy(keys)),
+            onPressed: _saving ? null : () => unawaited(_clearLegacy(keys)),
             style: OutlinedButton.styleFrom(
               foregroundColor: pal.labelSecondary,
               side: BorderSide(color: pal.borderL4, width: 0.5),

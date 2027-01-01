@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../../dsh/models.dart'
+    show kAllReasoningLevels, reasoningRankOf, reasoningLevelsFromJson, reasoningLabelOf;
 import '../../dsh/theme.dart';
 import '../motion.dart';
 import 'model_capacity.dart';
@@ -87,12 +89,7 @@ class _ModelCapabilitiesPageState extends State<ModelCapabilitiesPage> {
 
   /// 内核 schema 允许的档位（settings/endpoints.cc:431-432 的 union 值），
   /// 顺序即强弱升序（engine.h:121-127 的 ReasoningRank）。
-  static const List<String> _allLevels = <String>[
-    'none',
-    'low',
-    'medium',
-    'high',
-  ];
+  static const List<String> _allLevels = kAllReasoningLevels;
 
   List<String> get _levels =>
       protocolReasoningLevels(widget.protocol, _allLevels).levels;
@@ -337,7 +334,8 @@ class _ModelCapabilitiesPageState extends State<ModelCapabilitiesPage> {
   Widget _row(DshPalette pal, int i) {
     final m = _models[i];
     final id = m['id'] as String? ?? '';
-    final reasoning = m['reasoning'] as String? ?? 'none';
+    // 旧字段 `reasoning` 仍在用（_selectedLevelsOf / _toggleLevel 会读写它），
+    // 但本行不再需要单独取出——点亮集合统一走 _selectedLevelsOf(m)。
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
@@ -418,7 +416,12 @@ class _ModelCapabilitiesPageState extends State<ModelCapabilitiesPage> {
             ],
           ),
         ),
-        // 推理等级 = 能力上限（engine.h:115-120；字段定义 endpoints.cc:431-432）。
+        // 推理等级：**多选点亮**（1.9.44）。
+        //
+        // 用户要求「按一下点亮」并「可以手动选部分，比如高 + max」，所以从单选
+        // 改成 toggle 集合：点中的档位写进 `reasoning_levels`（升序字符串数组），
+        // 同时把 `reasoning` 设为选中集合里的**最高档**（空则 none）以兼容旧字段
+        // —— 老内核只认 `reasoning` 时仍按「能力上限」裁剪，不至于失效。
         _field(
           pal,
           '推理等级',
@@ -430,8 +433,8 @@ class _ModelCapabilitiesPageState extends State<ModelCapabilitiesPage> {
                 _chip(
                   pal,
                   _levelLabel(level),
-                  reasoning == level,
-                  () => setState(() => m['reasoning'] = level),
+                  _selectedLevelsOf(m).contains(level),
+                  () => _toggleLevel(m, level),
                 ),
             ],
           ),
@@ -477,18 +480,61 @@ class _ModelCapabilitiesPageState extends State<ModelCapabilitiesPage> {
     });
   }
 
-  static String _levelLabel(String level) {
-    switch (level) {
-      case 'low':
-        return '低';
-      case 'medium':
-        return '中';
-      case 'high':
-        return '高';
-      default:
-        return '无';
-    }
+  /// 当前**点亮**的等级集合（升序）。
+  ///
+  /// 有 `reasoning_levels`（非空）就直接用它；否则从旧字段 `reasoning` 上限
+  /// **推导**：老数据只有一个「最高档」，等价于「none 到该档全亮」。
+  /// 这样升级后老配置在界面上仍显示成合理的多选状态。
+  static List<String> _selectedLevelsOf(Map<String, dynamic> m) {
+    final raw = reasoningLevelsFromJson(m['reasoning_levels']);
+    if (raw.isNotEmpty) return raw;
+    final int cap = reasoningRankOf(m['reasoning'] as String? ?? 'none');
+    return <String>[
+      for (var i = 0; i <= cap && i < kAllReasoningLevels.length; i++)
+        kAllReasoningLevels[i],
+    ];
   }
+
+  /// 点一下 toggle 一个档位，并同步旧字段 `reasoning` = 选中集合的最高档。
+  ///
+  /// **用户把最后一档也取消时，落盘成 `reasoning_levels = ['none']`（「只有无」），
+  /// 不是 `[]`**（v1 复审 H3）。两个不能混：
+  /// - `[]` 在本页 [_selectedLevelsOf] 里会被当成「没配新字段」→ 按 `reasoning`
+  ///   （此时为 none）推导回 `['none']`，界面**照样显示「无」点亮**；
+  /// - 而内核把 `[]` 当「**未配置**」→ 回落到旧语义（上限 none 不裁剪 → 全档可选），
+  ///   与拼命点亮的界面自相矛盾。
+  /// 所以全取消 = 「只保留无」= 与用户直接点「无」完全同一种状态，页面与 composer
+  /// 语义一致（model_capabilities_page.dart 的 chips 与 reasoningChoices 都读同一集合）。
+  void _toggleLevel(Map<String, dynamic> m, String level) {
+    final List<String> current = _selectedLevelsOf(m).toList();
+    final List<String> next = current.contains(level)
+        ? (current.where((String e) => e != level).toList())
+        : <String>[...current, level];
+    setState(() {
+      // 升序归一（`kAllReasoningLevels` 是唯一顺序权威）。
+      final List<String> ordered = <String>[
+        for (final String lv in kAllReasoningLevels)
+          if (next.contains(lv)) lv,
+      ];
+      // 全取消 → 等价于「只点亮无」；绝不写空数组（见方法注释）。
+      final List<String> stored =
+          ordered.isEmpty ? const <String>['none'] : ordered;
+      m['reasoning_levels'] = stored;
+      // 兼容旧字段：选中集合的最高档（`['none']` 的最高档就是 none）。
+      m['reasoning'] = stored.reduce(
+        (String a, String b) =>
+            reasoningRankOf(a) >= reasoningRankOf(b) ? a : b,
+      );
+    });
+  }
+
+  /// 档位显示名：**统一走 models.dart 的 [reasoningLabelOf]**，不在这里再抄一份
+  /// switch。
+  ///
+  /// 这里原本是四档 switch（low/medium/high/default→无）；扩到七档时若照抄，
+  /// `minimal/xhigh/max` 会全部落到 default 变成三个「无」，页面上根本看不出
+  /// 「最低/很高/最高」。所以直接复用唯一权威实现。
+  static String _levelLabel(String level) => reasoningLabelOf(level);
 
   Widget _field(DshPalette pal, String label, Widget control) {
     return Padding(

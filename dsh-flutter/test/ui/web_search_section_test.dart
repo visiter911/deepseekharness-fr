@@ -1,4 +1,5 @@
 import 'package:dsh_flutter/dsh/client.dart';
+import 'package:dsh_flutter/dsh/models.dart';
 import 'package:dsh_flutter/dsh/theme.dart';
 import 'package:dsh_flutter/ui/menu.dart';
 import 'package:dsh_flutter/ui/settings/web_search_section.dart';
@@ -23,13 +24,34 @@ import 'package:material_ui/material_ui.dart';
 ///   可写（内核端点清单见 dsh-core-cpp/src/core/endpoints.cc:57-222，无
 ///   credentials/*）。
 class _FakeClient extends DshClient {
-  _FakeClient(this.responses) : super(baseUrl: 'http://127.0.0.1:1');
+  _FakeClient(this.describe, this.responses)
+      : super(baseUrl: 'http://127.0.0.1:1') {
+    for (final Object? raw in (describe['namespaces'] as List<Object?>)) {
+      final Map<String, dynamic> view = asMap(raw);
+      final Map<String, dynamic> copy = Map<String, dynamic>.from(view);
+      copy['value'] = Map<String, dynamic>.from(asMap(view['value']));
+      copy['user'] = Map<String, dynamic>.from(asMap(view['user']));
+      _ns.add(copy);
+    }
+  }
 
-  /// endpoint -> 返回的 result.value；没有安排的一律抛（模拟内核没有该端点）。
+  /// 初始 describe（测试断言/构造用）。
+  final Map<String, dynamic> describe;
+
+  /// 其它端点（web/listProviders、credentials/* 等）的静态返回；没安排的一律抛。
   final Map<String, Map<String, dynamic>> responses;
 
-  /// 调用记录：断言端点与 patch 用。
+  /// 可变的命名空间视图：settings/mutate 会真的改 user 层并推高 revision。
+  final List<Map<String, dynamic>> _ns = <Map<String, dynamic>>[];
+
+  /// 调用记录：断言端点与 patch/ops 用。
   final List<(String, Map<String, dynamic>)> calls = [];
+
+  /// 置 true 时 settings/mutate 抛错（测保存失败路径）。
+  bool failMutate = false;
+
+  Map<String, dynamic> _viewOf(String ns) =>
+      _ns.firstWhere((Map<String, dynamic> v) => v['ns'] == ns);
 
   @override
   Future<Map<String, dynamic>> rpc(
@@ -37,6 +59,50 @@ class _FakeClient extends DshClient {
     Map<String, dynamic> args,
   ) async {
     calls.add((endpoint, args));
+    if (endpoint == 'settings/describe') {
+      return <String, dynamic>{
+        'namespaces': <Object?>[
+          for (final Map<String, dynamic> v in _ns)
+            <String, dynamic>{
+              ...v,
+              'value': Map<String, dynamic>.from(asMap(v['value'])),
+              'user': Map<String, dynamic>.from(asMap(v['user'])),
+            },
+        ],
+      };
+    }
+    if (endpoint == 'settings/mutate') {
+      if (failMutate) throw StateError('gateway/internal: disk full');
+      final String ns = args['ns'] as String;
+      final Map<String, dynamic> view = _viewOf(ns);
+      expect(args['expectedRevision'], view['revision']);
+      final Map<String, dynamic> user =
+          Map<String, dynamic>.from(asMap(view['user']));
+      final Map<String, dynamic> value =
+          Map<String, dynamic>.from(asMap(view['value']));
+      for (final Object? raw in (args['ops'] as List<Object?>)) {
+        final Map<String, dynamic> op = asMap(raw);
+        final String key = (op['path'] as List<Object?>).cast<String>().first;
+        if (op['op'] == 'set') {
+          user[key] = op['value'];
+          value[key] = op['value'];
+        } else {
+          user.remove(key);
+          value.remove(key);
+        }
+      }
+      view['user'] = user;
+      view['value'] = value;
+      view['revision'] = asInt(view['revision']) + 1;
+      return <String, dynamic>{
+        'ns': ns,
+        'revision': view['revision'],
+        'writable': true,
+        'schema': view['schema'],
+        'value': value,
+        'user': user,
+      };
+    }
     final Map<String, dynamic>? v = responses[endpoint];
     if (v == null) throw StateError('mock 里没有安排 $endpoint');
     return v;
@@ -54,6 +120,7 @@ Map<String, dynamic> _describe({
   String fetchBilling = '',
   String searchBaseURL = '',
   int? count,
+  bool secretField = false,
   Map<String, dynamic> user = const <String, dynamic>{},
 }) {
   final apiValue = <String, dynamic>{
@@ -90,7 +157,26 @@ Map<String, dynamic> _describe({
         'ns': 'web-search-deepseek',
         'revision': 3,
         'writable': true,
-        'schema': <String, dynamic>{'type': 'object', 'dict': <String, dynamic>{}},
+        'schema': <String, dynamic>{
+          'type': 'object',
+          'dict': secretField
+              ? <String, dynamic>{
+                  'apiKey': <String, dynamic>{
+                    'type': 'string',
+                    'role': 'secret',
+                    'description': '旧版搜索 API Key',
+                  },
+                }
+              : <String, dynamic>{},
+        },
+        'secrets': secretField
+            ? <Object?>[
+                <String, dynamic>{
+                  'path': <Object?>['apiKey'],
+                  'set': false,
+                },
+              ]
+            : <Object?>[],
         'value': <String, dynamic>{
           'apiKeyEnv': 'DEEPSEEK_API_KEY',
           'baseURL': '',
@@ -99,18 +185,6 @@ Map<String, dynamic> _describe({
         'user': user,
       },
     ],
-  };
-}
-
-/// settings/update 成功后的命名空间视图（SettingsData 会拿它替换本地视图）。
-Map<String, dynamic> _updated(String ns, String key, Object? value) {
-  return <String, dynamic>{
-    'ns': ns,
-    'revision': 9,
-    'writable': true,
-    'schema': <String, dynamic>{'type': 'object', 'dict': <String, dynamic>{}},
-    'value': <String, dynamic>{key: value},
-    'user': <String, dynamic>{key: value},
   };
 }
 
@@ -137,6 +211,18 @@ List<DshMenuEntry> _menuWith(WidgetTester tester, String contains) {
   return const <DshMenuEntry>[];
 }
 
+/// 同 [_menuWith]，但有多个菜单都含该文案时取**最后一个**（Fetch 面板在 Search 之后）。
+List<DshMenuEntry> _lastMenuWith(WidgetTester tester, String contains) {
+  List<DshMenuEntry> found = const <DshMenuEntry>[];
+  for (final Element e in find.byType(DshMenuAnchor).evaluate()) {
+    final DshMenuAnchor anchor = e.widget as DshMenuAnchor;
+    if (anchor.items.any((DshMenuEntry it) => it.label.contains(contains))) {
+      found = anchor.items;
+    }
+  }
+  return found;
+}
+
 Future<_FakeClient> _pump(
   WidgetTester tester, {
   Map<String, dynamic>? describe,
@@ -148,10 +234,7 @@ Future<_FakeClient> _pump(
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
 
-  final fake = _FakeClient(<String, Map<String, dynamic>>{
-    'settings/describe': describe ?? _describe(),
-    ...responses,
-  });
+  final fake = _FakeClient(describe ?? _describe(), responses);
   await tester.pumpWidget(
     MaterialApp(
       home: Scaffold(
@@ -167,6 +250,23 @@ Future<_FakeClient> _pump(
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 16));
   return fake;
+}
+
+List<Map<String, dynamic>> _callsOf(_FakeClient fake, String endpoint) => <Map<String, dynamic>>[
+      for (final (String e, Map<String, dynamic> a) in fake.calls)
+        if (e == endpoint) a,
+    ];
+
+/// 点页脚「保存」并等待异步写回/重拉完成。
+Future<void> _tapSave(WidgetTester tester) async {
+  final Finder btn =
+      find.byKey(const ValueKey<String>('web-search-save-button'));
+  await tester.ensureVisible(btn);
+  await tester.pump();
+  await tester.tap(btn);
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 16));
+  await tester.pump(const Duration(milliseconds: 16));
 }
 
 void main() {
@@ -358,19 +458,16 @@ void main() {
     final billingMenu = _menuWith(tester, '已登录的 DeepSeek 账号');
     expect(billingMenu, isEmpty, reason: '被覆盖时计费菜单应锁住');
   });
-  testWidgets('count 写回 settings/update，且带 expectedRevision 与 1–50 校验', (
+  testWidgets('count 只改草稿：回车/失焦不写；点「保存」才落盘 settings/mutate（带 expectedRevision）', (
     WidgetTester tester,
   ) async {
     final fake = await _pump(
       tester,
       describe: _describe(searchProvider: 'deepseek-search-api', count: 10),
-      responses: <String, Map<String, dynamic>>{
-        'settings/update': _updated('web-deepseek-api', 'count', 20),
-      },
     );
 
     // 服务端值灌进输入框（controller:463）。
-    final countField = find.byType(TextField).first;
+    final Finder countField = find.byType(TextField).first;
     expect(
       tester.widget<EditableText>(find.byType(EditableText).first).controller.text,
       '10',
@@ -379,25 +476,43 @@ void main() {
     // 每敲一个字都不该触发 CAS 写。
     await tester.enterText(countField, '20');
     await tester.pump();
+    expect(fake.countOf('settings/mutate'), 0);
     expect(fake.countOf('settings/update'), 0);
 
-    // 回车才写回（image_section.dart:204-215 同一时机）。
+    // 回车不写回。
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 16));
+    expect(fake.countOf('settings/mutate'), 0, reason: '回车不再写回');
+    // 失焦也不写。
+    await tester.tap(find.text('网页搜索与获取'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(fake.countOf('settings/mutate'), 0, reason: '失焦不再写回');
+    expect(
+      tester.widget<EditableText>(find.byType(EditableText).first).controller.text,
+      '20',
+    );
 
-    expect(fake.countOf('settings/update'), 1);
-    final (String endpoint, Map<String, dynamic> args) = fake.calls
-        .firstWhere((c) => c.$1 == 'settings/update');
-    expect(endpoint, 'settings/update');
+    await _tapSave(tester);
+    final List<Map<String, dynamic>> mutates = _callsOf(fake, 'settings/mutate');
+    expect(mutates, hasLength(1));
     // namespace 与字段名照 web-search-card-controller.ts:46/293。
-    expect(args['ns'], 'web-deepseek-api');
-    expect((args['patch'] as Map)['count'], 20);
+    expect(mutates.first['ns'], 'web-deepseek-api');
+    expect(mutates.first['ops'], <Map<String, dynamic>>[
+      <String, dynamic>{'op': 'set', 'path': <String>['count'], 'value': 20},
+    ]);
     // revision 来自 describe 的 web-deepseek-api 视图（上面造的 5）。
-    expect(args['expectedRevision'], 5);
+    expect(mutates.first['expectedRevision'], 5);
+    expect(fake.countOf('settings/update'), 0);
+    // 保存成功后输入框显示已落盘的值。
+    expect(
+      tester.widget<EditableText>(find.byType(EditableText).first).controller.text,
+      '20',
+    );
   });
 
-  testWidgets('count 超出 1–50：不写回，显示 invalidCount 文案', (
+  testWidgets('count 超出 1–50：输入即显示 invalidCount 文案，点保存也不落盘', (
     WidgetTester tester,
   ) async {
     final fake = await _pump(
@@ -407,12 +522,176 @@ void main() {
 
     await tester.enterText(find.byType(TextField).first, '60');
     await tester.pump();
+    // 校验规则照 controller:292-303（1–50 的整数）：草稿非法就地显示，不写。
+    expect(fake.countOf('settings/mutate'), 0);
+    expect(_texts(tester).contains('请填 1–50 的整数；留空表示使用默认值。'), isTrue);
+
+    await _tapSave(tester);
+    expect(fake.countOf('settings/mutate'), 0, reason: '非法输入不得写回');
+    expect(_texts(tester).contains('请填 1–50 的整数；留空表示使用默认值。'), isTrue);
+    expect(
+      tester.widget<EditableText>(find.byType(EditableText).first).controller.text,
+      '60',
+      reason: '失败后草稿保留',
+    );
+  });
+
+  testWidgets('未修改点「保存」：不发任何 RPC，SnackBar 显示「已保存」', (
+    WidgetTester tester,
+  ) async {
+    final fake = await _pump(tester);
+    await _tapSave(tester);
+    expect(fake.countOf('settings/mutate'), 0);
+    expect(fake.countOf('settings/update'), 0);
+    expect(_texts(tester).contains('已保存'), isTrue);
+  });
+
+  testWidgets('provider / 计费只改草稿；点保存按 namespace 合成 settings/mutate，成功后清草稿', (
+    WidgetTester tester,
+  ) async {
+    final fake = await _pump(tester);
+    // 自动选择时没有 deepseek 面板。
+    expect(_texts(tester).contains('每次搜索结果数'), isFalse);
+
+    // 选 Search = DeepSeek Search API（只改草稿）。
+    _menuWith(tester, 'DeepSeek Search API')
+        .firstWhere((DshMenuEntry e) => e.label == 'DeepSeek Search API')
+        .onTap();
+    await tester.pump();
+    expect(_texts(tester).contains('每次搜索结果数'), isTrue, reason: '面板立刻跟随草稿 provider');
+    expect(fake.countOf('settings/mutate'), 0, reason: '选 provider 不写');
+    expect(fake.countOf('settings/update'), 0);
+
+    // 选 Search 计费 = DeepSeek API Key。
+    _menuWith(tester, '已登录的 DeepSeek 账号')
+        .firstWhere((DshMenuEntry e) => e.label == 'DeepSeek API Key')
+        .onTap();
+    await tester.pump();
+    // 选 Fetch = DeepSeek Fetch API；随后出现 Fetch 计费并选「已登录的 DeepSeek 账号」。
+    _menuWith(tester, 'DeepSeek Fetch API')
+        .firstWhere((DshMenuEntry e) => e.label == 'DeepSeek Fetch API')
+        .onTap();
+    await tester.pump();
+    expect(_texts(tester).contains('无法访问内网和本机。'), isTrue);
+    _lastMenuWith(tester, '已登录的 DeepSeek 账号')
+        .firstWhere((DshMenuEntry e) => e.label == '已登录的 DeepSeek 账号')
+        .onTap();
+    await tester.pump();
+    // 数字也改草稿。
+    await tester.enterText(find.byType(TextField).first, '20');
+    await tester.pump();
+    expect(fake.countOf('settings/mutate'), 0);
+
+    await _tapSave(tester);
+    final List<Map<String, dynamic>> mutates = _callsOf(fake, 'settings/mutate');
+    expect(mutates, hasLength(2), reason: 'web 与 web-deepseek-api 各一条');
+    expect(mutates[0]['ns'], 'web');
+    expect(mutates[0]['expectedRevision'], 2);
+    expect(mutates[0]['ops'], <Map<String, dynamic>>[
+      <String, dynamic>{'op': 'set', 'path': <String>['searchProvider'], 'value': 'deepseek-search-api'},
+      <String, dynamic>{'op': 'set', 'path': <String>['fetchProvider'], 'value': 'deepseek-fetch-api'},
+    ]);
+    expect(mutates[1]['ns'], 'web-deepseek-api');
+    expect(mutates[1]['expectedRevision'], 5);
+    expect(mutates[1]['ops'], <Map<String, dynamic>>[
+      <String, dynamic>{'op': 'set', 'path': <String>['count'], 'value': 20},
+      <String, dynamic>{'op': 'set', 'path': <String>['searchBilling'], 'value': 'api-key'},
+      <String, dynamic>{'op': 'set', 'path': <String>['fetchBilling'], 'value': 'account'},
+    ]);
+    expect(fake.countOf('settings/update'), 0);
+
+    // 保存成功后草稿清空：界面仍是已落盘的选择，再点保存不会重复写。
+    expect(_texts(tester).contains('每次搜索结果数'), isTrue);
+    expect(_texts(tester).contains('无法访问内网和本机。'), isTrue);
+    expect(
+      tester.widget<EditableText>(find.byType(EditableText).first).controller.text,
+      '20',
+    );
+    final List<DshMenuEntry> searchBilling = _menuWith(tester, '已登录的 DeepSeek 账号');
+    expect(
+      searchBilling.where((DshMenuEntry e) => e.selected).map((DshMenuEntry e) => e.label).toList(),
+      contains('DeepSeek API Key'),
+    );
+    await _tapSave(tester);
+    expect(fake.countOf('settings/mutate'), 2, reason: '草稿已清空，未修改再保存不发 RPC');
+  });
+
+  testWidgets('旧版面板：密钥 / Base URL / 次数上限只改草稿，保存时一次 mutate 写 web-search-deepseek', (
+    WidgetTester tester,
+  ) async {
+    final fake = await _pump(
+      tester,
+      describe: _describe(searchProvider: 'deepseek-official', secretField: true),
+    );
+    final List<EditableText> fields = tester
+        .widgetList<EditableText>(find.byType(EditableText))
+        .toList();
+    expect(fields.length, 3, reason: '密钥 / Base URL / 次数上限三个输入框');
+    expect(fields[0].readOnly, isFalse, reason: 'schema 声明 role=secret 时密钥控件可写');
+    expect(fields[2].controller.text, '5');
+
+    await tester.enterText(find.byType(TextField).at(0), 'sk-test-123');
+    await tester.enterText(find.byType(TextField).at(1), 'https://proxy.example/anthropic/v1');
+    await tester.enterText(find.byType(TextField).at(2), '8');
+    await tester.pump();
+    // 回车/失焦都不写。
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pump();
+    await tester.tap(find.text('网页搜索与获取'));
+    await tester.pump();
     await tester.pump(const Duration(milliseconds: 16));
-
-    // 校验规则照 controller:292-303（1–50 的整数）。
+    expect(fake.countOf('settings/mutate'), 0);
     expect(fake.countOf('settings/update'), 0);
-    expect(_texts(tester).contains('请填 1–50 的整数；留空表示使用默认值。'), isTrue);
+
+    await _tapSave(tester);
+    final List<Map<String, dynamic>> mutates = _callsOf(fake, 'settings/mutate');
+    expect(mutates, hasLength(1));
+    expect(mutates.first['ns'], 'web-search-deepseek');
+    expect(mutates.first['expectedRevision'], 3);
+    expect(mutates.first['ops'], <Map<String, dynamic>>[
+      <String, dynamic>{'op': 'set', 'path': <String>['maxUses'], 'value': 8},
+      <String, dynamic>{'op': 'set', 'path': <String>['baseURL'], 'value': 'https://proxy.example/anthropic/v1'},
+      <String, dynamic>{'op': 'set', 'path': <String>['apiKey'], 'value': 'sk-test-123'},
+    ]);
+    // 成功后密钥输入框清空，不再显示明文；其它两个回显已保存值。
+    final List<EditableText> after = tester
+        .widgetList<EditableText>(find.byType(EditableText))
+        .toList();
+    expect(after[0].controller.text, '');
+    expect(after[1].controller.text, 'https://proxy.example/anthropic/v1');
+    expect(after[2].controller.text, '8');
+    expect(_texts(tester).contains('sk-test-123'), isFalse);
+  });
+
+  testWidgets('保存失败：SnackBar 展示内核错误，草稿保留；重试成功才清草稿', (
+    WidgetTester tester,
+  ) async {
+    final fake = await _pump(
+      tester,
+      describe: _describe(searchProvider: 'deepseek-search-api', count: 10),
+    );
+    fake.failMutate = true;
+    await tester.enterText(find.byType(TextField).first, '20');
+    await tester.pump();
+    await _tapSave(tester);
+    expect(fake.countOf('settings/mutate'), 1);
+    expect(_texts(tester).contains('保存失败：'), isTrue);
+    expect(_texts(tester).contains('gateway/internal'), isTrue);
+    expect(
+      tester.widget<EditableText>(find.byType(EditableText).first).controller.text,
+      '20',
+      reason: '失败后草稿保留',
+    );
+
+    fake.failMutate = false;
+    await _tapSave(tester);
+    expect(fake.countOf('settings/mutate'), 2);
+    expect(
+      tester.widget<EditableText>(find.byType(EditableText).first).controller.text,
+      '20',
+    );
+    expect(_callsOf(fake, 'settings/mutate')[1]['ops'], <Map<String, dynamic>>[
+      <String, dynamic>{'op': 'set', 'path': <String>['count'], 'value': 20},
+    ]);
   });
 }

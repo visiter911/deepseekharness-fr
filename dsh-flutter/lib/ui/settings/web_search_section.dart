@@ -166,16 +166,24 @@ enum _FetchKind { local, deepseek, plugin, none }
 class _WebSearchSectionState extends State<WebSearchSection> {
   late final SettingsData _data = SettingsData(widget.client);
 
-  /// 服务端值只往控制器灌一次，之后用户输入优先。
-  bool _syncedFromServer = false;
-
   final TextEditingController _count = TextEditingController();
   final TextEditingController _maxUses = TextEditingController();
   final TextEditingController _baseUrl = TextEditingController();
   final TextEditingController _legacyKey = TextEditingController();
 
-  /// 哪几个数字控件当前是非法输入（校验规则见 controller:292-311）。
-  final Set<String> _invalid = <String>{};
+  /// 用户改过、尚未成功保存的文本字段（'count' / 'maxUses' / 'baseURL'）：
+  /// 服务端回包刷新时不覆盖这些草稿。
+  final Set<String> _touchedText = <String>{};
+
+  /// 正在把服务端值灌进控制器（此时 controller 的变更通知不算用户编辑）。
+  bool _syncing = false;
+
+  /// provider / 计费的本地草稿：改动只进这里，点页脚「保存」才写回。
+  final Map<String, String> _providerDraft = <String, String>{};
+  final Map<String, String> _billingDraft = <String, String>{};
+
+  /// 保存中（页脚按钮显示「保存中…」并禁用）。
+  bool _saving = false;
 
   /// web/listProviders 是否读失败（原版 providersFailed，controller:181-182）。
   bool _providersFailed = false;
@@ -191,6 +199,23 @@ class _WebSearchSectionState extends State<WebSearchSection> {
   @override
   void initState() {
     super.initState();
+    // 输入只改草稿：标记 touched（服务端回包不覆盖）并重建，让数字控件的
+    // invalidLabel 随输入即时出现/消失。
+    _count.addListener(() {
+      if (_syncing) return;
+      _touchedText.add('count');
+      if (mounted) setState(() {});
+    });
+    _maxUses.addListener(() {
+      if (_syncing) return;
+      _touchedText.add('maxUses');
+      if (mounted) setState(() {});
+    });
+    _baseUrl.addListener(() {
+      if (_syncing) return;
+      _touchedText.add('baseURL');
+      if (mounted) setState(() {});
+    });
     _data.addListener(_onData);
     unawaited(_load());
   }
@@ -218,19 +243,28 @@ class _WebSearchSectionState extends State<WebSearchSection> {
     setState(() {});
   }
 
-  void _syncControllers() {
-    if (_syncedFromServer || _data.loading) return;
-    _syncedFromServer = true;
-    if (_count.text.isEmpty) {
-      final v = _data.valueOf(_webApiNs, 'count');
-      if (v is num) _count.text = v.toInt().toString();
-    }
-    if (_maxUses.text.isEmpty) {
-      final v = _data.valueOf(_webSearchNs, 'maxUses');
-      if (v is num) _maxUses.text = v.toInt().toString();
-    }
-    if (_baseUrl.text.isEmpty) {
-      _baseUrl.text = _data.stringOf(_webSearchNs, 'baseURL');
+  /// 把服务端生效值灌进**没有被用户改过**的文本控件；草稿（_touchedText）不覆盖。
+  /// 保存成功后调用时传 force: true，把草稿归一成服务端格式。
+  void _syncControllers({bool force = false}) {
+    if (_data.loading) return;
+    _syncing = true;
+    try {
+      if (force || !_touchedText.contains('count')) {
+        final v = _data.valueOf(_webApiNs, 'count');
+        final String text = v is num ? v.toInt().toString() : '';
+        if (_count.text != text) _count.text = text;
+      }
+      if (force || !_touchedText.contains('maxUses')) {
+        final v = _data.valueOf(_webSearchNs, 'maxUses');
+        final String text = v is num ? v.toInt().toString() : '';
+        if (_maxUses.text != text) _maxUses.text = text;
+      }
+      if (force || !_touchedText.contains('baseURL')) {
+        final String text = _data.stringOf(_webSearchNs, 'baseURL');
+        if (_baseUrl.text != text) _baseUrl.text = text;
+      }
+    } finally {
+      _syncing = false;
     }
   }
 
@@ -338,41 +372,6 @@ class _WebSearchSectionState extends State<WebSearchSection> {
   /// base 即 defaults，见 store.cc:256-267）。
   String _composed(String ns, String field) => _data.stringOf(ns, field);
 
-  // ---------------------------------------------------------------- 写回
-
-  Future<void> _set(String ns, String key, Object? value) async {
-    final err = await _data.save(ns, key, value);
-    if (!mounted || err == null) return;
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(content: Text('保存失败：$err', maxLines: 3)),
-    );
-  }
-
-  /// 清除某一字段的用户层覆盖（原版 resetField 的等价物）。
-  ///
-  /// settings/update 只能写值，清除必须走 settings/mutate 的 unset
-  /// （dsh-core-cpp/src/settings/endpoints.cc:241-257 与 store.cc:427-433）。
-  Future<void> _unset(String ns, String key) async {
-    try {
-      await widget.client.rpc('settings/mutate', <String, dynamic>{
-        'ns': ns,
-        'ops': <Object?>[
-          <String, dynamic>{
-            'op': 'unset',
-            'path': <Object?>[key],
-          },
-        ],
-        'expectedRevision': asInt(_data.viewOf(ns)['revision']),
-      });
-      await _data.load();
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-        SnackBar(content: Text('保存失败：${e.toString()}', maxLines: 3)),
-      );
-    }
-  }
-
   // ------------------------------------------------------------ provider
 
   bool get _webServed => _data.hasNs(_webNs);
@@ -406,7 +405,7 @@ class _WebSearchSectionState extends State<WebSearchSection> {
   }
 
   _SearchKind get _searchKind {
-    final id = _data.stringOf(_webNs, 'searchProvider');
+    final id = _selectedProvider('searchProvider');
     if (id.isEmpty || !_searchProviders.contains(id)) return _SearchKind.none;
     if (id == _apiSearchId) {
       return _apiServed ? _SearchKind.deepseek : _SearchKind.none;
@@ -418,7 +417,7 @@ class _WebSearchSectionState extends State<WebSearchSection> {
   }
 
   _FetchKind get _fetchKind {
-    final id = _data.stringOf(_webNs, 'fetchProvider');
+    final id = _selectedProvider('fetchProvider');
     if (id.isEmpty || !_fetchProviders.contains(id)) return _FetchKind.none;
     if (id == _localFetchId) return _FetchKind.local;
     if (id == _apiFetchId) {
@@ -427,97 +426,236 @@ class _WebSearchSectionState extends State<WebSearchSection> {
     return _FetchKind.plugin;
   }
 
-  /// 选中 provider：自动选择（空 id）或与部署组成值相同的，清除覆盖而不是存
-  /// 一份副本（controller:600-612）。
-  Future<void> _selectProvider(String field, String id) async {
-    final composed = _composed(_webNs, field);
-    if (id == _autoId || composed == id) {
-      await _unset(_webNs, field);
-    } else {
-      await _set(_webNs, field, id);
-    }
+  // ---------------------------------------------------------------- 草稿/保存
+
+  void _snack(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(content: Text(message, maxLines: 3)),
+    );
   }
 
-  /// 选中计费：与部署组成值相同的清除覆盖（controller:614-625）。
-  Future<void> _selectBilling(String capability, String billing) async {
-    final field = '${capability}Billing';
-    final composed = _data.stringOf(_webApiNs, field);
-    final effective = composed.isEmpty ? 'auto' : composed;
-    if (effective == billing) {
-      await _unset(_webApiNs, field);
-    } else {
-      await _set(_webApiNs, field, billing);
-    }
+  /// 当前显示的 provider：本地草稿优先，否则服务端生效值。
+  String _selectedProvider(String field) =>
+      _providerDraft[field] ?? _data.stringOf(_webNs, field);
+
+  /// 数字控件当前的非法态（校验规则见 controller:292-311）：只对非空输入报错。
+  bool get _countInvalid {
+    final String text = _count.text.trim();
+    if (text.isEmpty) return false;
+    final int? v = int.tryParse(text);
+    return v == null || v < 1 || v > 50;
   }
 
-  // -------------------------------------------------------------- 数字/文本
-
-  Future<void> _commitCount(String raw) async {
-    final text = raw.trim();
-    if (text.isEmpty) {
-      setState(() => _invalid.remove('count'));
-      if (_data.overridden(_webApiNs, 'count')) await _unset(_webApiNs, 'count');
-      return;
-    }
-    final value = int.tryParse(text);
-    if (value == null || value < 1 || value > 50) {
-      setState(() => _invalid.add('count'));
-      return;
-    }
-    setState(() => _invalid.remove('count'));
-    if (_data.valueOf(_webApiNs, 'count') == value) return;
-    await _set(_webApiNs, 'count', value);
+  bool get _maxUsesInvalid {
+    final String text = _maxUses.text.trim();
+    if (text.isEmpty) return false;
+    final int? v = int.tryParse(text);
+    return v == null || v < 1;
   }
 
-  Future<void> _commitMaxUses(String raw) async {
-    final text = raw.trim();
-    if (text.isEmpty) {
-      setState(() => _invalid.remove('maxUses'));
-      if (_data.overridden(_webSearchNs, 'maxUses')) {
-        await _unset(_webSearchNs, 'maxUses');
-      }
-      return;
-    }
-    final value = int.tryParse(text);
-    if (value == null || value < 1) {
-      setState(() => _invalid.add('maxUses'));
-      return;
-    }
-    setState(() => _invalid.remove('maxUses'));
-    if (_data.valueOf(_webSearchNs, 'maxUses') == value) return;
-    await _set(_webSearchNs, 'maxUses', value);
+  /// 选中 provider：只改本地草稿（自动选择（空 id）或与部署组成值相同的，
+  /// 保存时会清除覆盖而不是存一份副本 —— controller:600-612）。
+  void _selectProvider(String field, String id) {
+    if (_saving) return;
+    setState(() => _providerDraft[field] = id);
   }
 
-  Future<void> _commitBaseUrl(String raw) async {
-    final text = raw.trim();
-    if (text == _data.stringOf(_webSearchNs, 'baseURL')) return;
-    if (text.isEmpty) {
-      await _unset(_webSearchNs, 'baseURL');
-      return;
-    }
-    await _set(_webSearchNs, 'baseURL', text);
+  /// 选中计费：只改本地草稿（与部署组成值相同的，保存时清除覆盖 —— controller:614-625）。
+  void _selectBilling(String capability, String billing) {
+    if (_saving) return;
+    setState(() => _billingDraft[capability] = billing);
   }
 
-  Future<void> _commitLegacyKey(String raw) async {
-    if (!_legacyKeyWritable || raw.isEmpty) return;
-    final secretKey = _secretFieldOf(_data.dictOf(_webSearchNs));
-    if (secretKey != null) {
-      await _set(_webSearchNs, secretKey, raw);
-      return;
-    }
+  /// 清除某一字段的用户层覆盖（原版 resetField 的等价物）。这是字段旁的显式
+  /// 「恢复默认」动作，不是编辑草稿，所以立即走 settings/mutate 的 unset
+  /// （dsh-core-cpp/src/settings/endpoints.cc:241-257 与 store.cc:427-433）。
+  Future<void> _unset(String ns, String key) async {
+    if (_saving) return;
     try {
-      await widget.client.rpc('credentials/set', <String, dynamic>{
-        'ref': _legacyKeyRef,
-        'value': raw,
+      await widget.client.rpc('settings/mutate', <String, dynamic>{
+        'ns': ns,
+        'ops': <Object?>[
+          <String, dynamic>{
+            'op': 'unset',
+            'path': <Object?>[key],
+          },
+        ],
+        'expectedRevision': asInt(_data.viewOf(ns)['revision']),
       });
-      await _readLegacyCredential();
-      if (mounted) _legacyKey.clear();
+      await _data.load();
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         SnackBar(content: Text('保存失败：${e.toString()}', maxLines: 3)),
       );
     }
+  }
+
+  /// 「恢复默认」：先丢掉该文本字段的草稿，再立即 unset 用户层覆盖，
+  /// 重拉后控制器回到默认值。
+  Future<void> _resetField(String ns, String key) async {
+    if (_saving) return;
+    if (key == 'count' || key == 'maxUses' || key == 'baseURL') {
+      _touchedText.remove(key);
+      setState(() {});
+    }
+    await _unset(ns, key);
+  }
+
+  /// 页脚「保存」：把界面上所有与已保存值不同的字段合成每条 namespace 一条
+  /// settings/mutate（set / unset 同一个 expectedRevision），成功后整表重拉；
+  /// 校验不过或写失败都不落盘、草稿保留。
+  Future<void> _saveAll() async {
+    if (_saving || !mounted) return;
+    if (_countInvalid) {
+      _snack('保存失败：$_invalidCount');
+      return;
+    }
+    if (_maxUsesInvalid) {
+      _snack('保存失败：$_invalidMaxUses');
+      return;
+    }
+    final Map<String, List<Map<String, dynamic>>> opsByNs =
+        <String, List<Map<String, dynamic>>>{};
+    List<Map<String, dynamic>> opsOf(String ns) =>
+        opsByNs.putIfAbsent(ns, () => <Map<String, dynamic>>[]);
+    void setOp(String ns, String key, Object? value) {
+      opsOf(ns).add(<String, dynamic>{
+        'op': 'set',
+        'path': <String>[key],
+        'value': value,
+      });
+    }
+
+    void unsetOp(String ns, String key) {
+      opsOf(ns).add(<String, dynamic>{'op': 'unset', 'path': <String>[key]});
+    }
+
+    // ---- web：searchProvider / fetchProvider
+    for (final String field in <String>['searchProvider', 'fetchProvider']) {
+      final String? draft = _providerDraft[field];
+      if (draft == null) continue;
+      final String composed = _composed(_webNs, field);
+      if (draft == _autoId || draft == composed) {
+        if (_data.overridden(_webNs, field)) unsetOp(_webNs, field);
+      } else if (_data.stringOf(_webNs, field) != draft) {
+        setOp(_webNs, field, draft);
+      }
+    }
+
+    // ---- web-deepseek-api：count / 计费
+    {
+      final String text = _count.text.trim();
+      if (text.isEmpty) {
+        if (_data.overridden(_webApiNs, 'count')) unsetOp(_webApiNs, 'count');
+      } else {
+        final int value = int.parse(text);
+        if (_data.valueOf(_webApiNs, 'count') != value) {
+          setOp(_webApiNs, 'count', value);
+        }
+      }
+    }
+    for (final String capability in <String>['search', 'fetch']) {
+      final String? draft = _billingDraft[capability];
+      if (draft == null) continue;
+      final String field = '${capability}Billing';
+      final String composed = _data.stringOf(_webApiNs, field);
+      final String effective = composed.isEmpty ? 'auto' : composed;
+      if (effective == draft) {
+        if (_data.overridden(_webApiNs, field)) unsetOp(_webApiNs, field);
+      } else {
+        setOp(_webApiNs, field, draft);
+      }
+    }
+
+    // ---- web-search-deepseek：maxUses / baseURL / 旧版密钥
+    {
+      final String text = _maxUses.text.trim();
+      if (text.isEmpty) {
+        if (_data.overridden(_webSearchNs, 'maxUses')) {
+          unsetOp(_webSearchNs, 'maxUses');
+        }
+      } else {
+        final int value = int.parse(text);
+        if (_data.valueOf(_webSearchNs, 'maxUses') != value) {
+          setOp(_webSearchNs, 'maxUses', value);
+        }
+      }
+    }
+    {
+      final String text = _baseUrl.text.trim();
+      if (text != _data.stringOf(_webSearchNs, 'baseURL')) {
+        if (text.isEmpty) {
+          if (_data.overridden(_webSearchNs, 'baseURL')) {
+            unsetOp(_webSearchNs, 'baseURL');
+          }
+        } else {
+          setOp(_webSearchNs, 'baseURL', text);
+        }
+      }
+    }
+    final String secretKey = _secretFieldOf(_data.dictOf(_webSearchNs)) ?? '';
+    final String legacyKey = _legacyKey.text;
+    final bool writeLegacyKey = _legacyKeyWritable && legacyKey.isNotEmpty;
+    if (writeLegacyKey && secretKey.isNotEmpty) {
+      setOp(_webSearchNs, secretKey, legacyKey);
+    }
+
+    final bool hasOps =
+        opsByNs.values.any((List<Map<String, dynamic>> o) => o.isNotEmpty);
+    if (!hasOps && !writeLegacyKey) {
+      _snack('已保存');
+      return;
+    }
+
+    setState(() => _saving = true);
+    String? err;
+    for (final String ns in <String>[_webNs, _webApiNs, _webSearchNs]) {
+      final List<Map<String, dynamic>>? ops = opsByNs[ns];
+      if (ops == null || ops.isEmpty) continue;
+      try {
+        await widget.client.rpc('settings/mutate', <String, dynamic>{
+          'ns': ns,
+          'ops': ops,
+          'expectedRevision': asInt(_data.viewOf(ns)['revision']),
+        });
+      } catch (e) {
+        err = e.toString();
+        break;
+      }
+    }
+    // 本内核没有 credentials 域时，旧版密钥写在 schema 的 role=secret 字段上
+    // （随上面的 mutate 一起写）；有该域而 schema 没声明 secret 字段时仍走
+    // 既有的 credentials/set（controller:655-661）。
+    if (err == null && writeLegacyKey && secretKey.isEmpty) {
+      try {
+        await widget.client.rpc('credentials/set', <String, dynamic>{
+          'ref': _legacyKeyRef,
+          'value': legacyKey,
+        });
+      } catch (e) {
+        err = e.toString();
+      }
+    }
+    await _data.load();
+    if (!mounted) return;
+    if (err != null) {
+      setState(() => _saving = false);
+      _snack('保存失败：$err');
+      return;
+    }
+    if (writeLegacyKey && secretKey.isEmpty) await _readLegacyCredential();
+    if (!mounted) return;
+    setState(() {
+      _saving = false;
+      _providerDraft.clear();
+      _billingDraft.clear();
+      _touchedText.clear();
+      _legacyKey.clear();
+      _syncControllers(force: true);
+    });
+    _snack('已保存');
   }
 
   // ---------------------------------------------------------------- 视图
@@ -562,8 +700,51 @@ class _WebSearchSectionState extends State<WebSearchSection> {
       // .section + .section { margin-top: 32px }（WebSearchCard.module.css:16-18）。
       rows.add(const SizedBox(height: 32));
       rows.addAll(_fetchRows(pal));
+      rows.add(_footer(pal));
     }
     return ListView(padding: EdgeInsets.zero, children: rows);
+  }
+
+  /// 页脚：保存按钮（样式同 shell_section 的 _footer）。
+  Widget _footer(DshPalette pal) {
+    final Color labelOnPrimary =
+        pal.dark ? const Color(0xFF353638) : const Color(0xFFFFFFFF);
+    return Padding(
+      padding: const EdgeInsets.only(top: 16),
+      child: Row(
+        children: <Widget>[
+          const Spacer(),
+          Opacity(
+            opacity: _saving ? 0.4 : 1,
+            child: GestureDetector(
+              key: const ValueKey<String>('web-search-save-button'),
+              onTap: _saving ? null : () => unawaited(_saveAll()),
+              behavior: HitTestBehavior.opaque,
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
+                decoration: BoxDecoration(
+                  color: pal.labelPrimary,
+                  borderRadius: BorderRadius.circular(DshRadius.md),
+                  border: Border.all(
+                    color: const Color(0x00000000),
+                    width: 1,
+                  ),
+                ),
+                child: Text(
+                  _saving ? '保存中…' : '保存',
+                  style: TextStyle(
+                    fontSize: 13,
+                    height: 1.5,
+                    color: labelOnPrimary,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   Widget _header(DshPalette pal) {
@@ -605,7 +786,7 @@ class _WebSearchSectionState extends State<WebSearchSection> {
   }
 
   List<Widget> _searchRows(DshPalette pal) {
-    final selected = _data.stringOf(_webNs, 'searchProvider');
+    final selected = _selectedProvider('searchProvider');
     final kind = _searchKind;
     final auto = _composed(_webNs, 'searchProvider').isEmpty;
     final rows = <Widget>[
@@ -636,7 +817,7 @@ class _WebSearchSectionState extends State<WebSearchSection> {
   }
 
   List<Widget> _fetchRows(DshPalette pal) {
-    final selected = _data.stringOf(_webNs, 'fetchProvider');
+    final selected = _selectedProvider('fetchProvider');
     final kind = _fetchKind;
     final auto = _composed(_webNs, 'fetchProvider').isEmpty;
     final rows = <Widget>[
@@ -672,7 +853,7 @@ class _WebSearchSectionState extends State<WebSearchSection> {
         DshMenuEntry(
           label: _providerAuto,
           selected: selected.isEmpty,
-          onTap: () => unawaited(_selectProvider(field, _autoId)),
+          onTap: () => _selectProvider(field, _autoId),
         ),
       for (final option in options)
         DshMenuEntry(
@@ -681,7 +862,7 @@ class _WebSearchSectionState extends State<WebSearchSection> {
               ? '${_providerLabels[option.id] ?? option.id}（未加载）'
               : (_providerLabels[option.id] ?? option.id),
           selected: option.id == selected,
-          onTap: () => unawaited(_selectProvider(field, option.id)),
+          onTap: () => _selectProvider(field, option.id),
         ),
     ];
     DshMenuEntry? current;
@@ -708,15 +889,14 @@ class _WebSearchSectionState extends State<WebSearchSection> {
         pal,
         label: _countLabel,
         hint: _countHint,
-        invalidLabel: _invalid.contains('count') ? _invalidCount : null,
+        invalidLabel: _countInvalid ? _invalidCount : null,
         overridden: _data.overridden(_webApiNs, 'count'),
-        onReset: () => unawaited(_unset(_webApiNs, 'count')),
+        onReset: () => unawaited(_resetField(_webApiNs, 'count')),
         control: _textField(
           pal,
           controller: _count,
           hint: '10',
-          enabled: _apiServed,
-          onCommit: _commitCount,
+          enabled: _apiServed && !_saving,
         ),
       ),
       _billingField(pal, 'search'),
@@ -749,8 +929,7 @@ class _WebSearchSectionState extends State<WebSearchSection> {
           controller: _legacyKey,
           hint: 'sk-…',
           obscure: true, // 密钥必须遮挡（models_section.dart:564-569 同一做法）
-          enabled: _legacyKeyWritable,
-          onCommit: _commitLegacyKey,
+          enabled: _legacyKeyWritable && !_saving,
         ),
       ),
       _field(
@@ -758,55 +937,45 @@ class _WebSearchSectionState extends State<WebSearchSection> {
         label: _baseUrlLabel,
         hint: _baseUrlHint,
         overridden: _data.overridden(_webSearchNs, 'baseURL'),
-        onReset: () => unawaited(_unset(_webSearchNs, 'baseURL')),
+        onReset: () => unawaited(_resetField(_webSearchNs, 'baseURL')),
         control: _textField(
           pal,
           controller: _baseUrl,
           hint: 'https://api.deepseek.com/anthropic/v1',
-          enabled: _legacyServed,
-          onCommit: _commitBaseUrl,
+          enabled: _legacyServed && !_saving,
         ),
       ),
       _field(
         pal,
         label: _maxUsesLabel,
         hint: _maxUsesHint,
-        invalidLabel: _invalid.contains('maxUses') ? _invalidMaxUses : null,
+        invalidLabel: _maxUsesInvalid ? _invalidMaxUses : null,
         overridden: _data.overridden(_webSearchNs, 'maxUses'),
-        onReset: () => unawaited(_unset(_webSearchNs, 'maxUses')),
+        onReset: () => unawaited(_resetField(_webSearchNs, 'maxUses')),
         control: _textField(
           pal,
           controller: _maxUses,
           hint: '5',
-          enabled: _legacyServed,
-          onCommit: _commitMaxUses,
+          enabled: _legacyServed && !_saving,
         ),
       ),
     ]);
   }
 
-  /// 回车/失焦才写回：每敲一个字都发 settings/update 会把 CAS revision 推高
-  /// （image_section.dart:204-215 同一套做法）。
+  /// 输入只改本地草稿：不再失焦/回车即存，统一由页脚「保存」落盘。
   Widget _textField(
     DshPalette pal, {
     required TextEditingController controller,
     required String hint,
-    required Future<void> Function(String) onCommit,
     bool obscure = false,
     bool enabled = true,
   }) {
-    return Focus(
-      onFocusChange: (focused) {
-        if (!focused) unawaited(onCommit(controller.text));
-      },
-      child: SettingsTextField(
-        pal: pal,
-        controller: controller,
-        hint: hint,
-        obscure: obscure,
-        enabled: enabled,
-        onSubmitted: (v) => unawaited(onCommit(v)),
-      ),
+    return SettingsTextField(
+      pal: pal,
+      controller: controller,
+      hint: hint,
+      obscure: obscure,
+      enabled: enabled,
     );
   }
 
@@ -843,7 +1012,8 @@ class _WebSearchSectionState extends State<WebSearchSection> {
   Widget _billingField(DshPalette pal, String capability) {
     final field = '${capability}Billing';
     final composed = _data.stringOf(_webApiNs, field);
-    final value = _billings.contains(composed) ? composed : 'auto';
+    final value =
+        _billingDraft[capability] ?? (_billings.contains(composed) ? composed : 'auto');
     final overrideNames = <String>[
       for (final name in <String>[
         '${capability}BaseURL',
@@ -857,7 +1027,7 @@ class _WebSearchSectionState extends State<WebSearchSection> {
         DshMenuEntry(
           label: _billingLabels[mode]!,
           selected: mode == value,
-          onTap: () => unawaited(_selectBilling(capability, mode)),
+          onTap: () => _selectBilling(capability, mode),
         ),
     ];
     return _field(

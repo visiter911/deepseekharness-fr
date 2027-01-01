@@ -347,10 +347,16 @@ Status BuildRequestBody(const LlmRequest& req, std::string* out) {
   // 思考预算：Anthropic 的 thinking 只有「开/关 + 预算 token 数」，没有档位名，
   // 所以等级 -> 预算在上层映射好再塞进来。预算必须小于 max_tokens，
   // 否则服务端直接 400；这里在必要时把 max_tokens 顶到预算之上。
+  // 等级集合已扩到 none/minimal/low/medium/high/xhigh/max（见 openai.h 的
+  // IsValidReasoningEffort）。向上取整到更强的档位容易超出预算，这里按档递增地给；
+  // max_tokens 会被顶到 budget 之上，所以高档位的预算不会把自己憋死。
   std::int64_t budget = 0;
-  if (req.reasoning_effort == "low") budget = 1024;
+  if (req.reasoning_effort == "minimal") budget = 512;
+  else if (req.reasoning_effort == "low") budget = 1024;
   else if (req.reasoning_effort == "medium") budget = 4096;
   else if (req.reasoning_effort == "high") budget = 8192;
+  else if (req.reasoning_effort == "xhigh") budget = 16384;
+  else if (req.reasoning_effort == "max") budget = 32768;
 
   std::int64_t max_tokens =
       req.max_tokens > 0 ? static_cast<std::int64_t>(req.max_tokens) : kFallbackMaxTokens;

@@ -20,6 +20,105 @@
 #include "dsh/core/json.h"
 #include "dsh/core/status.h"
 
+// ---- 思考（推理）等级：唯一真源 ----
+//
+// 放在 llm 层而不是 core/engine.h，理由有两条：
+//  1. core 依赖 llm，反过来不行；openai.cc / anthropic.cc 必须能判「档位合不合法」；
+//  2. core/engine.h 会拽进 autoresume/plugins/schedule 等一堆模块头，
+//     测试（dsh_tests 不链 core engine）根本 include 不动它 ——
+//     等级表放在这里，纯逻辑才测得到。core 侧对这几个函数是 using。
+//
+// 档位按强弱**升序**：none < minimal < low < medium < high < xhigh < max。
+// 与上游 DSH 的 reasoningEfforts 对齐（上游是 off/minimal/low/medium/high/xhigh/max，
+// 本内核用 none 代表 off）。
+
+namespace dsh {
+
+/// 档位 -> 强弱序号。none 与未知值都是 0（未知值一律按 none，绝不外泄内部枚举）。
+inline int ReasoningRank(std::string_view name) noexcept {
+  if (name == "minimal") return 1;
+  if (name == "low") return 2;
+  if (name == "medium") return 3;
+  if (name == "high") return 4;
+  if (name == "xhigh") return 5;
+  if (name == "max") return 6;
+  return 0;  // none / 未知值
+}
+
+/// 序号 -> 规范名。越界一律 none。
+inline std::string ReasoningName(int rank) {
+  switch (rank) {
+    case 1: return "minimal";
+    case 2: return "low";
+    case 3: return "medium";
+    case 4: return "high";
+    case 5: return "xhigh";
+    case 6: return "max";
+    default: return "none";
+  }
+}
+
+/// 是否合法档位（含 none）。
+inline bool IsReasoningLevel(std::string_view name) noexcept {
+  return name == "none" || ReasoningRank(name) > 0;
+}
+
+/// 是否是可以**发出去的**思考档（none 之外的全部：none 一律不发 effort 字段）。
+inline bool IsValidReasoningEffort(std::string_view effort) {
+  return effort == "minimal" || effort == "low" || effort == "medium" ||
+         effort == "high" || effort == "xhigh" || effort == "max";
+}
+
+/// **生效档位的唯一实现**（纯函数、有单测）：把「用户选择」按模型可用集合收口。
+///
+/// 规则（按优先级）：
+///   1. `levels` 为空 -> **旧语义**：选择与上限 `cap` 取小（cap 为 none 表示上限
+///      没配，视为不限制，直接用所选档 —— 与多选特性引入前逐字节一致）；
+///   2. `levels` 非空且**所选档就在集合里** -> 用它；
+///   3. 否则取集合中 `<= 所选` 的**最高档**；
+///   4. 集合里没有 `<= 所选` 的档 -> 取集合的**最低档**。
+///
+/// **集合里的 "none" 是正常一档**（rank 0），不是「没配」：UI 的 chips 七档全有，
+/// 用户点亮「无」+「高」写的就是 `["none","high"]`。此时：
+///   * 选 none 且在集合里 -> none（规则 2）；
+///   * 选 low -> 集合里 <= low 的最高档是 none（规则 3）—— 这是对的：
+///     模型只提供「无」和「高」，用户要 low 就给他「无」，而不是硬塞 high。
+///
+/// @param want   用户选择（ui-chat.reasoning_effort；非法值一律按 none）。
+/// @param levels 模型的可选集合（非法项静默忽略；"none" 是合法项）。
+/// @param cap    旧式能力上限（只在 levels 为空时参与）。
+/// @returns 规范名。
+inline std::string ResolveReasoningEffort(std::string_view want,
+                                          const std::vector<std::string>& levels,
+                                          std::string_view cap) {
+  const int chosen = IsReasoningLevel(want) ? ReasoningRank(want) : 0;
+  if (levels.empty()) {
+    const int cap_rank = ReasoningRank(cap);
+    // cap_rank == 0（没配上限）不裁剪：设置页对未配上限的模型按「全档可选」展示，
+    // 内核必须同口径，否则「点了思考强度完全没反应」。
+    const int effective = (cap_rank == 0) ? chosen : (chosen < cap_rank ? chosen : cap_rank);
+    return ReasoningName(effective);
+  }
+  int lowest = -1;
+  int best_below = -1;
+  bool contains_chosen = false;
+  for (const std::string& raw : levels) {
+    if (!IsReasoningLevel(raw)) continue;
+    const int r = ReasoningRank(raw);
+    if (lowest < 0 || r < lowest) lowest = r;
+    if (r == chosen) contains_chosen = true;
+    if (r <= chosen && r > best_below) best_below = r;
+  }
+  // 集合里一个合法档都没有（全是垃圾值）：当作没配，回 none。
+  // 注意 none(rank 0) 是合法项，所以含 none 的集合不会走到这里。
+  if (lowest < 0) return "none";
+  if (contains_chosen) return ReasoningName(chosen);
+  if (best_below >= 0) return ReasoningName(best_below);
+  return ReasoningName(lowest);
+}
+
+}  // namespace dsh
+
 namespace dsh {
 
 /// 一次工具调用的完整形态（流式增量已按 index 累积完毕）。
@@ -184,19 +283,20 @@ struct LlmRequest {
   /// 可调用工具；为空时不发 `tools` 字段（但历史里有工具往来时原版会发
   /// 空数组，见 openai.cc 的注释与 openai-completions.js:606-615）。
   std::vector<LlmToolSpec> tools;
-  /// 思考等级：none / low / medium / high（已按模型能力上限裁剪）。
+  /// 思考等级，按强弱升序：none / minimal / low / medium / high / xhigh / max。
+  /// （none 代表「不思考」；其余为合法档，由 core 层按模型能力/可选集合裁剪后填进来。）
   ///
   /// 各协议的下发口径不同，逐条写清楚，避免日后靠猜字段名：
-  ///   * openai-chat      -> 顶层 `reasoning_effort: "low"|"medium"|"high"`；
-  ///                          none 时**不发**该字段（服务端默认即不思考）。
+  ///   * openai-chat      -> 顶层 `reasoning_effort: "<档位>"`；
+  ///                          **只排除 none**，其余合法档一律发（见 IsValidReasoningEffort）。
   ///                          [推测] 这是 OpenAI 官方的命名，兼容网关多数认；
   ///                          不认的网关会忽略未知字段，不会因此 400。
   ///   * openai-responses -> 同 `reasoning_effort`，另按官方形状给
   ///                          `reasoning: {effort: ...}`；[推测] 未实测端点。
   ///   * anthropic        -> `thinking: {type:"enabled", budget_tokens:N}`，
-  ///                          N 由等级映射（low 1024 / medium 4096 / high 8192），
-  ///                          none 时不发；要求 max_tokens > budget_tokens，
-  ///                          发送处会把 max_tokens 顶上去。
+  ///                          N 由等级映射（minimal 512 / low 1024 / medium 4096 /
+  ///                          high 8192 / xhigh 16384 / max 32768），none 时不发；
+  ///                          要求 max_tokens > budget_tokens，发送处会把 max_tokens 顶上去。
   std::string reasoning_effort = "none";
   /// 关闭思考时用什么写法（设 `thinking_format == "deepseek"` 才生效）。
   ///

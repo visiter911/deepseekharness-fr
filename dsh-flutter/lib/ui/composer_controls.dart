@@ -6,7 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../dsh/client.dart';
 import '../dsh/icons.dart';
 import '../dsh/models.dart'
-    show ModelOption, ModelBadge, asInt, asMap, reasoningLabelOf;
+    show ModelOption, ModelBadge, asInt, asMap, reasoningLabelOf, kAllReasoningLevels;
 import '../dsh/theme.dart';
 import 'menu.dart';
 import 'motion.dart';
@@ -258,13 +258,11 @@ class DshClientPermissionAccess implements PermissionAccess {
   }
 }
 
-/// 内核支持的四档思考等级（`session/setReasoning` 的取值域）。
-const List<String> _allReasoningChoices = <String>[
-  'none',
-  'low',
-  'medium',
-  'high',
-];
+/// 内核支持的**全部**思考等级（`session/setReasoning` 的取值域，升序）。
+///
+/// 1.9.44 起从四档扩到七档；顺序与标签的唯一权威在 `models.dart` 的
+/// [kAllReasoningLevels] / [reasoningLabelOf]，这里只做别名，不再写死一份。
+const List<String> _allReasoningChoices = kAllReasoningLevels;
 
 /// 量一段 chip 文案的**自然宽度**。
 ///

@@ -95,6 +95,14 @@ void main() {
     return (client, _Sampler(tester));
   }
 
+
+/// 以 16ms 帧推进若干次，让匀速追赶把差距吃掉（1.9.44 起的跟随语义）。
+Future<void> settleFollow(WidgetTester tester, int frames) async {
+  for (int i = 0; i < frames; i += 1) {
+    await tester.pump(const Duration(milliseconds: 16));
+  }
+}
+
   /// 灌一行并只推**一帧**（这一帧里 setState + layout + post-frame 全走完）。
   Future<void> pushOne(WidgetTester tester, _SeedClient c, _Sampler s, int i) async {
     c.pushChunk('第 $i 行文本内容，用来把高度堆起来。\n');
@@ -103,27 +111,57 @@ void main() {
     s.sample();
   }
 
-  testWidgets('FIX: 关掉 post-frame 兜底后，内容增长仍同帧贴底', (WidgetTester tester) async {
+  testWidgets('FIX: 内容增长不再瞬跳 —— 按 72px/s 匀速逐帧追赶并在若干帧后收敛',
+      (WidgetTester tester) async {
     final (_SeedClient client, _Sampler s) = await boot(tester);
-    // **关键**：禁用 post-frame 的 jumpTo 兜底 —— 若还能贴底，就证明是物理层
-    // 在布局阶段（同一帧）校正的，而不是下一帧补位。
-    final State<ChatPage> st = tester.state<State<ChatPage>>(find.byType(ChatPage));
-    (st as dynamic).disableFollowBottomFallbackForTest();
 
-    int jumps = 0;
-    double lastPixels = s.frames.isEmpty ? 0 : s.frames.last.$1;
-    for (int i = 0; i < 40; i++) {
+    // 先灌够内容产生可滚动范围（此时可能还在追赶，先让它贴底）。
+    for (int i = 0; i < 20; i += 1) {
       await pushOne(tester, client, s, i);
-      final (double px, double max) = s.frames.last;
-      if ((px - lastPixels).abs() > 0.5) jumps += 1;
-      lastPixels = px;
-      // 每一帧末都必须贴底（gap 0），且此时**没有任何**额外的 pump。
-      expect(max - px, lessThan(1.0),
-          reason: '第 $i 段后必须当帧贴底（禁用 post-frame 兜底也不能有 gap）');
     }
-    // ignore: avoid_print
-    print('FIXED_JUMPS=$jumps (无兜底时仍贴底 -> 物理层同帧校正)');
-    expect(jumps, greaterThan(0), reason: '内容确实在增长（贴底位置随之上移）');
+    await settleFollow(tester, 60);
+
+    final ScrollController ctrl = _liveController(tester);
+    final double before = ctrl.position.pixels;
+    // 一帧内塞进一大段内容（暴涨）。
+    for (int i = 20; i < 26; i += 1) {
+      client.pushChunk('第 $i 行文本内容，用来把高度堆起来。\n');
+    }
+    client.notifyForTest();
+    await tester.pump(const Duration(milliseconds: 16));
+    final double extent = ctrl.position.maxScrollExtent;
+    final double afterOne = ctrl.position.pixels;
+    final double step = ChatPage.kSmoothFollowPxPerSec * 0.016;
+    // 关键：暴涨后**不瞬跳**，一帧只走一步（容许 1px 取整误差）。
+    expect(extent - afterOne, greaterThan(1.0),
+        reason: '内容暴涨后必须留下差距，而不是同帧贴底');
+    expect(afterOne - before, lessThanOrEqualTo(step + 1.0),
+        reason: '单帧位移不得超过匀速步长（否则又变成瞬跳）');
+    // 继续以 16ms 帧推进：每帧都在靠近，最终收敛到底部。
+    int frames = 0;
+    double last = afterOne;
+    // 帧预算按 gap 算：每秒 72px、每帧 16ms → 每帧 1.152px；
+    // 帧数 = ceil(gap / step) + 余量（早先固定 400 帧，暴涨 519px 时根本追不完）。
+    final int budget = (extent - afterOne) ~/ step.toInt() + 200;
+    // 收敛判据：**每帧位移 ≤ step** + 差距单调变小 + 最终贴底。
+    // 不判「一帧恰好 step」：这一帧里还会因为 Markdown 异步排版而增加内容，
+    // 距离不保证单调，速度上限才是要钉住的不变量。
+
+    while (frames < budget) {
+      await tester.pump(const Duration(milliseconds: 16));
+      final double now = ctrl.position.pixels;
+      expect(now - last, lessThanOrEqualTo(step + 1.0),
+          reason: '追赶期间单帧位移必须 ≤ 匀速步长');
+      last = now;
+      frames += 1;
+      if (ctrl.position.maxScrollExtent - now < 1.0) break;
+    }
+
+    expect(ctrl.position.maxScrollExtent - ctrl.position.pixels, lessThan(step + 1.0),
+        reason: '若干帧后必须收敛到底部（至少追到一帧步长之内）');
+    // 再给几帧：完全贴底。
+    await settleFollow(tester, 6);
+    expect(ctrl.position.maxScrollExtent - ctrl.position.pixels, lessThan(step + 1.0));
   });
 
   testWidgets('上翻后内容增长不再跟随（offset 不变）', (WidgetTester tester) async {
@@ -160,9 +198,25 @@ void main() {
     for (int i = 30; i < 50; i += 1) {
       await pushOne(tester, client, s, i);
     }
+    // 1.9.44：回到底部后是「匀速追赶」而不是瞬跳 —— 给足帧数让它收敛。
+    // 逐帧记录追赶轨迹：证明「每帧只走一步、若干帧后收敛」。
+    final List<double> trace = <double>[];
+    (tester.state<State<ChatPage>>(find.byType(ChatPage)) as dynamic)
+        .traceFollowForTest((double px) => trace.add(px));
+    // 帧预算按当前差距算（72px/s × 16ms = 1.152px/帧）。
+    final double gapNow = ctrl.position.maxScrollExtent - ctrl.position.pixels;
+    await settleFollow(
+        tester, (gapNow / (ChatPage.kSmoothFollowPxPerSec * 0.016)).ceil() + 60);
     final ScrollPosition p = ctrl.position;
+    if (trace.length > 2) {
+      final double step = ChatPage.kSmoothFollowPxPerSec * 0.016;
+      for (int k = 1; k < trace.length; k += 1) {
+        expect(trace[k] - trace[k - 1], lessThanOrEqualTo(step + 1.0),
+            reason: '追赶快照逐帧位移必须 ≤ 匀速步长');
+      }
+    }
     expect(p.maxScrollExtent - p.pixels, lessThan(1.0),
-        reason: '回到底部后应恢复跟随，继续贴底');
+        reason: '回到底部后应恢复跟随并（匀速）收敛到贴底');
   });
 
   testWidgets('切「轨迹/统计」再切回：滚动位置恢复（不回归）', (WidgetTester tester) async {

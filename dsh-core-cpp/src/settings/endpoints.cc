@@ -359,7 +359,8 @@ void RegisterDefaultNamespaces(SettingsStore* store) {
     // 分工：那个是模型的能力上限，这个是用户此刻要哪一档；每次请求现取现用，
     // 所以改完下一条消息立即生效，不需要进设置页。
     dict.emplace_back("reasoning_effort",
-                      UnionField("思考等级", "none", {"none", "low", "medium", "high"}));
+                      UnionField("思考等级（当前选择）", "none",
+                                 {"none", "minimal", "low", "medium", "high", "xhigh", "max"}));
     JsonObject defaults;
     defaults.emplace_back("transcript_view", Str("compact"));
     defaults.emplace_back("transcript_collapse", Str("after-answer"));
@@ -434,7 +435,30 @@ void RegisterDefaultNamespaces(SettingsStore* store) {
       model_item.emplace_back("input_types", std::move(input_types));
     }
     model_item.emplace_back("reasoning",
-                            UnionField("推理等级", "none", {"none", "low", "medium", "high"}));
+                            UnionField("推理等级上限（旧字段；模型最高支持到哪一档）", "none",
+                                       {"none", "minimal", "low", "medium", "high", "xhigh",
+                                        "max"}));
+    {
+      // reasoning_levels：该模型**支持哪几档**（多选）。空数组 = 没配，沿用旧语义
+      // （choices = none..reasoning 上限）。
+      //
+      // **"none" 在 enum 里**：UI 的 chips 是七档全有（含「无」），用户点亮「无」+
+      // 「高」时写的是 ["none","high"]。早先把 none 排除在 enum 之外，结果是这个值
+      // 存不进去（或被归一化丢掉），表现为「点『无』不生效」。
+      //
+      // UI 多选后把 reasoning 写成选中里最高那一档（空则 none）。
+      JsonObject level_item;
+      level_item.emplace_back("type", Str("string"));
+      JsonArray enum_values;
+      for (const char* v : {"none", "minimal", "low", "medium", "high", "xhigh", "max"}) {
+        enum_values.push_back(Str(v));
+      }
+      level_item.emplace_back("enum", Json(std::move(enum_values)));
+      Json levels = ArrayField("可选推理等级（模型支持哪几档，可多选，含 none）",
+                               Json(JsonObject(std::move(level_item))));
+      levels.object().emplace_back("default", Json(JsonArray{}));
+      model_item.emplace_back("reasoning_levels", std::move(levels));
+    }
     model_item.emplace_back("display_name", StringField("显示名称", ""));
     item.emplace_back("models",
                      ArrayField("模型列表", ObjectField("模型能力", std::move(model_item))));

@@ -618,8 +618,11 @@ std::string BuildRequestBody(const LlmRequest& req) {
   }
   // 思考等级：openai-chat 的下发字段是顶层 reasoning_effort。
   // none 不发（服务端默认不思考）；未知值也不发，绝不把内部枚举漏出去。
-  if (req.reasoning_effort == "low" || req.reasoning_effort == "medium" ||
-      req.reasoning_effort == "high") {
+  //
+  // 等级集合已扩到 none/minimal/low/medium/high/xhigh/max（见 core/engine.h 的
+  // ReasoningRank）。这里**只排除 none**，其余合法档一律照发 —— 早先只白名单
+  // low/medium/high，导致 minimal/xhigh/max 选了却发不出去（等于白选）。
+  if (req.reasoning_effort != "none" && IsValidReasoningEffort(req.reasoning_effort)) {
     root.emplace_back("reasoning_effort", Json(req.reasoning_effort));
   }
   // compat.thinkingFormat:deepseek（桌面版同一套语义）：
@@ -1563,8 +1566,8 @@ std::string BuildResponsesBody(const LlmRequest& req) {
   // 思考等级：[推测] Responses 的形状是顶层 reasoning:{effort}，不是
   // reasoning_effort —— 与 chat/completions 不同，别照抄那一份。
   // 本条分支整体未对真实端点验证（见头文件注释），none 时不发。
-  if (req.reasoning_effort == "low" || req.reasoning_effort == "medium" ||
-      req.reasoning_effort == "high") {
+  // 同理只排除 none，其余合法档（含 minimal/xhigh/max）都发。
+  if (req.reasoning_effort != "none" && IsValidReasoningEffort(req.reasoning_effort)) {
     JsonObject reasoning;
     reasoning.emplace_back("effort", Json(req.reasoning_effort));
     root.emplace_back("reasoning", Json(std::move(reasoning)));

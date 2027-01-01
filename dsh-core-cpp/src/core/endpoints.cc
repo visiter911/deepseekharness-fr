@@ -1242,13 +1242,15 @@ Status Engine::ModelsCatalog(const Json& args, Json* value, void* user) {
         }
       }
     }
-    // 该条目属于哪个分组：优先用 default_provider，空则用 llm_provider。
-    std::string group_id = e->config_.llm_provider;
+    // 该条目属于哪个分组：优先用本次生效的 provider（含运行期选择），
+    // 再退 default_provider，最后才是编译期默认。
+    std::string group_id = llm.provider;
     if (models_ns != nullptr) {
       const Json* mv = models_ns->has_user ? &models_ns->user : &models_ns->value;
       const std::string want = mv->get_string("default_provider");
-      if (!want.empty()) group_id = want;
+      if (group_id.empty() && !want.empty()) group_id = want;
     }
+    if (group_id.empty()) group_id = e->config_.llm_provider;
     items.push_back(entry);
     for (Json& g : groups) {
       if (g.get_string("id") != group_id) continue;
@@ -1276,7 +1278,10 @@ Status Engine::ModelsCatalog(const Json& args, Json* value, void* user) {
 
   const std::string current = selected.empty() ? llm.model : selected;
   // 当前选中项所属 provider：客户端 selectModel 要把 provider 一起带上。
-  std::string current_provider = e->config_.llm_provider;
+  // 先用本次生效的 provider（运行期选择也算），再按模型条目反查
+  // （反查命中就以条目为准，因为它才是这个模型真正挂在哪家），最后才是编译期默认。
+  std::string current_provider =
+      llm.provider.empty() ? e->config_.llm_provider : llm.provider;
   for (const Json& it : items) {
     if (it.get_string("id") == current) {
       current_provider = it.get_string("provider");
@@ -1309,8 +1314,38 @@ Status Engine::ModelsCatalog(const Json& args, Json* value, void* user) {
       const std::string cap = it.get_string("reasoning");
       const int rank = ReasoningRank(cap);
       JsonArray caps;
-      caps.push_back(Json(std::string("none")));
-      for (int r = 1; r <= rank; ++r) caps.push_back(Json(ReasoningName(r)));
+      // 模型配了 reasoning_levels（可选集合）时，capabilities **就是那个集合本身**
+      // （不再无条件塞 none —— "none" 是用户可点亮的一档，配了才有；
+      //  客户端 reasoningChoices 直接把这份集合当 chips 用）。
+      // 没配则沿用旧语义 none..上限。
+      const Json* levels = it.find("reasoning_levels");
+      const bool has_levels = levels != nullptr && levels->is_array() &&
+                              !levels->array().empty();
+      if (has_levels) {
+        // 归一化：只收合法档位（**含 none**），按强弱升序（none 最前），去重。
+        // 早先把 none 滤掉，导致用户点「无」后它在 chips 里消失 —— 与设置的存值
+        // 语义不一致（存 ["none","high"]、显示的却是 ["high"]）。
+        std::vector<std::string> declared;
+        for (const Json& one : levels->array()) {
+          const std::string name = one.get_string("");
+          if (IsReasoningLevel(name)) declared.push_back(name);
+        }
+        std::stable_sort(declared.begin(), declared.end(),
+                         [](const std::string& a, const std::string& b) {
+                           return ReasoningRank(a) < ReasoningRank(b);
+                         });
+        declared.erase(std::unique(declared.begin(), declared.end()), declared.end());
+        JsonArray declared_json;
+        for (const std::string& name : declared) {
+          declared_json.push_back(Json(name));
+          caps.push_back(Json(name));
+        }
+        it["reasoning_levels"] = Json(std::move(declared_json));
+      } else {
+        caps.push_back(Json(std::string("none")));
+        for (int r = 1; r <= rank; ++r) caps.push_back(Json(ReasoningName(r)));
+        it["reasoning_levels"] = Json(JsonArray{});
+      }
       Json reasoning(JsonObject{});
       reasoning["capabilities"] = Json(std::move(caps));
       it["reasoningDetail"] = std::move(reasoning);
@@ -1591,13 +1626,13 @@ Status Engine::SessionSelectModel(const Json& args, Json* value, void* user) {
 
 Status Engine::SessionSetReasoning(const Json& args, Json* value, void* user) {
   Engine* e = Eng(user);
-  // args 扁平：{effort:"none"|"low"|"medium"|"high"}（端点按 kFlat 注册，
-  // 带 request 包装会被路由层直接拒掉，所以这里只读扁平字段）。
+  // args 扁平：{effort:"none"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"}
+  // （端点按 kFlat 注册，带 request 包装会被路由层直接拒掉，所以这里只读扁平字段）。
   const std::string effort = args.get_string("effort");
   // 空值不当作 none：静默把用户的档位清成默认值是最难排查的那类行为。
-  if (effort != "none" && ReasoningRank(effort) == 0) {
+  if (!IsReasoningLevel(effort)) {
     return Status::Error(ErrorCode::kArgumentsInvalid,
-                         "effort must be one of none/low/medium/high");
+                         "effort must be one of none/minimal/low/medium/high/xhigh/max");
   }
   // 写进 ui-chat（与设置页同一个字段），所以设置页看到的就是聊天里选的。
   if (e->settings_ != nullptr) {
@@ -1615,6 +1650,15 @@ Status Engine::SessionSetReasoning(const Json& args, Json* value, void* user) {
   out["effort"] = Json(llm.reasoning_effort);
   out["requested"] = Json(effort);
   out["cap"] = Json(llm.reasoning_cap);
+  // 可选集合一并回给客户端（多选 UI 要知道这个模型到底能选哪几档）。
+  // **与 catalog 的 reasoning_levels 是同一份数据**：都来自
+  // CurrentLlm().reasoning_levels（ReasoningCapForModel 归一化后的结果，
+  // 含 "none"、按强弱升序、已去重），客户端两处拿到的集合必然一致。
+  {
+    JsonArray levels;
+    for (const std::string& one : llm.reasoning_levels) levels.push_back(Json(one));
+    out["levels"] = Json(std::move(levels));
+  }
   *value = std::move(out);
   return Status();
 }

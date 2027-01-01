@@ -65,7 +65,8 @@ publish_to: 'none'
 # 1.9.41+62：审计轮修复（客户端状态机 / 流式闪烁 / 过程组状态 / 权限 chip / 队列刷新）+ 内核 L1–L11 本地审查修复与 DefaultFullBuild 的 MSVC 跳过策略
 # 1.9.42+63：流式输出同帧贴底（修画面跳动）；generate_image 支持 GIF 与图生图（images → /images/edits）；队列刷新回归（updateQueue 成功后立即刷新）
 # 1.9.43+64：流式思考块/过程行不再用 AnimatedSize 追高（修展开思考块时内容被裁）；generate_image 补 loopback HTTP 端到端测试
-version: 1.9.43+64
+# 1.9.44+65：配置页补保存按钮（草稿+显式保存）；推理等级多选点亮（含 minimal/xhigh/max）；用量 provider 用实际选中；流式内容去重、已完成锚回轮首、匀速上滑
+version: 1.9.44+65
 
 environment:
   sdk: ^3.14.0

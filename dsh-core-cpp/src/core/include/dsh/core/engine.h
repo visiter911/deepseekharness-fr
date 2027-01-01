@@ -31,6 +31,8 @@
 #include "dsh/session/compaction.h"
 #include "dsh/auxiliary/auxiliary_title.h"
 #include "dsh/core/json.h"
+// 思考等级表 + 生效档位解析（ReasoningRank / ResolveReasoningEffort 等）定义在这里。
+#include "dsh/llm/openai.h"
 #include "dsh/core/status.h"
 #include "dsh/plugins/inventory.h"
 #include "dsh/schedule/endpoints.h"
@@ -133,34 +135,37 @@ const char* LlmProtocolName(LlmProtocol protocol) noexcept;
 /// 新取值 "openai-responses" / "anthropic-messages" 原样识别。
 LlmProtocol ParseLlmProtocol(std::string_view text) noexcept;
 
-/// 思考等级：none < low < medium < high。
-///
-/// 两处语义必须分开（这是本字段最容易被用错的地方）：
-///   * `models.providers[*].models[*].reasoning` 是**能力上限**（这个模型最高支持到哪一档）；
-///   * `ui-chat.reasoning_effort` 是**当前选择**（用户这一刻要哪一档），默认 none。
-/// 每次发请求都按「选择与上限取小」算出生效值，所以改完下一轮立即生效。
-inline int ReasoningRank(std::string_view name) noexcept {
-  if (name == "low") return 1;
-  if (name == "medium") return 2;
-  if (name == "high") return 3;
-  return 0;  // none / 未知值
-}
-
-/// 等级序号 -> 规范名。越界一律 none。
-inline std::string ReasoningName(int rank) {
-  switch (rank) {
-    case 1: return "low";
-    case 2: return "medium";
-    case 3: return "high";
-    default: return "none";
-  }
-}
+// ---- 思考（推理）等级 ----
+//
+// 档位表与「生效档位」的**唯一实现**在 `dsh/llm/openai.h`：
+//   ReasoningRank / ReasoningName / IsReasoningLevel / ResolveReasoningEffort。
+// 为什么放那儿：core 依赖 llm 而不能反过来（openai.cc / anthropic.cc 也要判档位），
+// 且 core/engine.h 会拽进 autoresume/plugins/schedule 等一堆模块头 ——
+// 测试（dsh_tests 不链 core engine）根本 include 不动它，纯逻辑就测不到了。
+//
+// 档位按强弱升序：none < minimal < low < medium < high < xhigh < max。
+// 这里只做同名转出，core 内既有写法（ReasoningRank(...) 等）完全不变。
+using dsh::IsReasoningLevel;
+using dsh::IsValidReasoningEffort;
+using dsh::ReasoningName;
+using dsh::ReasoningRank;
+using dsh::ResolveReasoningEffort;
 
 /// 当前生效的模型调用参数（设置层覆盖后的结果）。
 struct LlmRuntime {
   std::string base_url;
   std::string api_key;
   std::string model;
+  /// **本次真正生效的 provider id**（用量/请求上下文/压缩目标键的归属都用它）。
+  ///
+  /// 优先级与 base_url/api_key 完全同一条（CurrentLlm 里算出来的同一个 want）：
+  ///   运行期 selected_provider_ > models.default_provider > config_.llm_provider。
+  ///
+  /// 为什么必须单独有这个字段：以前调用方各自去读 `config_.llm_provider`，那是
+  /// **编译期默认**（默认 "deepseek-official"）。用户选的是别家时，用量面板的
+  /// provider 却恒为 deepseek-official —— 归属错了，统计自然错。
+  /// 空串 = 设置层没解析出 provider（调用方回落 config_.llm_provider）。
+  std::string provider;
   /// wire 协议。优先级：models.providers[default_provider].protocol
   /// > 设置 llm.protocol > 默认 openai-chat。
   LlmProtocol protocol = LlmProtocol::kOpenAiChat;
@@ -169,6 +174,11 @@ struct LlmRuntime {
   std::string reasoning_effort = "none";
   /// 当前模型声明的能力上限（models[*].reasoning），供目录/UI 决定能选哪几档。
   std::string reasoning_cap = "none";
+  /// 当前模型的**可选等级集合**（models[*].reasoning_levels），已归一化：
+  /// 只含合法档位（**含 "none"**）、按强弱升序（none 最前）、已去重。
+  /// 空 = 未配置，沿用旧语义（choices = none..reasoning_cap 全档）；
+  /// 非空 = 只有这些档可选（客户端据此渲染多选 chips，直接照这份列）。
+  std::vector<std::string> reasoning_levels;
   /// 关闭思考时用的兼容写法（空串＝沿用协议默认）。
   /// 取值目前只认 "deepseek"：none 发送 thinking:{type:"disabled"}，
   /// 其余档再发 thinking:{type:"enabled"}（桌面版 compat.thinkingFormat 的等价物）。

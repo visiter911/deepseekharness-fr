@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/scheduler.dart' show Ticker;
 import 'dart:io' show Platform;
 
 import 'package:flutter/services.dart';
@@ -162,6 +163,12 @@ class ChatPage extends StatefulWidget {
   /// 距底不超过它就算「贴底」：切回对话时据此决定停在底部。
   static const double kConversationAttachPx = 8.0;
 
+  /// 流式跟随底部的**匀速**追赶速度（逻辑像素/秒）。
+  ///
+  /// 用户建议：把模型输出的突发/停顿滤掉，观感就是「匀速慢慢上滑」。取 72px/s
+  /// （一行约 24px，约 3 行/秒），既跟得上常见输出速度，也不会让画面猛冲。
+  static const double kSmoothFollowPxPerSec = 72;
+
   const ChatPage({
     super.key,
     required this.baseUrl,
@@ -194,7 +201,7 @@ class ChatPage extends StatefulWidget {
   State<ChatPage> createState() => _ChatPageState();
 }
 
-class _ChatPageState extends State<ChatPage> {
+class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin {
   late final DshClient _client;
   final _input = TextEditingController();
 
@@ -520,6 +527,7 @@ class _ChatPageState extends State<ChatPage> {
   @override
   void initState() {
     super.initState();
+    _ticker = createTicker(_onAnimTick);
     _client = widget.testClient ??
         DshClient(
           baseUrl: widget.baseUrl,
@@ -970,6 +978,8 @@ class _ChatPageState extends State<ChatPage> {
       _coalesce = null;
       if (!mounted) return;
       setState(() {});
+      // 流式内容增长后：若处于跟随态，启动匀速追赶（不瞬跳）。
+      _kickSmoothFollow();
       _followBottom();
     });
   }
@@ -1025,6 +1035,8 @@ class _ChatPageState extends State<ChatPage> {
   static const double _attachPx = ChatPage.kConversationAttachPx;
 
   void _onScroll() {
+    // 匀速追赶自己的位移不参与「用户是否上翻」的判定（见 `_followJumping`）。
+    if (_followJumping) return;
     if (!_scroll.hasClients) return;
     final pos = _scroll.position;
     if (!pos.hasContentDimensions) return;
@@ -1110,6 +1122,164 @@ class _ChatPageState extends State<ChatPage> {
   /// post-frame 兜底是否被测试关掉（生产恒为 false）。
   bool _followBottomFallbackDisabled = false;
 
+  /// 匀速追赶速度见 [ChatPage.kSmoothFollowPxPerSec]；这里只做类内别名。
+
+  /// 匀速追赶用的 Ticker（每帧自己 `scheduleFrame`，见 [_followFrameActive]）。
+  Ticker? _ticker;
+
+  /// Ticker 回调：把 elapsed 交给 [_smoothFollowTick]。
+  void _onAnimTick(Duration elapsed) => _smoothFollowTick(elapsed);
+
+  Duration _followLastElapsed = Duration.zero;
+  int _followTickGuardUs = 0;
+
+  /// 是否正在做**程序性**贴底位移（匀速追赶自己调 `jumpTo`）。
+  ///
+  /// `jumpTo` 会同步触发 `_onScroll`，而 `_onScroll` 用「离底多远」判断用户是否上翻：
+  /// 内容暴涨时追赶刚走一步，离底仍几百 px，就会被误判成「用户上翻」→ 置
+  /// `_awayFromBottom` → Ticker 下一帧停表，追赶永远走不完（实测只走 1-2 步）。
+  /// 所以程序性位移期间 `_onScroll` 直接返回，不碰「离底」状态机。
+  bool _followJumping = false;
+
+
+  /// 测试钩子：每帧追赶后的像素（只在本字段非空时回调；生产恒为 null）。
+  void Function(double pixels)? _debugFollowTrace;
+
+  /// 诊断钩子：每帧的 (elapsed, pixels, target)。
+  void Function(Duration elapsed, double px, double max)? _debugFollowTickLog;
+
+  /// 测试入口：挂上逐帧诊断回调。
+  @visibleForTesting
+  void traceFollowTickForTest(
+      void Function(Duration elapsed, double px, double max) cb) {
+    _debugFollowTickLog = cb;
+  }
+
+  /// 测试入口：挂上逐帧回调，用来证明「匀速步进 / 若干帧后收敛」。
+  @visibleForTesting
+  void traceFollowForTest(void Function(double pixels) cb) {
+    _debugFollowTrace = cb;
+  }
+
+  /// 上一帧的进度（测试用：断言「每帧位移 ≤ 速度上限」）。
+  int followTicks = 0;
+  double lastFollowStepPx = 0;
+
+  /// 每帧回调次数（含 dt<=0 的空转帧），诊断用。
+  int followTicksSeen = 0;
+
+  /// 「已贴底」空转帧数，诊断用。
+  int followIdleFrames = 0;
+
+  /// 确保匀速追赶在跑：没在跑就 `start()` 起来（Ticker 自己负责排帧）。
+  void _ensureFollowTicker() {
+    if (_followBottomFallbackDisabled) return;
+    _ticker ??= createTicker(_onAnimTick);
+    if (_followFrameActive && _ticker!.isActive) return;
+    if (!_followFrameActive) _followLastElapsed = Duration.zero;
+    _followFrameActive = true;
+    _ticker!.start();
+  }
+
+  void _stopFollowTicker() {
+    _followFrameActive = false;
+    _followLastElapsed = Duration.zero;
+    _ticker?.stop(canceled: true);
+  }
+
+  /// 匀速追赶的帧循环是否在跑。
+  ///
+  /// 用 [Ticker] 而不是 `addPersistentFrameCallback`：持久帧回调只在「帧被生产」
+  /// 时触发，而内容静止的帧不会被生产 —— 正需要追的那几帧反而没有回调，
+  /// 追赶会一步一停（实测 700 帧只走了两步）。Ticker 会自己 `scheduleFrame`，
+  /// 保证「还有差距」时每帧都被调用。
+  bool _followFrameActive = false;
+
+  /// 诊断用：匀速驱动是否在跑（测试读）。
+  @visibleForTesting
+  bool get followFrameActiveForTest => _followFrameActive;
+
+  void _disposeFollowTicker() {
+    _ticker?.dispose();
+    _ticker = null;
+    _followFrameActive = false;
+    _followLastElapsed = Duration.zero;
+  }
+
+  /// 每帧匀速靠近 `maxScrollExtent`。
+  ///
+  /// 不变量：单帧位移 = `kSmoothFollowPxPerSec × dt`（有上限，绝不瞬跳）。
+  /// 内容暴涨只是让「目标」更远，画面仍按同一速度追。
+  void _smoothFollowTick(Duration elapsed) {
+    followTicksSeen++;
+    _debugFollowTickLog?.call(elapsed, followTicksSeen.toDouble(), 0);
+    // **一帧只跑一次**：同一帧内可能有多个入口调用本方法，重复会让 dt 归零/为负，
+    // 步长忽大忽小（实测：dt 出现 0 与 -0.224）。
+    final int now = elapsed.inMicroseconds;
+    if (now == _followTickGuardUs) return;
+    _followTickGuardUs = now;
+    if (!mounted) return;
+    final double dt = (elapsed - _followLastElapsed).inMicroseconds / 1e6;
+    _followLastElapsed = elapsed;
+
+    if (!_scroll.hasClients) return;
+    final ScrollPosition pos = _scroll.position;
+    if (!pos.hasContentDimensions) return;
+    final double target = pos.maxScrollExtent;
+    final double gap = target - pos.pixels;
+    if (_awayFromBottom) {
+      // 用户上翻：立刻停止跟随（滞回口径不变）。
+      _stopFollowTicker();
+      return;
+    }
+    if (gap <= 0.5) {
+      followIdleFrames++;
+      // 已贴底：停表 + 归一时刻。下一次内容增长把表重新拉起，首帧 dt=0 只
+      // 记录时刻，下一帧就按真实 dt 走 —— 不会「在还在长的内容里空转」。
+      if (gap > 0) _followJump(pos, target);
+      // 空转无所谓：追随循环就是「每帧看一眼」，停下来的前提是下一次内容增长
+      // 能重新拉起它 —— 而 `_kickSmoothFollow` 依赖惰性合帧通知，间隔放大的
+      // 情况下并不可靠（实测一整段增长只被看到一次）。所以这里保持运行。
+      return;
+    }
+    // （Ticker 自己每帧 scheduleFrame；这里只保证 active 标记还在。）
+    // 首帧 dt==0：**按一帧**走（否则「刚拉起表 → 上一帧就已贴底 → 又停表」的
+    // 循环让追赶永远停在原地）。dt<0 视为整帧跳过。
+    if (dt < 0) return;
+    final double dtEff = dt > 0 ? dt : 1 / 60.0;
+    final double step = ChatPage.kSmoothFollowPxPerSec * dtEff;
+    followTicks++;
+    lastFollowStepPx = step;
+    _followJump(pos, gap < step ? target : pos.pixels + step);
+    _debugFollowTickLog?.call(elapsed, pos.pixels, target);
+    _debugFollowTrace?.call(pos.pixels);
+    // ignore: avoid_print
+  }
+
+  /// 程序性贴底位移：期间 `_onScroll` 不参与「用户是否上翻」的判定。
+  void _followJump(ScrollPosition pos, double to) {
+    _followJumping = true;
+    try {
+      pos.jumpTo(to);
+    } finally {
+      _followJumping = false;
+    }
+  }
+
+  /// 内容增长 / 客户端更新后：确保匀速追赶在跑（不直接跳）。
+  void _kickSmoothFollow() {
+    if (_awayFromBottom || !_scroll.hasClients) return;
+    _ensureFollowTicker();
+    // 布局也可能在**没有**客户端更新的帧里发生（Markdown 异步排版、思考块动画
+    // 追高、系统字体加载），所以跟随态下每帧结束后再看一眼，确保驱动在跑。
+    // 驱动已在跑时这个 hook 是 O(1)，不会引起额外重建。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _awayFromBottom || !_scroll.hasClients) return;
+      if (_scroll.position.maxScrollExtent - _scroll.position.pixels <= 0.5) return;
+      _ensureFollowTicker();
+    });
+  }
+
   /// 跟随到底部：用户没主动上滚时自动贴底。
   ///
   /// 用 jumpTo 而不是 animateTo：流式期间要频繁贴底，animateTo 会不断打断
@@ -1129,9 +1299,8 @@ class _ChatPageState extends State<ChatPage> {
       // **无条件**贴底，用户上翻立刻被拽回；前者 80px 容差又宽到上翻半屏
       // 都还在「底部」。两条叠加的净效果就是「上翻一点点解除不了吸附」。
       // 现在只认 _awayFromBottom（它由 _onScroll 用 24px 滞回维护）。
-      if (!_awayFromBottom) {
-        _scroll.jumpTo(pos.maxScrollExtent);
-      }
+      // 1.9.44：不再直接 jumpTo 贴底，改为让匀速追赶在跑（观感匀速上滑）。
+      _kickSmoothFollow();
     });
   }
 
@@ -1146,6 +1315,7 @@ class _ChatPageState extends State<ChatPage> {
   void dispose() {
     _coveringAnimation?.removeStatusListener(_onCoveringChanged);
     _coalesce?.cancel();
+    _disposeFollowTicker();
     _scroll.removeListener(_onScroll);
     _input.removeListener(_onInputChanged);
     _client.removeListener(_onClientChanged);
@@ -2813,6 +2983,7 @@ class _ChatPageState extends State<ChatPage> {
       endedAtMs: _client.turnEndedAt,
       endReasonKind: _client.turnEndReasonKind ?? '',
     );
+    _listTurnInfo = turnInfo;
     // 展示策略：内核 ui-chat.transcriptView 决定分组/折行/详情（原版
     // presentation-policy.ts:25-54）。本内核只有这一项，collapseTiming /
     // foldedReplies 两个键未注册，按默认值（completion / all）。
@@ -2869,6 +3040,13 @@ class _ChatPageState extends State<ChatPage> {
     _groupKeyAt = groupKeyAt;
     // 整轮过程控件的锚点：每轮一个（见 `_computeTurnProcessAnchors`）。
     _turnProcessAnchorAt = _computeTurnProcessAnchors(rows);
+    // 每轮的过程成员总数（整轮控件的 hasContent/foldable 判据用它，而不是单组的）。
+    final Map<String, int> memberCountByTurn = <String, int>{};
+    for (final ChatRow r in rows) {
+      if (!isProcessMember(r.kind)) continue;
+      memberCountByTurn[r.turnId] = (memberCountByTurn[r.turnId] ?? 0) + 1;
+    }
+    _processMemberCountOfTurn = memberCountByTurn;
     // 成员行按 id / 下标反查（组头构建时后序成员还没进 itemBuilder）。
     final Map<String, ChatRow> rowById = <String, ChatRow>{};
     final Map<String, int> rowIndexById = <String, int>{};
@@ -2962,8 +3140,13 @@ class _ChatPageState extends State<ChatPage> {
             child: body,
           );
         }
-        final Widget result;
+        Widget result;
         final List<String> groupKeys = _processGroupKeysAt(rows, i);
+        // 整轮控件（「已完成，用时 N」）锚在**该轮第一行之前**（原版
+        // `controlAnchorSeq + processControl(-0.1)`）。早先只在组成员行上画，
+        // 于是「轮首是正文/user 行」时它就排到后面去了（用户实测）。
+        // 这里不要求锚点行是组成员：凡是锚点行都先画一遍整轮控件。
+        final Widget? turnProcessBlock = _turnProcessBlockFor(rows[i], policy);
         if (groupKeys.isNotEmpty) {
           // 过程组：组头把整轮控件（TurnProcessView）画在**组头位置**，组体是本组
           // 的成员行。原版 `ChatGroupSeat.tsx:133-208` 就是这个两段结构，
@@ -2985,9 +3168,10 @@ class _ChatPageState extends State<ChatPage> {
           final List<Widget> blocks = <Widget>[];
           for (final String groupKey in groupKeys) {
           final ProcessGroup group = scanGroups.groups[groupKey]!;
-          // **不要**在闭包里藏 diagnostics（见下）。
+          // 整轮控件的事实是**该轮**的过程成员总数（不是本组的）：一轮可以有多个组，
+          // 而整轮控件只有一个（见 `_turnProcessAnchorAt`）。
           final TurnProcessSeat seat = turnProcessSeat(
-            memberCount: group.members.length,
+            memberCount: _processMemberCountOfTurn[group.turn] ?? group.members.length,
             info: turnInfo,
             policy: policy,
             storedOpen: _turnProcessChoices[group.turn],
@@ -3008,12 +3192,8 @@ class _ChatPageState extends State<ChatPage> {
           blocks.add(Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              if (_turnProcessAnchorAt[group.turn] == row.id)
-                TurnProcessView(
-                  seat: seat,
-                  info: turnInfo,
-                  onToggle: () => _toggleTurnProcess(group.turn),
-                ),
+              // 整轮控件不在这里画：它锚在该轮**第一行之前**（见下方
+              // `turnProcessBlock`），而不是组的首成员行 —— 组首成员可能在正文之后。
               ProcessGroupView(
                 key: ValueKey<String>('g-${group.key}'),
                 group: group,
@@ -3060,6 +3240,14 @@ class _ChatPageState extends State<ChatPage> {
           result = const SizedBox.shrink();
         } else {
           result = inner;
+        }
+        // 锚点行（该轮第一行）：整轮控件画在它**之前**（与原版节点顺序一致）。
+        if (turnProcessBlock != null) {
+          result = Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[turnProcessBlock, result],
+          );
         }
         // 缓存键带上组键签名：同一行可能从「非组锚点」变成「组锚点」（流式正文
         // 落定后又接了工具调用）。漏了它就会复用旧的非组头 widget，该行不画组头，
@@ -3109,6 +3297,34 @@ class _ChatPageState extends State<ChatPage> {
     return out;
   }
 
+  /// 该行是否是**某轮第一行**；是则为该轮算出整轮控件（否则 null）。
+  ///
+  /// 原版 `TurnProcessNodeView` 是 turn 层节点，锚在 `controlAnchorSeq +
+  /// processControl(-0.1)`（该轮首个证据之前），与「这一行是不是过程成员」无关：
+  ///   * 纯正文轮次（没有过程成员）也要有「已完成，用时 N」；
+  ///   * 最后一段过程行在正文之后的轮次，控件仍在**轮首**，不排到正文后面。
+  Widget? _turnProcessBlockFor(ChatRow row, PresentationPolicy policy) {
+    final String? anchor = _turnProcessAnchorAt[row.turnId];
+    if (anchor != row.id) return null;
+    // 过程事实沿用列表构建时那一个 `turnInfo`（只有当前轮有真实起止时刻；
+    // 更早的轮次只判 closed/renderable，不依赖它）。
+    final TurnProcessSeat seat = turnProcessSeat(
+      memberCount: _processMemberCountOfTurn[row.turnId] ?? 0,
+      info: _listTurnInfo,
+      policy: policy,
+      storedOpen: _turnProcessChoices[row.turnId],
+    );
+    if (!seat.renderable) return null;
+    return TurnProcessView(
+      seat: seat,
+      info: _listTurnInfo,
+      onToggle: () => _toggleTurnProcess(row.turnId),
+    );
+  }
+
+  /// [_list] 本次构建使用的整轮过程事实（见 [_turnProcessBlockFor]）。
+  TurnProcessInfo _listTurnInfo = const TurnProcessInfo(turnNumber: 0);
+
   /// 本次构建的组键表：成员行 id -> 组键（只给每组**首条**成员登记）。
   ///
   /// 组容器一次性画在首成员的位置（原版组节点在 flow 里也只有一个
@@ -3130,6 +3346,9 @@ class _ChatPageState extends State<ChatPage> {
   /// 一个轮次只有一个；而过程组按「非过程行」切分，一轮可以有多个组。
   /// 两者不是同一层级，所以整轮控件不能跟着「首个组」走。
   Map<String, String> _turnProcessAnchorAt = const <String, String>{};
+
+  /// 每轮的过程成员总数（见 [_list] 里的 `memberCountByTurn`）。
+  Map<String, int> _processMemberCountOfTurn = const <String, int>{};
 
   /// 整轮开合（原版 `turnProcessOpen` / `setTurnProcessOpen`，`stores.ts:36-59`）。
   ///
@@ -4045,13 +4264,11 @@ class _BottomStickyPhysics extends ScrollPhysics {
       velocity: velocity,
     );
 
-    if (!follow()) return fallback;
-    // 只在**内容变高**时贴底；变矮（思考块收起等）不主动往上滚。
-    if (newPosition.maxScrollExtent <= oldPosition.maxScrollExtent) {
-      return fallback;
-    }
-    // 短会话（没有可滚范围）保持顶部对齐外观，不动。
-    if (newPosition.maxScrollExtent <= 0) return fallback;
-    return newPosition.maxScrollExtent;
+    // 1.9.44 起：**不再**在这里瞬跳到 maxScrollExtent。
+    //
+    // 用户要求「匀速缓慢上滑」：同帧贴底会让画面在模型输出突发时一次跳很远、
+    // 停顿时又完全不动 —— 观感就是跳动。现在这里一律交给父类（保持平台行为），
+    // 跟随态下的匀速追赶由 [_smoothFollowTick]（Ticker）负责。
+    return fallback;
   }
 }

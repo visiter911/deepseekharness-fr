@@ -15,6 +15,7 @@ import '../chat_page.dart';
 import '../../dsh/bridge_transport.dart';
 import 'settings_data.dart';
 import 'settings_rows.dart';
+import 'settings_save_footer.dart';
 
 /// 「电脑连接」section（原版没有这一段，是手机端补的）。
 ///
@@ -222,13 +223,43 @@ class _BridgeSectionState extends State<BridgeSection> {
   /// 服务端值只补一次（describe 回来后），之后用户输入优先。
   bool _syncedFromServer = false;
 
+  /// 页脚保存：进行中 / 上一次失败 / 上一次成功。
+  bool _saving = false;
+  bool _saveFailed = false;
+  bool _saveOk = false;
+
+  /// 在途的会话级写（配对/换票/重新配对写进去的 ticket 镜像）。
+  ///
+  /// 它不属于「本地草稿」：那是内核刚签出的真凭据，不能等用户点保存。
+  /// 点「保存」时先等它落地，免得同一条 patch 与它各自写一次、把 revision 撞掉。
+  Future<void> _pendingWrite = Future<void>.value();
+
+  /// 某个字段当前是否与落盘值不同（用来判断有没有草稿）。
+  bool _isDirty(String key) {
+    final String want = _ctl[key]?.text.trim() ?? '';
+    return want != _data.stringOf('bridge', key);
+  }
+
+  /// 有草稿的字段（顺序与 [_allFields] 一致）。
+  List<String> get _dirtyKeys =>
+      <String>[for (final _BridgeField f in _allFields) if (_isDirty(f.key)) f.key];
+
+  /// 任何输入框一改就重建一次：页脚的「有无草稿」是从输入框读出来的，
+  /// 不重建就永远停在上一帧的判断上（失焦自写拆掉后这成了唯一的重建源）。
+  void _onFieldChanged() {
+    if (mounted) setState(() {});
+  }
+
+
+
   @override
   void initState() {
     super.initState();
     // 用当前值初始化：此刻 describe 还没回来，拿到的是空默认值；
     // 真正的服务端值在 _onData 里补一次（见 [_syncControllers]）。
     for (final f in _allFields) {
-      _ctl[f.key] = TextEditingController(text: _data.stringOf('bridge', f.key));
+      _ctl[f.key] = TextEditingController(text: _data.stringOf('bridge', f.key))
+        ..addListener(_onFieldChanged);
     }
     _data.addListener(_onData);
     unawaited(_data.load());
@@ -248,6 +279,7 @@ class _BridgeSectionState extends State<BridgeSection> {
       unawaited(cancelHandle().catchError((Object _) => false));
     }
     for (final c in _ctl.values) {
+      c.removeListener(_onFieldChanged);
       c.dispose();
     }
     _pairCode.dispose();
@@ -263,13 +295,19 @@ class _BridgeSectionState extends State<BridgeSection> {
   }
 
   void _syncControllers() {
-    if (_syncedFromServer || _data.loading) return;
+    // 只做一次「初始铺值」：describe 结果回来之前不能消耗这个标记，否则
+    // 第一次 notify（loading=true）就把机会用光，字段永远停在空串，
+    // 页脚会以为“没有草稿”（`_isDirty` 拿 空串 ≠ 空串 比不出差异）。
+    if (_syncedFromServer || _data.loading || !_data.hasNs('bridge')) return;
     _syncedFromServer = true;
     for (final f in _allFields) {
       final c = _ctl[f.key];
       final v = _data.stringOf('bridge', f.key);
-      // 用户已经改过的框不覆盖：否则慢网下一次 describe 会把输入吞掉。
-      if (c != null && c.text.isEmpty && v.isNotEmpty) c.text = v;
+      // 输入框现在就是「草稿」本身：describe 回来只填空框（首次进页面，
+      // 或用户已经点过保存清空过的框）。凡是服务端真有值的，一律原样铺进去
+      // —— 慢网下一次 describe 不能把用户的草稿吞掉，也不能把旧值盖上去。
+      if (c == null) continue;
+      if (c.text.isEmpty || c.text.trim() == v) c.text = v;
     }
   }
 
@@ -280,20 +318,51 @@ class _BridgeSectionState extends State<BridgeSection> {
     return f.fallbackDescription;
   }
 
-  /// 失焦/回车写回一个字段。值没变就不写——CAS 写会把 revision 推高。
-  Future<void> _commit(String key, String raw) async {
-    final value = raw.trim();
-    if (value == _data.stringOf('bridge', key)) return;
-    final err = await _data.save('bridge', key, value);
+  /// 页脚「保存」：把有草稿的字段一次写进 `bridge` 命名空间。
+  ///
+  /// 一次 `settings/update` 一条 patch、一个 expectedRevision：半路失败不会留下
+  /// 「第一个键已落库、第二个没落」的半套状态（[SettingsData.savePatch] 的语义）。
+  Future<void> _saveAll() async {
+    if (_saving) return;
+    final List<String> keys = _dirtyKeys;
+    if (keys.isEmpty) return;
+    setState(() {
+      _saving = true;
+      _saveFailed = false;
+      _saveOk = false;
+    });
+    // 先等会话动作的镜像写落地，免得两次写各自推 revision。
+    await _pendingWrite;
+    final Map<String, Object?> patch = <String, Object?>{
+      for (final String k in keys) k: _ctl[k]!.text.trim(),
+    };
+    final String? err = await _data.savePatch('bridge', patch);
     if (!mounted) return;
     if (err != null) {
+      setState(() {
+        _saving = false;
+        _saveFailed = true;
+      });
+      // 沿用本页既有的失败文案（内核错误原文 + 前缀）。
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         SnackBar(content: Text('保存失败：$err', maxLines: 3)),
       );
       return;
     }
-    // 端口/地址可能变了，重新问一次状态。
+    setState(() {
+      _saving = false;
+      _saveOk = true;
+    });
+    // 落盘后按存储值对齐一次：此时没有草稿可吞。
+    _syncControllersFromServer();
     unawaited(_refreshStatus());
+  }
+
+  /// 保存成功后无条件把输入框对齐到服务端值。
+  void _syncControllersFromServer() {
+    for (final _BridgeField f in _allFields) {
+      _ctl[f.key]?.text = _data.stringOf('bridge', f.key);
+    }
   }
 
   Future<void> _refreshStatus() async {
@@ -394,7 +463,10 @@ class _BridgeSectionState extends State<BridgeSection> {
       if (ticket.isNotEmpty) _ctl['ticket']?.text = ticket;
     }
     if (ticket.isEmpty) return null;
-    return _data.save('bridge', 'ticket', ticket);
+    // 记在途：页脚「保存」要等它落地，免得两次写互相踩 revision。
+    final Future<String?> write = _data.save('bridge', 'ticket', ticket);
+    _pendingWrite = write.then<void>((_) {});
+    return write;
   }
 
   /// 配对：内核本地生成（或复用）设备密钥，登记公钥到电脑，立刻换票落盘。
@@ -743,6 +815,16 @@ class _BridgeSectionState extends State<BridgeSection> {
     rows.add(_p2pConnectRow(pal));
     // 危险动作永远排最后，且点之前必须确认（见 [_confirmRekey]）。
     rows.add(_rekeyRow(pal, last: true));
+    // 字段草稿的落盘点：与其它配置页同一套页脚（失败行 + 保存按钮）。
+
+    rows.add(SettingsSaveFooter(
+      pal: pal,
+      dirty: _dirtyKeys.isNotEmpty,
+      saving: _saving,
+      failed: _saveFailed,
+      statusText: _saveOk ? '已保存' : null,
+      onSave: _saveAll,
+    ));
     return rows;
   }
 
@@ -756,18 +838,15 @@ class _BridgeSectionState extends State<BridgeSection> {
       // 手机宽度下「标题 + 右侧输入框」会把输入框挤到几十像素，
       // 所以换成 stacked：输入框独占下一行整宽。
       stacked: true,
-      // Focus 接「失焦」这一半的提交时机；回车走 onSubmitted。
-      control: Focus(
-        onFocusChange: (bool focused) {
-          if (!focused) unawaited(_commit(f.key, _ctl[f.key]!.text));
-        },
-        child: SettingsTextField(
-          pal: pal,
-          controller: _ctl[f.key]!,
-          hint: f.hint,
-          obscure: obscure,
-          onSubmitted: (String v) => unawaited(_commit(f.key, v)),
-        ),
+      // 编辑只落在本地草稿（输入框 + [_isDirty]），点页脚「保存」才落盘：
+      // 这里**不再**挂失焦/回车即写——那会让页脚的保存按钮形同虚设，
+      // 也会让用户没法一次改一组字段（半套状态）。
+      control: SettingsTextField(
+        pal: pal,
+        controller: _ctl[f.key]!,
+        hint: f.hint,
+        obscure: obscure,
+        onSubmitted: (_) => unawaited(_saveAll()),
       ),
     );
   }
@@ -798,15 +877,19 @@ class _BridgeSectionState extends State<BridgeSection> {
       _toast(P2pConnector.messageFor(invalid));
       return;
     }
-    for (final String k in <String>[
-      'p2p_rendezvous_url',
-      'p2p_stun',
-      'p2p_local_peer_id',
-      'p2p_peer_id',
-      'p2p_psk',
-    ]) {
-      unawaited(_commit(k, _ctl[k]!.text));
-    }
+    // 连接读的就是输入框里的草稿；但要让**存储层**与草稿一致（否则下次进页面
+    // 又回到旧值），所以先把 P2P 字段草稿落盘（失败不挡连接，配置本身已校验过）。
+    final Map<String, Object?> p2pPatch = <String, Object?>{
+      for (final String k in <String>[
+        'p2p_rendezvous_url',
+        'p2p_stun',
+        'p2p_local_peer_id',
+        'p2p_peer_id',
+        'p2p_psk',
+      ])
+        k: _ctl[k]!.text.trim(),
+    };
+    unawaited(_data.savePatch('bridge', p2pPatch));
     setState(() => _p2pConnecting = true);
     P2pConnection? conn;
     try {

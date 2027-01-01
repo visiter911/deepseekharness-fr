@@ -244,7 +244,7 @@ void main() {
     expect(apiKey.controller.text, 'sk-secret-123');
   });
 
-  testWidgets('base_url 失焦即写回，且 patch 带新值与 expectedRevision', (
+  testWidgets('编辑只留在本地草稿：失焦不发 RPC，点「保存」才落盘（带 expectedRevision）', (
     WidgetTester tester,
   ) async {
     final _FakeClient fake = await _pump(
@@ -262,8 +262,14 @@ void main() {
     await tester.pump();
     expect(fake.countOf('settings/update'), 0);
 
-    // 把焦点移到第二个输入框（model）：第一个框失焦，这次编辑必须落盘。
+    // 失焦（把焦点移到第二个输入框）也不写：草稿只在本地。
     await tester.tap(find.byType(TextField).at(1));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(fake.countOf('settings/update'), 0, reason: '失焦不再落盘');
+
+    // 点页脚「保存」才落盘。
+    await tester.tap(find.byKey(const ValueKey<String>('image-save-button')));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 16));
 
@@ -274,9 +280,12 @@ void main() {
     expect(args['ns'], 'image');
     expect((args['patch'] as Map)['base_url'], 'http://10.0.0.9:18950/v1');
     expect(args['expectedRevision'], 3);
+    expect(_texts(tester).contains('已保存'), isTrue, reason: '保存成功给已保存反馈');
   });
 
-  testWidgets('回车也写回；值没变时不重复写', (WidgetTester tester) async {
+  testWidgets('回车不写回；未修改时点保存不发 RPC；保存后不再重复写', (
+    WidgetTester tester,
+  ) async {
     final _FakeClient fake = await _pump(
       tester,
       responses: <String, Map<String, dynamic>>{
@@ -284,24 +293,49 @@ void main() {
       },
     );
 
+    // 未修改：点保存无 RPC（只给已保存反馈）。
+    await tester.tap(find.byKey(const ValueKey<String>('image-save-button')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(fake.countOf('settings/update'), 0);
+
     await tester.enterText(find.byType(TextField).at(1), 'gpt-image-3');
     await tester.pump();
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 16));
+    expect(fake.countOf('settings/update'), 0, reason: '回车只收输入，不落盘');
 
+    await tester.tap(find.byKey(const ValueKey<String>('image-save-button')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
     expect(fake.countOf('settings/update'), 1);
     final (String, Map<String, dynamic>) save =
         fake.calls.firstWhere((c) => c.$1 == 'settings/update');
     expect((save.$2['patch'] as Map)['model'], 'gpt-image-3');
 
-    // 再点回去、不改内容、再失焦：值没变，不该再写一次 CAS。
-    await tester.tap(find.byType(TextField).at(1));
-    await tester.pump();
-    await tester.tap(find.byType(TextField).first);
+    // 再点一次保存：值没变，不该再写一次 CAS。
+    await tester.tap(find.byKey(const ValueKey<String>('image-save-button')));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 16));
     expect(fake.countOf('settings/update'), 1);
+  });
+
+  testWidgets('保存失败：SnackBar 展示内核错误，输入保留', (WidgetTester tester) async {
+    final _FakeClient fake = await _pump(
+      tester,
+      responses: <String, Map<String, dynamic>>{
+        'settings/update': <String, dynamic>{'throw': 'gateway/internal: disk full'},
+      },
+    );
+    await tester.enterText(find.byType(TextField).at(1), 'gpt-image-x');
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey<String>('image-save-button')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(fake.countOf('settings/update'), 1);
+    expect(_texts(tester).contains('保存失败'), isTrue);
+    expect(_fieldValue(tester, 1), 'gpt-image-x', reason: '失败时保留用户的输入');
   });
 
   testWidgets('base_url 为空：状态行显示「未配置」', (WidgetTester tester) async {
@@ -387,7 +421,7 @@ void main() {
       expect(find.byKey(const ValueKey<String>('image-model-img-b')), findsOneWidget);
     });
 
-    testWidgets('selecting a model fills the field, saves it, and says so', (
+    testWidgets('selecting a model fills the field as a draft; 保存 writes it', (
       WidgetTester tester,
     ) async {
       final _FakeClient fake = await _pump(tester, baseUrl: 'https://gw.example.com/v1', responses: <String, Map<String, dynamic>>{
@@ -407,10 +441,15 @@ void main() {
       await _tapModelRow(tester, 'img-a');
 
       expect(_fieldValue(tester, 1), 'img-a');
+      expect(fake.countOf('settings/update'), 0, reason: '选模型只填草稿，点保存才落盘');
+      expect(_texts(tester).contains('img-a'), isTrue);
+
+      await tester.tap(find.byKey(const ValueKey<String>('image-save-button')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 16));
       final (String, Map<String, dynamic>) save =
           fake.calls.firstWhere((c) => c.$1 == 'settings/update');
       expect((save.$2['patch'] as Map)['model'], 'img-a');
-      expect(_texts(tester).contains('img-a'), isTrue);
     });
 
     testWidgets('single model: still asks for a tap and says only one was listed', (

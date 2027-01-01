@@ -143,7 +143,7 @@ void main() {
   });
 
   group('能力上限未配置时思考 chip 仍可见（问题 B）', () {
-    testWidgets('reasoningChoices 只有一项时 chip 照样渲染，菜单给全四档',
+    testWidgets('reasoningChoices 只有一项时 chip 照样渲染，菜单给全七档',
         (WidgetTester tester) async {
       tester.view.physicalSize = const Size(360, 400);
       tester.view.devicePixelRatio = 1.0;
@@ -165,10 +165,12 @@ void main() {
 
       // 不真开菜单（MenuAnchor 面板的 SingleChildScrollView 在测试宿主里会与
       // Scrollbar 抢 PrimaryScrollController，属测试环境限制，不是产品缺陷）；
-      // 直接读锚点挂在身上的 items：四档全部可选，超上限的值由内核裁。
+      // 直接读锚点挂在身上的 items：**七档**全部可选（1.9.44 从四档扩展），
+      // 超上限的值由内核裁。
       final List<DshMenuEntry> entries = _reasoningEntries(tester);
-      expect(entries.length, 4, reason: '菜单应列出 无/低/中/高 四档');
-      for (final String label in <String>['无', '低', '中', '高']) {
+      expect(entries.length, kAllReasoningLevels.length,
+          reason: '菜单应列出全部七档 无/最低/低/中/高/很高/最高');
+      for (final String label in <String>['无', '最低', '低', '中', '高', '很高', '最高']) {
         expect(entries.map((DshMenuEntry e) => e.label).toList(), contains(label),
             reason: '菜单缺少档位「$label」');
       }
@@ -258,12 +260,15 @@ void main() {
     }
   });
 
-  group('四档文案与内核一致', () {
-    test('reasoningLabelOf 覆盖四档', () {
+  group('七档文案与内核一致', () {
+    test('reasoningLabelOf 覆盖七档', () {
       expect(reasoningLabelOf('none'), '无');
+      expect(reasoningLabelOf('minimal'), '最低');
       expect(reasoningLabelOf('low'), '低');
       expect(reasoningLabelOf('medium'), '中');
       expect(reasoningLabelOf('high'), '高');
+      expect(reasoningLabelOf('xhigh'), '很高');
+      expect(reasoningLabelOf('max'), '最高');
     });
   });
 }

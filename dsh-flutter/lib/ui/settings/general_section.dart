@@ -66,6 +66,15 @@ class _GeneralSectionState extends State<GeneralSection> {
   /// 绝不用任何写死的兜底值（以前写死 `1.9.2` 正是界面与包版本脱节的根源）。
   String? _appVersion;
 
+  /// 本地草稿：`ns.key` -> 选中值。本页自己的选择器（权限/语言/外观/步骤展示/
+  /// 繁忙发送行为/性能与用量）改动只进这里，点页脚「保存」才一次写回；
+  /// 嵌入的 FontSettingsGroup / DeveloperToolsRow / SessionLogSection 各自
+  /// 持有自己的写入逻辑（不在本页草稿范围内）。
+  final Map<String, Object?> _draft = <String, Object?>{};
+
+  /// 保存中（按钮显示「保存中…」并禁用）。
+  bool _saving = false;
+
   /// 挂载时读一次真实版本号。读失败（非 Android 宿主、插件缺平台实现）时
   /// 保持 null —— 对应「整行不画」，见 [_appVersion]。
   Future<void> _loadVersion() async {
@@ -101,6 +110,7 @@ class _GeneralSectionState extends State<GeneralSection> {
 
   @override
   void dispose() {
+    _maxSteps?.dispose();
     _data.removeListener(_onData);
     _data.dispose();
     super.dispose();
@@ -114,12 +124,84 @@ class _GeneralSectionState extends State<GeneralSection> {
     if (theme.isNotEmpty) dshThemeMode.value = themeModeOf(theme);
   }
 
-  Future<void> _save(String ns, String key, Object? value) async {
-    final err = await _data.save(ns, key, value);
-    if (!mounted || err == null) return;
+  /// 草稿优先的标量取值：`ns.key` 在 _draft 里就用草稿（尚未保存的本地编辑），
+  /// 否则用 settings/describe 的生效值。
+  Object? _draftValue(String ns, String key) {
+    final String id = '$ns.$key';
+    if (_draft.containsKey(id)) return _draft[id];
+    return _data.valueOf(ns, key);
+  }
+
+  String _draftString(String ns, String key, String fallback) {
+    final Object? v = _draftValue(ns, key);
+    return v is String ? v : fallback;
+  }
+
+  void _stage(String ns, String key, Object? value) {
+    setState(() => _draft['$ns.$key'] = value);
+  }
+
+  void _snack(String message) {
+    if (!mounted) return;
     ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(content: Text('保存失败：$err', maxLines: 3)),
+      SnackBar(content: Text(message, maxLines: 3)),
     );
+  }
+
+  /// 页脚「保存」：把草稿里与已保存值不同的项按 namespace 合成 settings/update
+  /// patch 一次写回（同一 expectedRevision；每个 namespace 一条 RPC）。
+  /// 未修改时点保存不发任何 RPC。
+  Future<void> _saveAll() async {
+    if (_saving) return;
+    final Map<String, Map<String, Object?>> patches = <String, Map<String, Object?>>{};
+    void stage(String ns, String key, Object? value) {
+      if (_data.valueOf(ns, key) == value) return;
+      (patches[ns] ??= <String, Object?>{})[key] = value;
+    }
+
+    for (final MapEntry<String, Object?> e in _draft.entries) {
+      final int sep = e.key.indexOf('.');
+      if (sep <= 0) continue;
+      stage(e.key.substring(0, sep), e.key.substring(sep + 1), e.value);
+    }
+    // 单轮步数上限：只认 1–1024 的整数（与内核 MaxStepsFromText 同口径），
+    // 不合法就地报错、不写；合法则并进 general patch。
+    final TextEditingController? stepsCtl = _maxSteps;
+    int? steps;
+    if (stepsCtl != null) {
+      steps = parseMaxSteps(stepsCtl.text);
+      if (steps == null) {
+        setState(() => _maxStepsError = '请输入 1–1024 的整数（默认 32）');
+        return;
+      }
+      if (_maxStepsError != null) setState(() => _maxStepsError = null);
+      stage('general', 'max_steps', steps.toString());
+    }
+    if (patches.isEmpty) {
+      _snack('已保存');
+      return;
+    }
+    setState(() => _saving = true);
+    String? err;
+    try {
+      for (final MapEntry<String, Map<String, Object?>> e in patches.entries) {
+        err = await _data.savePatch(e.key, e.value);
+        if (err != null) break;
+        // 已落盘的 namespace 清掉对应草稿；失败/未写的保留。
+        _draft.removeWhere((String id, Object? _) => id.startsWith('${e.key}.'));
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+    if (!mounted) return;
+    if (err != null) {
+      _snack('保存失败：$err');
+      return;
+    }
+    if (stepsCtl != null && steps != null && stepsCtl.text != steps.toString()) {
+      stepsCtl.text = steps.toString();
+    }
+    _snack('已保存');
   }
 
   @override
@@ -146,7 +228,47 @@ class _GeneralSectionState extends State<GeneralSection> {
     // `settings.general.group` 的 order 画「组标题 + 卡片」，空组整组不画。
     return ListView(
       padding: const EdgeInsets.symmetric(vertical: 8),
-      children: _groups(pal),
+      children: <Widget>[..._groups(pal), _footer(pal)],
+    );
+  }
+
+  /// 页脚：与 shell_section.dart 的 _footer 同一外形（右对齐「保存」按钮，
+  /// 保存中显示「保存中…」并禁用）。点了才把本页草稿一次写回。
+  Widget _footer(DshPalette pal) {
+    final bool blocked = _saving;
+    return Padding(
+      padding: const EdgeInsets.only(top: 16, bottom: 8),
+      child: Row(
+        children: <Widget>[
+          const Spacer(),
+          Opacity(
+            opacity: blocked ? 0.4 : 1,
+            child: GestureDetector(
+              key: const ValueKey<String>('general-save-button'),
+              onTap: blocked ? null : () => unawaited(_saveAll()),
+              behavior: HitTestBehavior.opaque,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
+                decoration: BoxDecoration(
+                  color: pal.labelPrimary,
+                  borderRadius: BorderRadius.circular(DshRadius.md),
+                  border: Border.all(color: Colors.transparent, width: 1),
+                ),
+                child: Text(
+                  _saving ? '保存中…' : '保存',
+                  style: TextStyle(
+                    fontSize: 13,
+                    height: 1.5,
+                    // --dsw-alias-bg-layer-3（亮色白 / 暗色 rgb(53,54,56)）：
+                    // 与 shell_section.dart 的保存按钮文字色同值。
+                    color: pal.dark ? const Color(0xFF353638) : const Color(0xFFFFFFFF),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
@@ -204,14 +326,14 @@ class _GeneralSectionState extends State<GeneralSection> {
         description: '选择新会话的默认权限模式',
         control: SettingsSelector<String>(
           pal: pal,
-          value: _data.stringOf('permission', 'mode', 'workspace-write'),
-          label: _permLabel(_data.stringOf('permission', 'mode', 'workspace-write')),
+          value: _draftString('permission', 'mode', 'workspace-write'),
+          label: _permLabel(_draftString('permission', 'mode', 'workspace-write')),
           options: const [
             ('read-only', '只读'),
             ('workspace-write', '工作区可写'),
             ('danger-full-access', '完全访问'),
           ],
-          onChanged: (v) => _save('permission', 'mode', v),
+          onChanged: (v) => _stage('permission', 'mode', v),
         ),
       ));
     }
@@ -239,8 +361,8 @@ class _GeneralSectionState extends State<GeneralSection> {
         title: '语言',
         control: SettingsSelector<String>(
           pal: pal,
-          value: _data.stringOf('language', 'locale', 'zh'),
-          label: _localeLabel(_data.stringOf('language', 'locale', 'zh')),
+          value: _draftString('language', 'locale', 'zh'),
+          label: _localeLabel(_draftString('language', 'locale', 'zh')),
           options: const [
             ('zh', '简体中文'),
             ('en', 'English'),
@@ -251,7 +373,7 @@ class _GeneralSectionState extends State<GeneralSection> {
             ('ru', 'Русский'),
             ('pt', 'Português'),
           ],
-          onChanged: (v) => _save('language', 'locale', v),
+          onChanged: (v) => _stage('language', 'locale', v),
         ),
       ));
     }
@@ -267,50 +389,23 @@ class _GeneralSectionState extends State<GeneralSection> {
   String _maxStepsText() => _data.stringOf('general', 'max_steps', '32');
 
   /// 校验口径与内核 core/engine.cc 的 MaxStepsFromText 一致：
-  /// 只认纯十进制、1..1024；其余返回 null（不写回）。
-  Future<void> _commitMaxSteps(String raw) async {
-    final int? v = parseMaxSteps(raw);
-    if (v == null) {
-      setState(() => _maxStepsError = '请输入 1–1024 的整数（默认 32）');
-      return;
-    }
-    if (raw.trim() != _maxStepsText()) {
-      final String? err = await _data.save('general', 'max_steps', v.toString());
-      if (!mounted) return;
-      if (err != null) {
-        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-          SnackBar(content: Text('保存失败：$err', maxLines: 3)),
-        );
-        return;
-      }
-    }
-    setState(() {
-      _maxStepsError = null;
-      _maxSteps = null; // 写成功后按服务端值重画
-    });
-  }
-
+  /// 只认纯十进制、1..1024；其余返回 null（不写回）。保存时（_saveAll）才校验并写。
   Widget _maxStepsField(DshPalette pal) {
     final String text = _maxStepsText();
-    final TextEditingController ctl = _maxSteps ?? TextEditingController(text: text);
-    _maxSteps = ctl;
-    if (ctl.text != text && _maxStepsError == null) ctl.text = text;
+    // 只按服务端值初始化一次：之后用户的输入只留在 controller 里（草稿），
+    // 不再每次 build 用服务端值把它顶掉；失焦/回车也不写，等页脚「保存」。
+    final TextEditingController ctl = _maxSteps ??= TextEditingController(text: text);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.end,
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
         SizedBox(
           width: 96,
-          child: Focus(
-            onFocusChange: (bool has) {
-              if (!has) unawaited(_commitMaxSteps(ctl.text));
-            },
-            child: SettingsTextField(
-              pal: pal,
-              controller: ctl,
-              hint: '32',
-              onSubmitted: (String v) => unawaited(_commitMaxSteps(v)),
-            ),
+          child: SettingsTextField(
+            pal: pal,
+            controller: ctl,
+            hint: '32',
+            enabled: !_saving,
           ),
         ),
         if (_maxStepsError != null) ...<Widget>[
@@ -340,8 +435,8 @@ class _GeneralSectionState extends State<GeneralSection> {
       stacked: true,
       control: AppearanceCubes(
         pal: pal,
-        value: _data.stringOf('general', 'theme', 'system'),
-        onChanged: (v) => _save('general', 'theme', v),
+        value: _draftString('general', 'theme', 'system'),
+        onChanged: (v) => _stage('general', 'theme', v),
       ),
     ));
 
@@ -372,12 +467,12 @@ class _GeneralSectionState extends State<GeneralSection> {
         description: '选择希望看到多少工具调用细节',
         control: SettingsSelector<String>(
           pal: pal,
-          value: _data.stringOf('ui-chat', 'transcript_view', 'compact'),
-          label: _data.stringOf('ui-chat', 'transcript_view', 'compact') == 'compact'
+          value: _draftString('ui-chat', 'transcript_view', 'compact'),
+          label: _draftString('ui-chat', 'transcript_view', 'compact') == 'compact'
               ? '紧凑'
               : '详细',
           options: const [('compact', '紧凑'), ('detailed', '详细')],
-          onChanged: (v) => _save('ui-chat', 'transcript_view', v),
+          onChanged: (v) => _stage('ui-chat', 'transcript_view', v),
         ),
       ));
     }
@@ -424,13 +519,13 @@ class _GeneralSectionState extends State<GeneralSection> {
         description: '智能体运行时 Enter 键和发送按钮的行为',
         control: SettingsSelector<String>(
           pal: pal,
-          value: _data.stringOf('ui-conversation', 'composer_enter', 'queue'),
-          label: _data.stringOf('ui-conversation', 'composer_enter', 'queue') ==
+          value: _draftString('ui-conversation', 'composer_enter', 'queue'),
+          label: _draftString('ui-conversation', 'composer_enter', 'queue') ==
                   'queue'
               ? '排队发送'
               : '插话发送',
           options: const [('queue', '排队发送'), ('steer', '插话发送')],
-          onChanged: (v) => _save('ui-conversation', 'composer_enter', v),
+          onChanged: (v) => _stage('ui-conversation', 'composer_enter', v),
         ),
       ));
     }
@@ -452,13 +547,13 @@ class _GeneralSectionState extends State<GeneralSection> {
         description: '选择性能与用量信息展示的详细程度',
         control: SettingsSelector<String>(
           pal: pal,
-          value: _data.stringOf('ui-chat', 'performance_usage', 'detailed'),
-          label: _data.stringOf('ui-chat', 'performance_usage', 'detailed') ==
+          value: _draftString('ui-chat', 'performance_usage', 'detailed'),
+          label: _draftString('ui-chat', 'performance_usage', 'detailed') ==
                   'compact'
               ? '简洁'
               : '详细',
           options: const [('compact', '简洁'), ('detailed', '详细')],
-          onChanged: (v) => _save('ui-chat', 'performance_usage', v),
+          onChanged: (v) => _stage('ui-chat', 'performance_usage', v),
         ),
       ));
     }

@@ -40,6 +40,13 @@ import 'plugin_inventory_presets_view.dart';
 ///    内核这句 diagnostic 是英文机器串（inventory.cc:110-117），按原版「wire 数据
 ///    保持原文」的口径直接展示，位置在原版 metadataError 提示条处。
 ///  * 一个都没注册   -> 'failed'（原版 failedTag「启动失败」+ 红标签 + 红描边卡）。
+///
+/// **没有「保存」按钮**（用户反馈「配置页缺保存按钮」时特意确认过）：本页只读
+/// 内核清单（`plugin-inventory/list`），唯一的交互是搜索框、组/卡展开与预设
+/// 切换器；后者按原版 TSX:497-500 只改本页查看视角（`_chosenPreset`，内存态），
+/// 不写任何存储，内核也没有对应的写端点。真正的插件启停写入在插件页的
+/// `plugin-manager/setEnabled`（plugins_page.dart:192）。所以这里挂保存按钮
+/// 只会是一个点了什么也不落的假控件。
 class PluginInventorySection extends StatefulWidget {
   const PluginInventorySection({
     super.key,

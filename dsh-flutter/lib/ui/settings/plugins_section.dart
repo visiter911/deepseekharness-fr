@@ -11,6 +11,11 @@ import '../../dsh/theme.dart';
 ///
 /// 这里照做：进入即渲染一张跳转卡，点它 pop 到插件页（由 SettingsPage
 /// 传进来的回调负责），不伪造一个假的插件列表。
+///
+/// **没有「保存」按钮**（用户反馈「配置页缺保存按钮」时特意确认过）：本页
+/// 没有任何可编辑字段、没有任何写入，只有一个跳转入口；插件开关的真实写入
+/// 在插件页的 `plugin-manager/setEnabled`（每点一次即落盘的那一页）。
+/// 在这里挂一个永远置灰（或点了什么也不做）的保存按钮只会是假控件。
 class PluginsSection extends StatelessWidget {
   const PluginsSection({
     super.key,

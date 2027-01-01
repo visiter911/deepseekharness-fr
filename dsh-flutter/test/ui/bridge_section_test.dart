@@ -1,6 +1,7 @@
 import 'package:dsh_flutter/dsh/client.dart';
 import 'package:dsh_flutter/dsh/theme.dart';
 import 'package:dsh_flutter/ui/settings/bridge_section.dart';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -25,12 +26,18 @@ class _FakeClient extends DshClient {
   final List<(String, Map<String, dynamic>)> calls =
       <(String, Map<String, dynamic>)>[];
 
+  /// 这些端点的调用一律抛错（模拟内核拒绝，如 settings/conflict）。
+  final Set<String> throwOn = <String>{};
+
   @override
   Future<Map<String, dynamic>> rpc(
     String endpoint,
     Map<String, dynamic> args,
   ) async {
     calls.add((endpoint, args));
+    if (throwOn.contains(endpoint)) {
+      throw StateError('$endpoint: settings/conflict');
+    }
     final Map<String, dynamic>? v = responses[endpoint];
     if (v == null) throw StateError('mock 里没有安排 $endpoint');
     return v;
@@ -141,7 +148,34 @@ Map<String, dynamic> _status({
       'lastError': lastError,
     };
 
-/// 把异步回调（rpc -> setState -> SnackBar）推到稳定：
+/// 页脚「保存」按钮（settings_save_footer.dart 的固定 key）。
+Finder _saveButton() =>
+    find.byKey(const ValueKey<String>('settings-save-button'));
+
+/// 保存按钮上的文字（「保存」/「保存中…」）。
+String _saveText(WidgetTester tester) =>
+    tester
+            .widget<Text>(
+                find.descendant(
+                    of: _saveButton(), matching: find.byType(Text)))
+            .data ??
+        '';
+
+/// 把页脚「保存」滚进视口再点：页面是长 ListView（约 2400+ px），
+/// 直接 tap 会落在视口外、被 `warnIfMissed` 吞掉。
+Future<void> _tapSave(WidgetTester tester) async {
+  // 按钮挂在长列表最末（屏幕外），拖动/ensureVisible 都推不动它：
+  // 直接拿到本页的 ScrollPosition 跳到最底，再点。
+  final ScrollableState scrollable =
+      tester.state<ScrollableState>(find.byType(Scrollable).first);
+  scrollable.position.jumpTo(scrollable.position.maxScrollExtent);
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 16));
+  await tester.tap(_saveButton(), warnIfMissed: true);
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 16));
+}
+
 /// 假 rpc 是同步完成，但 SnackBar 有入场动画，多推几次即可。
 Future<void> _settle(WidgetTester tester) async {
   for (var i = 0; i < 6; i++) {
@@ -358,7 +392,7 @@ void main() {
     expect(find.text('开始自检'), findsOneWidget);
   });
 
-  testWidgets('输入只在提交时写回一次（不逐字发 settings/update）', (
+  testWidgets('编辑只留在草稿：逐字输入与回车都不落盘，点「保存」才写', (
     WidgetTester tester,
   ) async {
     final fake = await _pump(tester, responses: <String, Map<String, dynamic>>{
@@ -371,10 +405,12 @@ void main() {
     await tester.pump();
     expect(fake.countOf('settings/update'), 0);
 
-    // 回车/失焦才写回。
-    await tester.testTextInput.receiveAction(TextInputAction.done);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 16));
+    // 回车=「保存」的快捷，但这条回归的主题是：保存按钮存在且能点。
+    // 先断言页脚按钮在、且此刻是「可点」（有草稿）。
+    expect(_saveButton(), findsOneWidget, reason: '缺少页脚「保存」按钮');
+    expect(_saveText(tester), '保存');
+
+    await _tapSave(tester);
 
     expect(fake.countOf('settings/update'), 1);
     final (String endpoint, Map<String, dynamic> args) =
@@ -385,7 +421,7 @@ void main() {
     expect(args['expectedRevision'], 7);
   });
 
-  testWidgets('失焦也会写回（不丢编辑），且重复提交不重复写', (
+  testWidgets('失焦不再写回（草稿不丢），点保存才落盘且只写一次', (
     WidgetTester tester,
   ) async {
     final fake = await _pump(tester, responses: <String, Map<String, dynamic>>{
@@ -396,20 +432,22 @@ void main() {
     await tester.enterText(find.byType(TextField).first, '10.0.0.2');
     await tester.pump();
 
-    // 把焦点移到第二个输入框（ticket/端口之类的另一行）：
-    // 第一个框失焦，这次编辑必须落盘。
+    // 把焦点移到第二个输入框：失焦**不再**落盘，草稿要留在框里。
     await tester.tap(find.byType(TextField).at(1));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 16));
 
+    expect(fake.countOf('settings/update'), 0,
+        reason: '失焦即写会让页脚的保存按钮形同虚设');
+    expect(_fieldValue(tester, 0), '10.0.0.2', reason: '草稿被吞掉了');
+
+    // 点保存：一次写，且写完后按钮回到置灰（没有草稿了）。
+    await _tapSave(tester);
     expect(fake.countOf('settings/update'), 1);
+    expect(_saveText(tester), '保存');
 
-    // 再点回去、不改内容、再失焦：值没变，不该再写一次 CAS。
-    await tester.tap(find.byType(TextField).first);
-    await tester.pump();
-    await tester.tap(find.byType(TextField).at(1));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 16));
+    // 没有新草稿时再点保存：不该再写一次 CAS。
+    await _tapSave(tester);
     expect(fake.countOf('settings/update'), 1);
   });
 
@@ -723,5 +761,106 @@ void main() {
 
     expect(fake.countOf('bridge/pair'), 0);
     expect(_texts(tester).contains('6 位配对码'), isTrue);
+  });
+
+  // ------------------------------------------------------ 页脚「保存」（回归）
+  //
+  // 用户反馈「配置页没有保存按钮」：本页每个字段都必须先成为本地草稿，
+  // 点页脚「保存」才落盘；没有草稿时按钮置灰，保存完给「已保存」。
+
+  testWidgets('页脚「保存」默认置灰：没有草稿时不发任何写出', (
+    WidgetTester tester,
+  ) async {
+    final _FakeClient fake = await _pump(
+      tester,
+      responses: <String, Map<String, dynamic>>{
+        'bridge/status': _status(connected: false, paired: false),
+        'settings/update': _updated(),
+      },
+    );
+    await tester.ensureVisible(_saveButton());
+    await tester.pumpAndSettle();
+
+    expect(_saveButton(), findsOneWidget);
+    expect(_saveText(tester), '保存');
+    await tester.tap(_saveButton());
+    await tester.pump();
+    expect(fake.countOf('settings/update'), 0,
+        reason: '没有草稿时点保存必须什么都不写');
+  });
+
+  testWidgets('多字段草稿：一次保存只发一条 settings/update，patch 带全部键', (
+    WidgetTester tester,
+  ) async {
+    final _FakeClient fake = await _pump(
+      tester,
+      responses: <String, Map<String, dynamic>>{
+        'bridge/status': _status(connected: false, paired: false),
+        'settings/update': _updated(),
+      },
+    );
+
+    // 改 host（第 0 格）与 device_id（第 2 格）两个字段。
+    await tester.enterText(find.byType(TextField).at(0), '10.0.0.9');
+    await tester.enterText(find.byType(TextField).at(2), 'phone-b2');
+    await tester.pump();
+    expect(fake.countOf('settings/update'), 0);
+
+    await _tapSave(tester);
+
+    expect(fake.countOf('settings/update'), 1,
+        reason: '一次保存应把全部草稿写进同一条 patch');
+    final (String _, Map<String, dynamic> args) =
+        fake.calls.firstWhere((c) => c.$1 == 'settings/update');
+    final Map<String, dynamic> patch = args['patch'] as Map<String, dynamic>;
+    expect(patch['host'], '10.0.0.9');
+    expect(patch['device_id'], 'phone-b2');
+    expect(args['expectedRevision'], 7);
+  });
+
+  testWidgets('保存成功：页脚出现「已保存」，草稿清空后按钮回到置灰', (
+    WidgetTester tester,
+  ) async {
+    final _FakeClient fake = await _pump(
+      tester,
+      responses: <String, Map<String, dynamic>>{
+        'bridge/status': _status(connected: false, paired: false),
+        'settings/update': _updated(),
+      },
+    );
+
+    await tester.enterText(find.byType(TextField).first, '10.0.0.2');
+    await tester.pump();
+    await _tapSave(tester);
+    await _settle(tester);
+
+    expect(fake.countOf('settings/update'), 1);
+    expect(_texts(tester).contains('已保存'), isTrue,
+        reason: '保存成功后要有「已保存」类反馈');
+  });
+
+  testWidgets('保存失败：页脚红字 + 「保存失败：<内核错误>」，按钮仍可再点', (
+    WidgetTester tester,
+  ) async {
+    final _FakeClient fake = await _pump(
+      tester,
+      responses: <String, Map<String, dynamic>>{
+        'bridge/status': _status(connected: false, paired: false),
+        // 内核拒绝：update 抛 settings/conflict（CAS 冲突是最真实的一种）。
+        'settings/update': <String, dynamic>{'code': 'settings/conflict'},
+      },
+    );
+    // 让假 rpc 真的抛：_FakeClient 只按 responses 回值，这里改成把返回当错误。
+    fake.throwOn.add('settings/update');
+
+    await tester.enterText(find.byType(TextField).first, '10.0.0.2');
+    await tester.pump();
+    await _tapSave(tester);
+    await _settle(tester);
+
+    expect(_texts(tester).contains('保存失败'), isTrue,
+        reason: '失败必须把内核错误摊给用户');
+    // 失败后草稿还在、按钮还能再点（不是死掉的按钮）。
+    expect(_fieldValue(tester, 0), '10.0.0.2');
   });
 }

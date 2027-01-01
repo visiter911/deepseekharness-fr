@@ -708,6 +708,7 @@ class ModelOption {
     this.maxOutput = 0,
     this.inputTypes = const ['text'],
     this.reasoning = 'none',
+    this.reasoningLevels = const <String>[],
     this.badge,
   });
 
@@ -724,8 +725,16 @@ class ModelOption {
   final int maxOutput;
   final List<String> inputTypes;
 
-  /// **能力上限**（none/low/medium/high），不是当前选择。
+  /// **能力上限**（旧字段，单个字符串），不是当前选择。
+  ///
+  /// 1.9.44 起模型可以**手动勾选多个**档位，那份集合在新字段 [reasoningLevels]；
+  /// 本字段保留作兼容与「上限」语义（用户没配新字段时仍按它裁剪）。
   final String reasoning;
+
+  /// 该模型允许选择的推理等级集合（升序，元素取自 [kAllReasoningLevels]）。
+  ///
+  /// 空 = 老内核/老数据，调用方回落到 [reasoning] 上限推导。
+  final List<String> reasoningLevels;
 
   /// provider 自带的标签（原版 `ModelCatalogModel.badge`，
   /// `dsh-api-session-controller/src/types.ts:116-117`）。
@@ -752,6 +761,7 @@ class ModelOption {
           ? types.whereType<String>().toList(growable: false)
           : const ['text'],
       reasoning: (json['reasoning'] as String?) ?? 'none',
+      reasoningLevels: reasoningLevelsFromJson(json['reasoning_levels']),
       badge: ModelBadge.fromJson(json['badge']),
     );
   }
@@ -763,32 +773,57 @@ class ModelOption {
   String toString() => 'ModelOption($provider/$id)';
 }
 
-/// 思考等级的显示文案（内核用 none/low/medium/high 四个值）。
+/// 全部推理等级，**升序**（强弱由弱到强）。
+///
+/// 1.9.44 起档位从四档（none/low/medium/high）扩到七档；顺序是唯一权威定义，
+/// 裁剪、排序、取最高档都从这里派生，避免各处再写死一份列表。
+const List<String> kAllReasoningLevels = <String>[
+  'none',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+];
+
+/// 思考等级的显示文案。
 String reasoningLabelOf(String effort) {
   switch (effort) {
+    case 'minimal':
+      return '最低';
     case 'low':
       return '低';
     case 'medium':
       return '中';
     case 'high':
       return '高';
+    case 'xhigh':
+      return '很高';
+    case 'max':
+      return '最高';
     default:
       return '无';
   }
 }
 
-/// 等级强弱（用于「只显示当前模型支持的档位」的裁剪）。
+/// 等级强弱（升序下标）。未知值按 0（无）。
 int reasoningRankOf(String effort) {
-  switch (effort) {
-    case 'low':
-      return 1;
-    case 'medium':
-      return 2;
-    case 'high':
-      return 3;
-    default:
-      return 0;
-  }
+  final int i = kAllReasoningLevels.indexOf(effort);
+  return i < 0 ? 0 : i;
+}
+
+/// 解析 `reasoning_levels`：只保留合法档位，按 [kAllReasoningLevels] 升序归一。
+List<String> reasoningLevelsFromJson(Object? raw) {
+  if (raw is! List) return const <String>[];
+  final Set<String> got = <String>{
+    for (final Object? v in raw)
+      if (v is String && kAllReasoningLevels.contains(v)) v,
+  };
+  return <String>[
+    for (final String lv in kAllReasoningLevels)
+      if (got.contains(lv)) lv,
+  ];
 }
 
 /// 安全取 int。

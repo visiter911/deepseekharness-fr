@@ -101,12 +101,15 @@ const List<_ImageField> _fields = <_ImageField>[
 class _ImageSectionState extends State<ImageSection> {
   late final SettingsData _data = SettingsData(widget.client);
 
-  /// key -> 输入框控制器；失焦/回车才写回，避免每敲一个字刷一次 CAS 写。
+  /// key -> 输入框控制器；输入只留在草稿里，点页脚「保存」才一次写回。
   final Map<String, TextEditingController> _ctl =
       <String, TextEditingController>{};
 
   /// 服务端值只补一次（describe 回来后），之后用户输入优先。
   bool _syncedFromServer = false;
+
+  /// 保存中（按钮显示「保存中…」并禁用）。
+  bool _saving = false;
 
   @override
   void initState() {
@@ -155,15 +158,41 @@ class _ImageSectionState extends State<ImageSection> {
     return f.fallbackDescription;
   }
 
-  /// 失焦/回车写回一个字段。值没变就不写——CAS 写会把 revision 推高。
-  Future<void> _commit(String key, String raw) async {
-    final value = raw.trim();
-    if (value == _data.stringOf('image', key)) return;
-    final err = await _data.save('image', key, value);
-    if (!mounted || err == null) return;
+  void _snack(String message) {
+    if (!mounted) return;
     ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(content: Text('保存失败：$err', maxLines: 3)),
+      SnackBar(content: Text(message, maxLines: 3)),
     );
+  }
+
+  /// 页脚「保存」：把六个字段里与已保存值不同的项合成一条 settings/update patch
+  /// 一次写回（同一 expectedRevision，内核一次 Commit）。没有改动就不发 RPC。
+  Future<void> _save() async {
+    if (_saving) return;
+    final Map<String, Object?> patch = <String, Object?>{};
+    for (final _ImageField f in _fields) {
+      final String value = _ctl[f.key]!.text.trim();
+      if (value != _data.stringOf('image', f.key)) patch[f.key] = value;
+    }
+    if (patch.isEmpty) {
+      _snack('已保存');
+      return;
+    }
+    setState(() => _saving = true);
+    final String? err = await _data.savePatch('image', patch);
+    if (!mounted) return;
+    setState(() => _saving = false);
+    if (err != null) {
+      _snack('保存失败：$err');
+      return;
+    }
+    // 写回的是 trim 后的值：把输入框归一成已保存值（避免「看起来还是脏的」）。
+    for (final MapEntry<String, Object?> e in patch.entries) {
+      final TextEditingController c = _ctl[e.key]!;
+      final String saved = e.value as String;
+      if (c.text != saved) c.text = saved;
+    }
+    _snack('已保存');
   }
 
   /// 是否正在向上游拉模型列表（按钮转圈 + 防连点）。
@@ -210,10 +239,11 @@ class _ImageSectionState extends State<ImageSection> {
     }
     final String? picked = await _showModelSheet(ids);
     if (picked == null || !mounted) return;
-    // 只挑到一个也照常弹层、照常写回并说明，不做「自动选」的静默路径。
+    // 只挑到一个也照常弹层并说明，不做「自动选」的静默路径。选中只填入草稿，
+    // 真正落盘等页脚「保存」。
     _ctl['model']!.text = picked;
-    await _commit('model', picked);
     if (!mounted) return;
+    setState(() {});
     messenger?.showSnackBar(SnackBar(
       content: Text(
         ids.length == 1
@@ -335,27 +365,19 @@ class _ImageSectionState extends State<ImageSection> {
         // 手机宽度下「标题 + 右侧输入框」会把输入框挤到几十像素，
         // 所以与桥接行一样换成 stacked：输入框独占下一行整宽。
         stacked: true,
-        // Focus 只是用来接「失焦」这一半的提交时机：输入框自己只报
-        // onSubmitted（回车/完成键）。不包一层的话，把光标点到别处
-        // 这次编辑就丢了。包住后 hasFocus 变 false 就写回；
-        // 与回车重复时 _commit 里「值没变就不写」会挡掉。
+        // 输入只改本地草稿：不再失焦/回车即存，统一由页脚「保存」落盘。
         control: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            Focus(
-              onFocusChange: (focused) {
-                if (!focused) unawaited(_commit(f.key, _ctl[f.key]!.text));
-              },
-              child: SettingsTextField(
-                pal: pal,
-                controller: _ctl[f.key]!,
-                hint: f.hint,
-                obscure: f.obscure,
-                onSubmitted: (v) => unawaited(_commit(f.key, v)),
-              ),
+            SettingsTextField(
+              pal: pal,
+              controller: _ctl[f.key]!,
+              hint: f.hint,
+              obscure: f.obscure,
+              enabled: !_saving,
             ),
             // 「模型」那一行多一个「获取可用模型」按钮：用上面两个输入框的
-            // **当前值**（不等失焦保存）问上游要候选 id，点选后写回模型字段。
+            // **当前值**问上游要候选 id，点选后填进模型字段草稿（保存由页脚按钮做）。
             if (f.key == 'model') ...[
               const SizedBox(height: 8),
               _fetchModelsButton(pal),
@@ -365,7 +387,48 @@ class _ImageSectionState extends State<ImageSection> {
       ));
     }
     rows.add(_statusRow(pal));
+    rows.add(_footer(pal));
     return rows;
+  }
+
+  /// 页脚：与 shell_section.dart 的 _footer 同一外形（右对齐「保存」按钮，
+  /// 保存中显示「保存中…」并禁用）。
+  Widget _footer(DshPalette pal) {
+    final bool blocked = _saving;
+    return Padding(
+      padding: const EdgeInsets.only(top: 16, bottom: 8),
+      child: Row(
+        children: <Widget>[
+          const Spacer(),
+          Opacity(
+            opacity: blocked ? 0.4 : 1,
+            child: GestureDetector(
+              key: const ValueKey<String>('image-save-button'),
+              onTap: blocked ? null : () => unawaited(_save()),
+              behavior: HitTestBehavior.opaque,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
+                decoration: BoxDecoration(
+                  color: pal.labelPrimary,
+                  borderRadius: BorderRadius.circular(DshRadius.md),
+                  border: Border.all(color: Colors.transparent, width: 1),
+                ),
+                child: Text(
+                  _saving ? '保存中…' : '保存',
+                  style: TextStyle(
+                    fontSize: 13,
+                    height: 1.5,
+                    // --dsw-alias-bg-layer-3（亮色白 / 暗色 rgb(53,54,56)）：
+                    // 与 shell_section.dart 的保存按钮文字色同值。
+                    color: pal.dark ? const Color(0xFF353638) : const Color(0xFFFFFFFF),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   /// 「获取可用模型」按钮：与普通模型页同类的动作，样式沿用设置页的次要按钮。
@@ -423,7 +486,7 @@ class _ImageSectionState extends State<ImageSection> {
         ),
         const SizedBox(height: 4),
         Text(
-          '内核 generate_image 工具的端点与落盘参数；改一次立即生效，不用重启内核。',
+          '内核 generate_image 工具的端点与落盘参数；改完点「保存」生效，不用重启内核。',
           style: TextStyle(
             fontSize: 14,
             height: 22 / 14,

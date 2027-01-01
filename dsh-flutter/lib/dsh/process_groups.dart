@@ -808,10 +808,17 @@ String _groupKeyById(String id) {
 ///
 /// 本轮没有过程行时（纯回复轮次）没有锚点，也就不画整轮控件。
 Map<String, String> computeTurnProcessAnchors(List<ChatRow> rows) {
-  // 行序即时间序：首个过程成员就是该轮最早的证据。
-  final out = <String, String>{};
-  for (final row in rows) {
-    if (!isProcessMember(row.kind)) continue;
+  // 行序即时间序：取该轮**第一条行**（不论 kind）作为锚点。
+  //
+  // 早先只认 `isProcessMember`：于是
+  //   * 本轮没有过程成员（纯正文轮次）→ 没有锚点 → 「已完成，用时 N」根本不出来；
+  //   * 本轮最后一段过程行在**正文之后**（正文 → 工具 → 正文 → 工具）时，
+  //     锚点落在那个较晚的工具成员上，「已完成」就会排在最后那段正文之后
+  //     （用户实测「有时候已完成在正文之后」）。
+  // 原版 `turn-process` 锚在 `controlAnchorSeq + (processControl=-0.1)`，
+  // 即该轮**第一个证据之前**，与内容类型无关 —— 所以这里改按轮内首行取锚点。
+  final Map<String, String> out = <String, String>{};
+  for (final ChatRow row in rows) {
     out.putIfAbsent(row.turnId, () => row.id);
   }
   return out;

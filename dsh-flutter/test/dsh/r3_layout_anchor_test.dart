@@ -71,8 +71,8 @@ void main() {
     });
   });
 
-  group('整轮控件锚点：整轮只有一个，且在首个过程证据上', () {
-    test('锚点取本轮**首个**过程成员的行 id', () {
+  group('整轮控件锚点：整轮只有一个，且在该轮**第一行**上（不论 kind）', () {
+    test('锚点取本轮第一行的 id（不是首个过程成员）', () {
       final rows = <ChatRow>[
         _user('1', 't1'),
         _reply('2', 't1'),
@@ -81,11 +81,10 @@ void main() {
         _tool('c2', 't1'),
       ];
       final anchors = computeTurnProcessAnchors(rows);
-      expect(anchors, <String, String>{'t1': 'tool:c1'},
-          reason: '整轮控件必须锚在第一段过程内容之前，不能跟着第二个组走');
+      expect(anchors, <String, String>{'t1': 'u:1'}, reason: '「…，正在思考下一步 / 已完成，用时 N」属于整轮：它要画在本轮第一行之前，而不是夹在「正文 → 工具 → 正文」的第一段过程内容里');
     });
 
-    test('锚点与「首个组的首成员」一致 —— 多组轮次下也不能变成第二组', () {
+    test('锚点与「首个组的首成员」不再一致：首组前还有正文时取更早的第一行', () {
       final rows = <ChatRow>[
         _user('1', 't1'),
         _reply('2', 't1'),
@@ -94,7 +93,10 @@ void main() {
         _tool('c2', 't1'),
       ];
       final anchors = computeTurnProcessAnchors(rows);
-      expect(anchors['t1'], _firstMembers(rows).first);
+      expect(anchors['t1'], 'u:1');
+      expect(_firstMembers(rows).first, 'tool:c1',
+          reason: '组切分口径没变：组首成员仍是第一件工具，变的只是整轮控件的锚点');
+      expect(anchors['t1'], isNot(_firstMembers(rows).first));
     });
 
     test('多轮：每轮各自一个锚点，互不干扰', () {
@@ -105,12 +107,13 @@ void main() {
         _tool('c2', 't2'),
       ];
       expect(computeTurnProcessAnchors(rows),
-          <String, String>{'t1': 'tool:c1', 't2': 'tool:c2'});
+          <String, String>{'t1': 'u:1', 't2': 'u:2'});
     });
 
-    test('纯回复轮没有过程成员：没有锚点（不画整轮控件）', () {
+    test('纯回复轮（没有过程成员）也有锚点：照样画「已完成，用时 N」', () {
       final rows = <ChatRow>[_user('1', 't1'), _reply('2', 't1')];
-      expect(computeTurnProcessAnchors(rows), isEmpty);
+      expect(computeTurnProcessAnchors(rows), <String, String>{'t1': 'u:1'},
+          reason: '轮末状态行每轮都有；只有过程组才要求「有过程成员」');
       expect(_firstMembers(rows), isEmpty);
     });
   });

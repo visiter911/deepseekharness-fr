@@ -2749,12 +2749,14 @@ bool FindProviderEntry(const settings::SettingsStore* store, const std::string& 
 }
 
 /// 在 models.providers[*].models[*] 里找某个模型 id，返回它的能力上限
-/// （reasoning 字段：none/low/medium/high）。找不到返回 "none"。
+/// （reasoning 字段）与可选集合（reasoning_levels 字段）。找不到返回 "none" / 空。
 ///
 /// 只按 id 找、不按 provider 找：客户端 selectModel 只带 model 一个字符串，
 /// 同一个 id 出现在两个 provider 时取第一条——与目录去重口径一致。
 std::string ReasoningCapForModel(const settings::SettingsStore* store,
-                                 const std::string& model) {
+                                 const std::string& model,
+                                 std::vector<std::string>* levels_out = nullptr) {
+  if (levels_out != nullptr) levels_out->clear();
   if (store == nullptr || model.empty()) return "none";
   const settings::NamespaceView* models = store->Find("models");
   if (models == nullptr) return "none";
@@ -2766,6 +2768,29 @@ std::string ReasoningCapForModel(const settings::SettingsStore* store,
     if (list == nullptr || !list->is_array()) continue;
     for (const Json& m : list->array()) {
       if (m.get_string("id") != model) continue;
+      // reasoning_levels：**"none" 是合法档位，必须保留**。
+      //
+      // UI 的 chips 是「七档全有（含『无』）」，用户点亮「无」+「高」时这件事本身
+      // 就是有意义的（`["none","high"]` = 这个模型只提供「不思考」和「高」两档）。
+      // 早先把 none 滤掉，后果是「点了『无』不生效」—— 存进去被丢，chips 里也看不到。
+      // 非法项仍然静默丢弃（设置可能被手改坏）。
+      // 输出按强弱升序（none 最前），让客户端拿到的就是一个可直接渲染的有序集合。
+      if (levels_out != nullptr) {
+        const Json* lv = m.find("reasoning_levels");
+        if (lv != nullptr && lv->is_array()) {
+          std::vector<std::string> collected;
+          for (const Json& item : lv->array()) {
+            const std::string name = item.get_string("");
+            if (IsReasoningLevel(name)) collected.push_back(name);
+          }
+          std::stable_sort(collected.begin(), collected.end(),
+                           [](const std::string& a, const std::string& b) {
+                             return ReasoningRank(a) < ReasoningRank(b);
+                           });
+          collected.erase(std::unique(collected.begin(), collected.end()), collected.end());
+          *levels_out = std::move(collected);
+        }
+      }
       const std::string cap = m.get_string("reasoning");
       return ReasoningRank(cap) > 0 ? cap : "none";
     }
@@ -2847,8 +2872,15 @@ LlmRuntime Engine::CurrentLlm() const {
   // （ui-chat.reasoning_effort）取小，得到这一轮真正生效的档位。
   // 为什么在函数尾部统一算而不是中途算：上面有三处提前 return，
   // 漏掉任何一处都会让「设置里没配 llm」的用户永远拿不到思考等级。
-  auto finalize = [this](LlmRuntime& rt) -> LlmRuntime {
-    rt.reasoning_cap = ReasoningCapForModel(settings_.get(), rt.model);
+  // 本次生效的 provider id：由下面 models 段按同一优先级算出来，finalize 里写进 rt。
+  // 空串表示「设置层没把 provider 解析出来」，由调用方回落 config_.llm_provider。
+  std::string resolved_provider;
+
+  auto finalize = [this, &resolved_provider](LlmRuntime& rt) -> LlmRuntime {
+    // provider 归属：与 base_url/api_key 用的是同一个 want，所以这里直接带上
+    // （早期漏了这一步，导致下游全部退回编译期默认 config_.llm_provider）。
+    rt.provider = resolved_provider;
+    rt.reasoning_cap = ReasoningCapForModel(settings_.get(), rt.model, &rt.reasoning_levels);
     std::string want = "none";
     if (settings_ != nullptr) {
       const settings::NamespaceView* chat = settings_->Find("ui-chat");
@@ -2857,24 +2889,19 @@ LlmRuntime Engine::CurrentLlm() const {
         want = node->get_string("reasoning_effort");
       }
     }
-    const int chosen = ReasoningRank(want);
-    const int cap = ReasoningRank(rt.reasoning_cap);
-    // 选择超过模型上限时裁到上限（宁可按模型支持的最高档发，也不发一个
-    // 服务端必然拒绝的参数）。
+    // 生效档位的收口全在 ResolveReasoningEffort（纯函数、有单测）：
+    //   * 模型配了 reasoning_levels（可选集合）-> 按集合裁剪（多选语义）；
+    //   * 没配 -> 旧语义「选择与能力上限取小」。
     //
     // **cap == none 表示「能力上限没配置」，不是「模型不支持思考」。** 设置页
     // 的 models[*].reasoning 是必填字段、默认值就是 none，所以「用户没填上限」
     // 与「上限就是无」在数据上无法区分。早先把两者混为一谈，后果是：
     // 通过「拉取模型」加进来的模型（reasoning 一律默认 none）无论用户在输入卡
     // 里点哪一档，这里都裁成 none —— 表现为「点了思考强度完全没反应」，
-    // 而且请求里也不发 reasoning_effort。UI 侧一直按「未配置＝四档都可选」
-    // 展示（composer_controls 的 capUnset 分支），内核这边必须同口径。
-    // 真要压低某一档，用户在设置里显式填 low/medium/high 即可，那时才裁。
-    if (cap == 0) {
-      rt.reasoning_effort = ReasoningName(chosen);
-    } else {
-      rt.reasoning_effort = ReasoningName(chosen < cap ? chosen : cap);
-    }
+    // 而且请求里也不发 reasoning_effort。UI 侧一直按「未配置＝全档可选」
+    // 展示（composer_controls 的 capUnset 分支），内核这边必须同口径（见
+    // ResolveReasoningEffort 里 cap_rank==0 不裁剪那条）。
+    rt.reasoning_effort = ResolveReasoningEffort(want, rt.reasoning_levels, rt.reasoning_cap);
     return rt;
   };
 
@@ -2909,6 +2936,7 @@ LlmRuntime Engine::CurrentLlm() const {
       // 运行期显式选过 provider 时优先它（输入卡选了别家的模型）。
       std::string want = explicit_provider;
       if (want.empty()) want = mv->get_string("default_provider");
+      // 都空 = 设置层没指定：这里留空，finalize 不覆盖，调用方回落 config_.llm_provider。
       const Json* providers = mv->find("providers");
       if (!want.empty() && providers != nullptr && providers->is_array()) {
         for (const Json& item : providers->array()) {
@@ -2938,6 +2966,12 @@ LlmRuntime Engine::CurrentLlm() const {
             }
           }
           provider_active = true;
+          // 命中的就是这个 id —— 记下来给 finalize 用（不在这里直接写 rt，
+          // 因为下面 llm 段还有三处提前 return，统一在 finalize 收口）。
+          // 判定本身走共享纯函数（tests/llm_settings_priority.h 有单测覆盖）。
+          resolved_provider =
+              dsh::tools::ResolveActiveProvider(explicit_provider, want,
+                                                config_.llm_provider, true);
           // 关闭思考的写法：provider 显式给过就用它（带 deepseek 这类兼容网关）。
           {
             const std::string fmt = item.get_string("thinking_format");
@@ -6343,7 +6377,10 @@ bool Engine::AutoCompactAtStepBoundary(SessionRuntime* session) {
   dsh::TokenMeasurement measurement;
   if (!dsh::MeasureSurface(events, surface, has_tools ? &tools : nullptr, &measurement).ok()) return false;
 
-  const std::string target_key = config_.llm_provider + "/" + llm.model;
+  // 压缩目标键的 provider 段同样取**本次生效**的 provider（上面 llm 是 CurrentLlm()）：
+  // 用编译期默认会让「按 provider/model 配的压缩预算」永远匹配不到用户实际选的那家。
+  const std::string target_key =
+      (llm.provider.empty() ? config_.llm_provider : llm.provider) + "/" + llm.model;
   dsh::PressureDecision decision;
   if (!dsh::DecidePressure(policy, context_window, reserved_completion, target_key,
                            measurement, &decision).ok()) {
@@ -6491,7 +6528,10 @@ Status Engine::BuildCompactionDeps(SessionRuntime* session, const dsh::CompactSp
     return Status();
   };
   // 提供方 id 也是 summarize 的记账字段（compaction/summary.provider），先取出来。
-  const std::string llm_provider = e->config().llm_provider;
+  // 取**本次生效**的 provider：这条记账会进压缩摘要的投影，用编译期默认会让
+  // 「摘要走的是哪家」与「对话走的是哪家」对不上。空则回落编译期默认。
+  const std::string llm_provider =
+      llm.provider.empty() ? e->config().llm_provider : llm.provider;
   // 摘要调用：复用对话的路由与工具声明（原版 summarizer.ts:120-181）。
   // 关键点：消息 = 上次请求的真前缀 + 末尾一条指令（指令让这次调用命中 KV cache）；
   // 只收 text 块；出现工具调用或空文本即失败（原版 :169/:214-221）。
@@ -6773,7 +6813,9 @@ Status Engine::SessionCompact(const Json& args, Json* value, void* user) {
   if (context_window <= 0) context_window = 128000;
   dsh::CompactSpec spec;
   {
-    const std::string target_key = e->config().llm_provider + "/" + llm.model;
+    // 同上：目标键要用本次生效的 provider，不是编译期默认。
+    const std::string target_key =
+        (llm.provider.empty() ? e->config().llm_provider : llm.provider) + "/" + llm.model;
     const Status resolved =
         dsh::ResolveCompactSpec(policy, context_window, reserved_completion, target_key, &spec);
     if (!resolved.ok()) return resolved;
@@ -7284,7 +7326,12 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
       const std::string wire_json = (wire != nullptr && wire->is_array()) ? wire->dump()
                                                                          : std::string("[]");
       std::string provider_id = request.get_string("provider");
-      if (provider_id.empty()) provider_id = config_.llm_provider;
+      if (provider_id.empty()) {
+        // 只有 request 里没带 provider 时才回落；回落也优先用生效 provider，
+        // 编译期默认是最后一档（与 CurrentLlm 的优先级一致）。
+        const LlmRuntime active = CurrentLlm();
+        provider_id = active.provider.empty() ? config_.llm_provider : active.provider;
+      }
       std::string handle;
       std::string mutated_json;
       Status opened;
@@ -7488,7 +7535,9 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
         Json context_data(JsonObject{});
         // provider 取本次生效的路由键（LlmRuntime 没有 provider 字段，
         // 与 request/context 的原版语义对齐：它记的是「这次请求走的 provider」）。
-        context_data["provider"] = Json(config_.llm_provider);
+        // 本次生效的 provider（不是编译期默认）：llm 是上面 call_model 里算好的
+        // LlmRuntime，request/context 与 request/header 同源，应当记同一个 provider。
+        context_data["provider"] = Json(llm.provider);
         context_data["model"] = Json(lreq.model);
         context_data["contextWindow"] = Json(context_window);
         SessionEvent context_event;
@@ -9977,7 +10026,13 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
   Status turn_status;
   // 外层是 detached 线程：异常一旦漏出去就是整个 App 消失，所以全兜住。
   try {
-    turn_status = loop.RunTurn(text, llm.model, config_.llm_provider);
+    // provider 必须是**本次生效**的那个（llm.provider），不能用编译期默认：
+    // 用量统计（agent_loop 的 source["provider"]）就是从这里取的，用 config_
+    // 会让「用户选的 deepseek/其它家」永远记成 deepseek-official。
+    // 设置层没解析出 provider 时才回落 config_（保持老配置的原有归属）。
+    const std::string turn_provider =
+        llm.provider.empty() ? config_.llm_provider : llm.provider;
+    turn_status = loop.RunTurn(text, llm.model, turn_provider);
   } catch (...) {
     turn_status = Status::Error(ErrorCode::kGatewayInternal,
                                 "模型调用抛出异常，本轮已终止");

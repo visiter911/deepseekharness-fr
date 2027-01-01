@@ -7,6 +7,7 @@ import '../../dsh/developer_tools.dart';
 import '../../dsh/theme.dart';
 import '../preset_guide_dialog.dart';
 import 'settings_data.dart';
+import 'settings_save_footer.dart';
 
 /// 「Agent 预设」section（原版 `agent-presets`，注册 order 20）。
 ///
@@ -43,7 +44,22 @@ class PresetsSection extends StatefulWidget {
 
 class _PresetsSectionState extends State<PresetsSection> {
   late final SettingsData _data = SettingsData(widget.client);
+
+  /// 已落盘的默认预设（服务端值）。
   String get _default => _data.stringOf('agent-preset', 'default', 'standard');
+
+  /// 本地草稿：用户点了某张卡，但还没点页脚「保存」。
+  ///
+  /// 选中不再立即落盘——否则页脚的保存按钮没有意义，而且用户点错一次就
+  /// 已经改掉了所有新任务的默认预设。草稿态只在内存里，切走即丢。
+  String? _draft;
+
+  /// 当前选中（草稿优先）。
+  String get _selected => _draft ?? _default;
+
+  bool _saving = false;
+  bool _saveFailed = false;
+  bool _saveOk = false;
 
   @override
   void initState() {
@@ -127,20 +143,59 @@ class _PresetsSectionState extends State<PresetsSection> {
         _groupHead(pal, '自定义'),
         const SizedBox(height: 10),
         _creatorButton(pal),
+        // 草稿的落盘点：与其它配置页同一套页脚（失败行 + 保存按钮）。
+        SettingsSaveFooter(
+          pal: pal,
+          dirty: _draft != null,
+          saving: _saving,
+          failed: _saveFailed,
+          failureText: '本部署没有接受这档预设，已保留供你修改。',
+          statusText: _saveOk ? '已保存' : null,
+          onSave: _saveDefault,
+        ),
       ],
     );
   }
 
-  /// 切换默认预设：写 `agent-preset.default`，新会话即用新预设。
-  Future<void> _selectPreset(String id) async {
+  /// 选中一张卡：**只改本地草稿**，点页脚「保存」才落盘。
+  void _selectPreset(String id) {
+    if (id == _selected && _draft == null) return;
+    setState(() {
+      _draft = id == _default ? null : id;
+      _saveFailed = false;
+      _saveOk = false;
+    });
+  }
+
+  /// 页脚「保存」：把草稿写进 `agent-preset.default`，新会话即用新预设。
+  Future<void> _saveDefault() async {
+    final String? id = _draft;
+    if (id == null || _saving) return;
+    setState(() {
+      _saving = true;
+      _saveFailed = false;
+      _saveOk = false;
+    });
     final err = await _data.save('agent-preset', 'default', id);
     if (!mounted) return;
-    final messenger = ScaffoldMessenger.maybeOf(context);
     if (err != null) {
-      messenger?.showSnackBar(SnackBar(content: Text('切换失败：$err', maxLines: 3)));
+      setState(() {
+        _saving = false;
+        _saveFailed = true;
+      });
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(content: Text('切换失败：$err', maxLines: 3)),
+      );
       return;
     }
-    messenger?.showSnackBar(SnackBar(content: Text('新任务将使用「$id」')));
+    setState(() {
+      _saving = false;
+      _saveOk = true;
+      _draft = null;
+    });
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(content: Text('新任务将使用「$id」')),
+    );
   }
 
   Widget _header(DshPalette pal) {
@@ -183,11 +238,10 @@ class _PresetsSectionState extends State<PresetsSection> {
 
   Widget _card(DshPalette pal, (String, String, String, String) p) {
     final id = p.$1;
-    final active = id == _default;
+    final active = id == _selected;
     return GestureDetector(
-      onTap: () {
-        unawaited(_selectPreset(id));
-      },
+      // 点卡只改草稿；落盘在页脚「保存」。
+      onTap: () => _selectPreset(id),
       behavior: HitTestBehavior.opaque,
       child: Container(
         decoration: BoxDecoration(

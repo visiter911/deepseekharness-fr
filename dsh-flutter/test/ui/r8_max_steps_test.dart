@@ -113,7 +113,9 @@ void main() {
     expect(field.controller.text, '32');
   });
 
-  testWidgets('改成 8 回车 -> 写回 general.max_steps=8', (WidgetTester tester) async {
+  testWidgets('改成 8 回车不写；点「保存」才写回 general.max_steps=8', (
+    WidgetTester tester,
+  ) async {
     final _FakeClient fake = await _pump(tester, '32');
     final Finder field = find.byWidgetPredicate(
       (Widget w) => w is TextField && w.controller?.text == '32',
@@ -122,22 +124,50 @@ void main() {
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 16));
+    expect(fake.countOf('settings/update'), 0, reason: '回车/失焦不再即存，先留草稿');
+
+    await tester.ensureVisible(
+      find.byKey(const ValueKey<String>('general-save-button')),
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey<String>('general-save-button')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
     expect(fake.countOf('settings/update'), 1);
     final (String, Map<String, dynamic>) save =
         fake.calls.firstWhere((c) => c.$1 == 'settings/update');
     expect(save.$2['ns'], 'general');
     expect((save.$2['patch'] as Map)['max_steps'], '8');
     expect(save.$2['expectedRevision'], 3);
+    expect(_texts(tester).contains('已保存'), isTrue);
   });
 
-  testWidgets('非法值：就地报错，一次写都不发', (WidgetTester tester) async {
+  testWidgets('非法值：点保存就地报错，一次写都不发；未修改时保存也不发 RPC', (
+    WidgetTester tester,
+  ) async {
     final _FakeClient fake = await _pump(tester, '32');
+    final Finder saveBtn =
+        find.byKey(const ValueKey<String>('general-save-button'));
+    await tester.ensureVisible(saveBtn);
+    await tester.pump();
+    // 未修改：点保存无 RPC。
+    await tester.tap(saveBtn);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
+    expect(fake.countOf('settings/update'), 0);
+
     final Finder field = find.byWidgetPredicate(
       (Widget w) => w is TextField && w.controller?.text == '32',
     );
     await tester.enterText(field, '0');
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pump();
+    expect(fake.countOf('settings/update'), 0);
+    await tester.ensureVisible(saveBtn);
+    await tester.pump();
+    await tester.tap(saveBtn);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 16));
     expect(fake.countOf('settings/update'), 0);
     expect(_texts(tester).contains('请输入 1–1024 的整数（默认 32）'), isTrue);
   });

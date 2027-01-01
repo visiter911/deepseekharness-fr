@@ -8,6 +8,11 @@ add_executable(dsh_tests
   # img-http：ImageGenTool::Run 的**真实 HTTP 往返**（进程内 loopback 服务，
   # 用 dsh::net::Listen("127.0.0.1", 0, ...) 起，不外连、不起外部进程）。
   image_gen_http_tests.cc
+  # 推理等级多选（reasoning_levels）+ 生效 provider 解析：被测是 core/engine.h 的
+  # ReasoningRank/ResolveReasoningEffort、llm/openai.h 的 IsValidReasoningEffort、
+  # tests/llm_settings_priority.h 的 ResolveActiveProvider。全是纯函数/内联头，
+  # 不需要链接 core engine（core engine 在 MSVC 下编不出来）。
+  reasoning_levels_tests.cc
   tool_result_prune_seq_zero_test.cc
   prune_rebuild_history_tests.cc
   tool_result_prune_measurement_tests.cc
