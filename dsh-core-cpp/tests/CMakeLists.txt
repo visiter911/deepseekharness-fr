@@ -5,6 +5,9 @@ add_executable(dsh_tests
   # dsh::tools::PrepareImageGenRequest（纯函数：校验 + 请求构造）。链接沿用下面的
   # dsh_tools（ImageGenTool 就在那个库里）。
   image_gen_tests.cc
+  # img-http：ImageGenTool::Run 的**真实 HTTP 往返**（进程内 loopback 服务，
+  # 用 dsh::net::Listen("127.0.0.1", 0, ...) 起，不外连、不起外部进程）。
+  image_gen_http_tests.cc
   tool_result_prune_seq_zero_test.cc
   prune_rebuild_history_tests.cc
   tool_result_prune_measurement_tests.cc

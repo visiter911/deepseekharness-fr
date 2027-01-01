@@ -169,6 +169,7 @@ class StepProcessRow extends StatefulWidget {
     super.key,
     required this.activity,
     this.preparing = false,
+    this.running = false,
     this.open,
     this.onTap,
     this.detail = '',
@@ -176,7 +177,17 @@ class StepProcessRow extends StatefulWidget {
   });
 
   final StepActivity activity;
+
+  /// 「还没到 tool/call」的文案标记（如「正在分析请求」）。
+  /// **只影响文案**，与是否正在执行无关。
   final bool preparing;
+
+  /// 这一步**确实在执行**（工具在跑、内容还在增长）。
+  ///
+  /// 为什么与 [preparing] 分开：`preparing` 只是「还没到 tool/call」的文案阶段，
+  /// 工具真正执行时它是 false；而「展开的 body 会不会持续增长」取决于后者。
+  /// 尺寸动画只该在**执行期间**关掉，否则缓动目标每帧都变、永远追不上、底部被裁。
+  final bool running;
 
   /// 受控展开态；`null` 表示由本组件自己管（推荐，原版就是这个所有权）。
   /// 传了它就必须同时传 [onTap]，否则点了不会变。
@@ -281,12 +292,23 @@ class _StepProcessRowState extends State<StepProcessRow> {
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
         row,
-        AnimatedSize(
-          duration: reduce ? Duration.zero : const Duration(milliseconds: 160),
-          curve: Curves.easeInOut,
-          alignment: Alignment.topCenter,
-          child: open ? body : const SizedBox(width: double.infinity),
-        ),
+        // 与思考块同因：**运行中不包 `AnimatedSize`**。
+        //
+        // 这一步的 body 在运行中会持续增长（工具输出/结果陆续追加），160ms 缓动
+        // 的目标每帧都变 → 永远追不上，底部内容被裁掉。
+        //
+        // 不能用 `duration: Duration.zero`：`RenderAnimatedSize` 会在 performLayout
+        // 里重启动画并 markNeedsLayout，触发「re-dirty itself while laid out」断言。
+        // 所以执行期**直接渲染内容**，跑完（`!widget.running`）再恢复动画。
+        if (reduce || widget.running)
+          open ? body : const SizedBox(width: double.infinity)
+        else
+          AnimatedSize(
+            duration: const Duration(milliseconds: 160),
+            curve: Curves.easeInOut,
+            alignment: Alignment.topCenter,
+            child: open ? body : const SizedBox(width: double.infinity),
+          ),
       ],
     );
   }

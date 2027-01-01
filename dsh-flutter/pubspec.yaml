@@ -64,7 +64,8 @@ publish_to: 'none'
 # 1.9.40+61：HarmonyOS 4.2 TLS 修复（APK 自带 OpenSSL3 + CA bundle 保留 padding + R8 keep + 运行时兼容层）；实验性 P2P 直连入口（电脑端插件不在本仓）
 # 1.9.41+62：审计轮修复（客户端状态机 / 流式闪烁 / 过程组状态 / 权限 chip / 队列刷新）+ 内核 L1–L11 本地审查修复与 DefaultFullBuild 的 MSVC 跳过策略
 # 1.9.42+63：流式输出同帧贴底（修画面跳动）；generate_image 支持 GIF 与图生图（images → /images/edits）；队列刷新回归（updateQueue 成功后立即刷新）
-version: 1.9.42+63
+# 1.9.43+64：流式思考块/过程行不再用 AnimatedSize 追高（修展开思考块时内容被裁）；generate_image 补 loopback HTTP 端到端测试
+version: 1.9.43+64
 
 environment:
   sdk: ^3.14.0

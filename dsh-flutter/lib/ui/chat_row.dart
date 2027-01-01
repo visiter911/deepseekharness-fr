@@ -1998,38 +1998,70 @@ class _ReasoningTileState extends State<_ReasoningTile> {
                   shimmer: widget.row.running,
                 ),
         ),
-        AnimatedSize(
-          duration: reduce ? Duration.zero : const Duration(milliseconds: 200),
-          curve: Curves.easeInOut,
-          alignment: Alignment.topCenter,
-          child: _open
-              ? Padding(
-                  // 原版 thinkBody：缩进到标题文字起点，
-                  // `padding: 4px 0 4px calc(22px + content-delta)`（ReasoningRow.module.css:73-76）。
-                  padding: EdgeInsets.only(
-                    left: metrics.line(22),
-                    top: 4,
-                    bottom: 4,
-                  ),
-                  child: SizedBox(
-                    width: double.infinity,
-                    child: SelectableText(
-                      _text,
-                      // 思考正文走 compact Markdown 的次级轴：字号 secondary、
-                      // 行高 `calc(20px + secondary-delta)`（_compact_13jw0_351：
-                      // `font-size: var(--dsh-content-font-size-secondary)` /
-                      // `line-height: calc(20px + var(--dsh-content-font-delta-secondary))`）。
-                      style: DshText.reasoning.copyWith(
-                        color: pal.labelTertiary,
-                        fontSize: thinkSize,
-                        height: thinkLine / thinkSize,
-                      ),
-                    ),
-                  ),
-                )
-              : const SizedBox(width: double.infinity),
-        ),
+        _reasoningBody(reduce, pal, metrics, thinkSize, thinkLine),
       ],
+    );
+  }
+
+  /// 展开后的思考正文（原版 thinkBody 的缩进与字号口径)。
+  ///
+  /// **流式期间不包 `AnimatedSize`** —— 这是「画面跳动」的第二个来源：
+  ///
+  /// 实测（200ms 缓动、内容一次性长高 200px / 约 10 行）：`AnimatedSize` 的渲染高度
+  /// 要**约 13 帧≈210ms** 才追上内容，期间最多 200px 思考内容被裁掉看不到；逐 16ms
+  /// 增长的流式文本更糟 —— 动画目标每帧都变，永远追不上。
+  ///
+  /// 为什么不用 `duration: Duration.zero`：`RenderAnimatedSize` 在子尺寸变化时会在
+  /// `performLayout` 里 `_restartAnimation()` → `forward()` → `markNeedsLayout()`，
+  /// 触发 `A RenderObject must not re-dirty itself while still being laid out` 断言。
+  /// 所以流式期间**根本不包**那个 widget：内容长多少就显示多少。
+  /// 轮末（`row.running` 为 false）才恢复 200ms 的开合动画；reduce 无障碍开关照旧。
+  Widget _reasoningBody(
+    bool reduce,
+    DshPalette pal,
+    ChatMetrics metrics,
+    double thinkSize,
+    double thinkLine,
+  ) {
+    final Widget body = _open
+        ? Padding(
+            // 原版 thinkBody：缩进到标题文字起点，
+            // `padding: 4px 0 4px calc(22px + content-delta)`（ReasoningRow.module.css:73-76）。
+            padding: EdgeInsets.only(
+              left: metrics.line(22),
+              top: 4,
+              bottom: 4,
+            ),
+            child: SizedBox(
+              width: double.infinity,
+              child: SelectableText(
+                _text,
+                // 思考正文走 compact Markdown 的次级轴：字号 secondary、
+                // 行高 `calc(20px + secondary-delta)`（_compact_13jw0_351：
+                // `font-size: var(--dsh-content-font-size-secondary)` /
+                // `line-height: calc(20px + var(--dsh-content-font-delta-secondary))`）。
+                style: DshText.reasoning.copyWith(
+                  color: pal.labelTertiary,
+                  fontSize: thinkSize,
+                  height: thinkLine / thinkSize,
+                ),
+              ),
+            ),
+          )
+        : const SizedBox(width: double.infinity);
+    // 流式中（或用户关了动效）：直接给内容，不经过尺寸动画。
+    //
+    // **给 body 一个稳定 Key**：流式↔轮末切换时，Column 的这个孩子从
+    // `body` 变成 `AnimatedSize(child: body)`，runtimeType 变了 —— 不加 Key 时
+    // Flutter 会销毁并重建整棵子树，`SelectableText` 的选区/滚动等 State 一起丢。
+    // 加了 const ValueKey 后，同一个 Key 会把旧 Element 迁到新位置，State 保住。
+    final Key bodyKey = ValueKey<String>('reasoning-body:${widget.row.id}');
+    if (reduce || widget.row.running) return KeyedSubtree(key: bodyKey, child: body);
+    return AnimatedSize(
+      duration: const Duration(milliseconds: 200),
+      curve: Curves.easeInOut,
+      alignment: Alignment.topCenter,
+      child: KeyedSubtree(key: bodyKey, child: body),
     );
   }
 }

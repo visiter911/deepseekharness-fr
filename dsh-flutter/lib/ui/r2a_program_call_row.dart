@@ -241,12 +241,18 @@ class _ProgramCallRowState extends State<ProgramCallRow> {
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
         decorated,
-        AnimatedSize(
-          duration: reduce ? Duration.zero : const Duration(milliseconds: 160),
-          curve: Curves.easeOut,
-          alignment: Alignment.topCenter,
-          child: open && body != null ? body : const SizedBox(width: double.infinity),
-        ),
+        // 同上：running/preparing 期间 body 持续增长，缓动追不上。
+        // 不用 `Duration.zero`（RenderAnimatedSize 会在 performLayout 里重排自己
+        // 触发断言），运行期直接渲染内容，跑完再恢复 160ms 动画。
+        if (reduce || running)
+          open && body != null ? body : const SizedBox(width: double.infinity)
+        else
+          AnimatedSize(
+            duration: const Duration(milliseconds: 160),
+            curve: Curves.easeOut,
+            alignment: Alignment.topCenter,
+            child: open && body != null ? body : const SizedBox(width: double.infinity),
+          ),
       ],
     );
   }
