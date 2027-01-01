@@ -78,6 +78,13 @@
 #include "dsh/tools/pwsh_hosted.h"
 #include "dsh/tools/pwsh_result_text.h"
 #include "dsh/tools/jobs_tool.h"
+// 生效 provider 的优先规则（ResolveActiveProvider）。
+// 这行是 1.9.44 arm64 构建失败的直接修复：该函数原先只定义在 tests 头里，
+// engine.cc 调了却没 include，MSVC 不编本 TU 所以本地没暴露。
+// 生效 provider 的优先规则（ResolveActiveProvider）。
+// 这行是 1.9.44 arm64 构建失败的直接修复：该函数原先只定义在 tests 头里，
+// engine.cc 调了却没 include，MSVC 不编本 TU 所以本地没暴露。
+#include "dsh/tools/llm_provider_priority.h"
 #include "dsh/tools/shell.h"
 // web_search / web_fetch（原版 dsh-tool-web 的两个面向模型工具）。
 // 为什么是内核原生而不是插件：手机插件宿主没有 ctx.web 服务，也没有 turndown 的
@@ -2968,7 +2975,8 @@ LlmRuntime Engine::CurrentLlm() const {
           provider_active = true;
           // 命中的就是这个 id —— 记下来给 finalize 用（不在这里直接写 rt，
           // 因为下面 llm 段还有三处提前 return，统一在 finalize 收口）。
-          // 判定本身走共享纯函数（tests/llm_settings_priority.h 有单测覆盖）。
+          // 判定本身走共享纯函数（生产头 dsh/tools/llm_provider_priority.h，
+          // tests/reasoning_levels_tests.cc 有单测覆盖）。
           resolved_provider =
               dsh::tools::ResolveActiveProvider(explicit_provider, want,
                                                 config_.llm_provider, true);

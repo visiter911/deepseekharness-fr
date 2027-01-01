@@ -12,6 +12,9 @@
 
 #include <string>
 
+// 生产头：ResolveActiveProvider 的真实定义在这里（core/engine.cc 用同一份）。
+#include "dsh/tools/llm_provider_priority.h"
+
 namespace dsh {
 namespace tools {
 
@@ -54,29 +57,11 @@ inline LlmSettingsChoice ResolveLlmSettings(const LlmSettingsInput& in) {
   return out;
 }
 
-/// 本次**生效的 provider id**（用量/请求上下文/压缩目标键的归属都用它）。
-///
-/// 优先级与 base_url/api_key 完全同一条：
-///   运行期显式选择 > models.default_provider > 编译期默认 config_.llm_provider。
-///
-/// 为什么单独抽出来：调用方过去各自读 `config_.llm_provider`（编译期默认，
-/// 默认 "deepseek-official"），于是用户选了别家时用量面板仍记成 deepseek-official。
-/// CurrentLlm 与这里共用同一份判定，避免再次分叉。
-///
-/// @param selected_provider 运行期显式选的 provider（selected_provider_），可空。
-/// @param default_provider  models.default_provider，可空。
-/// @param compiled_default  config_.llm_provider（最后一档兜底）。
-/// @param provider_exists   default_provider 是否真的存在于 models.providers
-///                          （字段存在但已被删掉时不算生效，回落下一档）。
-/// @returns 生效的 provider id；全空时返回 compiled_default。
-inline std::string ResolveActiveProvider(const std::string& selected_provider,
-                                         const std::string& default_provider,
-                                         const std::string& compiled_default,
-                                         bool provider_exists) {
-  if (!selected_provider.empty()) return selected_provider;
-  if (!default_provider.empty() && provider_exists) return default_provider;
-  return compiled_default;
-}
+// ResolveActiveProvider 已迁到**生产头** include/dsh/tools/llm_provider_priority.h
+// （上面的 #include 已经把它带进来）。原因：生产代码（core/engine.cc）要调用它，
+// 而生产代码只能 include 生产头 —— 早先把这个函数放在本测试头里，导致 1.9.44
+// arm64 构建失败（engine.cc 调了一个自己从没 include 过的函数；MSVC 的 dsh_tests
+// 不编译 engine.cc，所以本地全绿完全没暴露）。
 
 }  // namespace tools
 }  // namespace dsh
