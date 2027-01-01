@@ -1049,6 +1049,12 @@ class _ChatPageState extends State<ChatPage> {
   bool _restoreToBottom = false;
   bool _restoreScheduled = false;
 
+  /// 测试入口：切视图 tab（0=对话 1=轨迹 2=统计）。
+  ///
+  /// 切视图会卸载/重建对话列表，用来验证「切回来滚动位置是否恢复」。
+  @visibleForTesting
+  void selectViewTabForTest(int i) => _selectViewTab(i);
+
   void _selectViewTab(int i) {
     if (i == _viewTab) return;
     if (_viewTab == 0) _rememberConversationScroll();
@@ -1093,11 +1099,26 @@ class _ChatPageState extends State<ChatPage> {
     );
   }
 
+  /// 测试入口：关掉 post-frame 兜底补跳。
+  ///
+  /// 用来证明「同帧贴底」是滚动物理层独立做到的，而不是靠 post-frame 事后补位：
+  /// 关掉之后贴底仍然成立，说明校正发生在布局阶段
+  /// （[ScrollPhysics.adjustPositionForNewDimensions]），而不是下一帧的 jumpTo。
+  @visibleForTesting
+  void disableFollowBottomFallbackForTest() => _followBottomFallbackDisabled = true;
+
+  /// post-frame 兜底是否被测试关掉（生产恒为 false）。
+  bool _followBottomFallbackDisabled = false;
+
   /// 跟随到底部：用户没主动上滚时自动贴底。
   ///
-  /// 用 jumpTo 而不是 animateTo：流式期间每 50 ms 就要贴一次底，
-  /// animateTo 会不断打断上一段动画，反而制造抖动和额外帧。
+  /// 用 jumpTo 而不是 animateTo：流式期间要频繁贴底，animateTo 会不断打断
+  /// 上一段动画，反而制造抖动和额外帧。
+  ///
+  /// 流式期间的**同帧**贴底已由滚动物理层负责（见 [_BottomStickyPhysics]），
+  /// 所以这里正常情况下是 no-op；保留它作为轮末 / 首帧建列表 / 切视图恢复时的兜底。
   void _followBottom() {
+    if (_followBottomFallbackDisabled) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_scroll.hasClients) return;
       final pos = _scroll.position;
@@ -1113,6 +1134,13 @@ class _ChatPageState extends State<ChatPage> {
       }
     });
   }
+
+  /// 对话列表的滚动物理层实例：内容变高时**当帧**贴底。
+  ///
+  /// 判定跟随与否由外部注入（读 `_awayFromBottom`），物理层自己不持有 UI 状态。
+  /// 原因与约束见 [_BottomStickyPhysics]。
+  ScrollPhysics _bottomStickyPhysics() =>
+      _BottomStickyPhysics(follow: () => !_awayFromBottom);
 
   @override
   void dispose() {
@@ -2850,6 +2878,8 @@ class _ChatPageState extends State<ChatPage> {
     }
     return ListView.builder(
       controller: _scroll,
+      // 内容增长时当帧贴底（详见 _BottomStickyPhysics 的说明）。
+      physics: _bottomStickyPhysics(),
       // 原版 `.scroll` 是 `16px calc(sideClearance + 16px)`，即上下 16、左右 32。
       padding: EdgeInsets.fromLTRB(
         metrics.listHorizontalPadding,
@@ -3969,4 +3999,59 @@ class _DashedRoundedBorder extends CustomPainter {
   @override
   bool shouldRepaint(_DashedRoundedBorder old) =>
       old.color != color || old.radius != radius;
+}
+
+/// 让「内容变高」与「贴底」在**同一帧**完成的滚动物理层。
+///
+/// 背景：对话列表此前用 post-frame `jumpTo(maxScrollExtent)` 补跳。那种做法的问题是
+/// 布局按旧 offset 完成、绘制也已经发生，offset 要等到**下一帧**才被纠正；流式时
+/// 每段内容增长都会产生一次位置突变 —— 用户看到的就是「画面一直在跳」
+/// （实测 40 段里有 29 次跳变）。
+///
+/// 这里改用 [ScrollPhysics.adjustPositionForNewDimensions]：它在**新尺寸算完、绘制之前**
+/// 被调用，返回的 pixels 直接决定这一帧画在哪，于是内容变高的同一帧里就已贴底。
+///
+/// 只做一件事：跟随态且高度**变大**时贴底。其余情况一律交回父类，因此：
+///   * 用户上翻（`_awayFromBottom` 真）后返回父类结果，**不被拉回**（24px/8px 滞回不变）；
+///   * 内容变矮（思考块收起等）不主动往上滚；
+///   * 短会话没有可滚范围，保持顶部对齐，不引入 `reverse: true`；
+///   * 回到底部按钮、轮次跳转、切视图恢复都走各自的显式 jumpTo/animateTo，不受影响。
+class _BottomStickyPhysics extends ScrollPhysics {
+  const _BottomStickyPhysics({required this.follow, super.parent});
+
+  /// 是否处于「跟随贴底」状态（外部注入，读 ChatPage 的 `_awayFromBottom`）。
+  final bool Function() follow;
+
+  /// **必须保留 parent 链**：父类才是平台默认 physics（Clamping / Bouncing /
+  /// RangeMaintaining 等）。丢掉它等于把平台行为顶掉，回弹、越界、范围维持全变样。
+  @override
+  _BottomStickyPhysics applyTo(ScrollPhysics? ancestor) => _BottomStickyPhysics(
+        follow: follow,
+        parent: buildParent(ancestor),
+      );
+
+  @override
+  double adjustPositionForNewDimensions({
+    required ScrollMetrics oldPosition,
+    required ScrollMetrics newPosition,
+    required bool isScrolling,
+    required double velocity,
+  }) {
+    // 默认路径：完全交给父类（含用户上翻后的行为，与改动前逐字一致）。
+    final double fallback = super.adjustPositionForNewDimensions(
+      oldPosition: oldPosition,
+      newPosition: newPosition,
+      isScrolling: isScrolling,
+      velocity: velocity,
+    );
+
+    if (!follow()) return fallback;
+    // 只在**内容变高**时贴底；变矮（思考块收起等）不主动往上滚。
+    if (newPosition.maxScrollExtent <= oldPosition.maxScrollExtent) {
+      return fallback;
+    }
+    // 短会话（没有可滚范围）保持顶部对齐外观，不动。
+    if (newPosition.maxScrollExtent <= 0) return fallback;
+    return newPosition.maxScrollExtent;
+  }
 }

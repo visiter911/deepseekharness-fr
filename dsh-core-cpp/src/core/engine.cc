@@ -9758,20 +9758,28 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
     }
 
     // generate_image：原生生图工具。schema 与桌面插件 dsh-image-gen 同名同义，
-    // 模型换到手机上不必重新学；只有 4 个参数（插件的 images/mask/background 是
-    // 走 multipart 的图生图路径，本内核暂无对应实现，故不声明，免得模型调了报错）。
-    // 手写而不是走 spec()：output_format 带 enum，flat 的 field() 工厂表达不了。
+    // 模型换到手机上不必重新学。
+    //
+    // 原生实现现在覆盖两条官方路径（见 tools/image_gen.h 的文件头）：
+    //   * 纯文字 -> POST /images/generations；
+    //   * 传 images -> POST /images/edits（JSON + data URL，不是插件的 multipart）。
+    // 所以 images / mask / frame_count / frame_duration_ms 也一并声明：不声明的话
+    // 模型根本不知道能图生图、能出 GIF。（插件装了的话声明会先被插件那条覆盖，
+    // 执行也走插件，见 AppendPluginToolDeclarations 的插件优先说明。）
+    // 手写而不是走 spec()：output_format 带 enum、images 是 array，flat 的 field()
+    // 工厂表达不了。
     {
       JsonObject output_format;
       {
         JsonArray values;
-        for (const char* value : {"png", "webp", "jpeg"}) {
+        for (const char* value : {"png", "webp", "jpeg", "gif"}) {
           values.emplace_back(Json(std::string(value)));
         }
         output_format.emplace_back("type", Json(std::string("string")));
         output_format.emplace_back("enum", Json(std::move(values)));
         output_format.emplace_back("description", Json(std::string(
-            "输出格式，默认 png。webp / jpeg 可配合压缩档，体积更小。")));
+            "输出格式，默认 png。webp / jpeg 体积更小；gif 出动图，"
+            "可再用 frame_count / frame_duration_ms 控制帧数与每帧时长。")));
       }
       JsonObject properties;
       properties.emplace_back("prompt", field("string",
@@ -9781,6 +9789,25 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
           "输出尺寸，如 1024x1024、1536x1024、1024x1536。留空使用设置里的默认尺寸。"));
       properties.emplace_back("n", field("integer", "生成张数，1–4，默认 1。张数越多耗时与费用越高。"));
       properties.emplace_back("output_format", Json(JsonObject(std::move(output_format))));
+      properties.emplace_back("frame_count", field("integer",
+          "动图帧数，2-16，默认 9。只有 output_format=gif 时可用；其它格式传了会报错。"));
+      properties.emplace_back("frame_duration_ms", field("integer",
+          "动图每帧时长（毫秒），最小 20，默认 200。只有 output_format=gif 时可用。"));
+      {
+        // images 是 array of string；field() 只做标量，这里手写。
+        JsonObject images_item;
+        images_item.emplace_back("type", Json(std::string("string")));
+        JsonObject images;
+        images.emplace_back("type", Json(std::string("array")));
+        images.emplace_back("items", Json(JsonObject(std::move(images_item))));
+        images.emplace_back("description", Json(std::string(
+            "参考图（图生图）：1-16 张本地图片的绝对路径，支持 png / jpg / jpeg / webp / gif。"
+            "传了 images 就走图生图，以这些图为参考按 prompt 改写。")));
+        properties.emplace_back("images", Json(JsonObject(std::move(images))));
+      }
+      properties.emplace_back("mask", field("string",
+          "蒙版图片的本地绝对路径（PNG 最佳），指明 images 里哪块区域允许被改动。"
+          "只能与 images 一起用；GIF 不支持蒙版。"));
       JsonArray required;
       required.emplace_back(Json(std::string("prompt")));
       JsonObject parameters;
@@ -9790,7 +9817,11 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
       JsonObject fn;
       fn.emplace_back("name", Json(std::string("generate_image")));
       fn.emplace_back("description", Json(std::string(
-          "根据文字提示词生成图片，返回落盘后的绝对路径。"
+          "生成图片，返回落盘后的绝对路径。"
+          "纯文字出图：只给 prompt，可选 size / n / output_format。"
+          "图生图：给 images（1-16 张本地图片绝对路径）即以这些图为参考按 prompt 改写，"
+          "可另给 mask 指明允许改动的区域。"
+          "动图：output_format=gif 可出 GIF 动图，用 frame_count(2-16) / frame_duration_ms(>=20) 调整帧数与每帧时长。"
           "一次调用生成 n 张（默认 1），耗时通常 20–40 秒。"
           "端点由用户在 设置 → 图像生成 里配置。"
           "拿到路径后用 ![说明](<路径>) 展示，或调用 present 提供文件卡片。")));

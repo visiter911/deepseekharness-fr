@@ -1,6 +1,10 @@
 add_executable(dsh_tests
   main.cc
   tls_runtime_compat_tests.cc
+  # 原生 generate_image 的 GIF 与图生图（img-gif / img-edits）：被测是
+  # dsh::tools::PrepareImageGenRequest（纯函数：校验 + 请求构造）。链接沿用下面的
+  # dsh_tools（ImageGenTool 就在那个库里）。
+  image_gen_tests.cc
   tool_result_prune_seq_zero_test.cc
   prune_rebuild_history_tests.cc
   tool_result_prune_measurement_tests.cc

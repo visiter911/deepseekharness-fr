@@ -479,6 +479,102 @@ std::string ExtForFormat(const std::string& format) {
   return "png";
 }
 
+// ------------------------------------- 图生图 / GIF 的校验与请求构造（纯逻辑）
+//
+// 这段只读本地文件、不发网络。`ImageGenTool::Run` 调它，测试也调它 ——
+// Run 会真的发 HTTP，端到端要么依赖外部服务要么起本地 server；而「GIF 参数是否
+// 合法」「edits 的 body 长什么样」恰恰最需要回归。抽出来就能在 dsh_tests 里直接
+// 断言，生产与测试共用同一份实现，不存在两份逻辑。
+
+/// data URL 总长上限（官方 image_url maxLength 20971520）。
+constexpr std::size_t kMaxDataUrlBytes = 20971520u;
+/// 单张源文件上限。base64 比原始字节大约 1/3，15 MiB 编码后约 20 MiB，仍在官方上限内。
+constexpr std::size_t kMaxInputFileBytes = 15u * 1024u * 1024u;
+/// images 张数（官方 1–16）。
+constexpr int kMinInputImages = 1;
+constexpr int kMaxInputImages = 16;
+/// GIF 帧参数（官方 frame_count 2–16 默认 9；frame_duration_ms >= 20 默认 200）。
+constexpr std::int64_t kMinFrameCount = 2;
+constexpr std::int64_t kMaxFrameCount = 16;
+constexpr std::int64_t kMinFrameDurationMs = 20;
+
+/// 由扩展名推断 mime；不认识的扩展名返回空串（调用方据此报错）。
+std::string MimeForPath(const std::string& path) {
+  const std::size_t dot = path.find_last_of('.');
+  if (dot == std::string::npos) return std::string();
+  const std::string ext = LowerText(std::string_view(path).substr(dot + 1));
+  if (ext == "png") return "image/png";
+  if (ext == "jpg" || ext == "jpeg") return "image/jpeg";
+  if (ext == "webp") return "image/webp";
+  if (ext == "gif") return "image/gif";
+  return std::string();
+}
+
+/// 读文件 + base64，拼成 `data:<mime>;base64,<...>`。
+/// @returns false 时 error 是给人看的一句话（调用方再拼「生图失败：」前缀）。
+bool BuildDataUrl(const std::string& path, const std::string& mime, std::string* out,
+                  std::string* error) {
+  std::error_code ec;
+  // MSVC 的 path::value_type 是 wchar_t：走 char8_t 才是明确的 UTF-8 转换，
+  // 否则中文目录会按当前 ANSI 代码页解释成乱码。
+  const fs::path file_path = fs::path(
+      std::u8string(reinterpret_cast<const char8_t*>(path.data()), path.size()));
+  if (!fs::is_regular_file(file_path, ec)) {
+    if (error != nullptr) *error = "参考图不存在或不是普通文件: " + path;
+    return false;
+  }
+  const std::uintmax_t size = fs::file_size(file_path, ec);
+  if (ec) {
+    if (error != nullptr) *error = "读不到参考图大小: " + path + " (" + ec.message() + ")";
+    return false;
+  }
+  if (size > kMaxInputFileBytes) {
+    if (error != nullptr) {
+      *error = "参考图太大: " + path + " 有 " + FormatBytes(static_cast<std::int64_t>(size)) +
+               "，上限 " + FormatBytes(static_cast<std::int64_t>(kMaxInputFileBytes)) +
+               "（官方 data URL 上限 20 MiB，base64 后还要多 1/3）";
+    }
+    return false;
+  }
+  std::ifstream in(file_path, std::ios::binary);
+  if (!in) {
+    if (error != nullptr) *error = "打不开参考图: " + path;
+    return false;
+  }
+  std::string raw;
+  raw.resize(static_cast<std::size_t>(size));
+  if (size > 0) {
+    in.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(size));
+    if (!in) {
+      if (error != nullptr) *error = "读取参考图失败: " + path;
+      return false;
+    }
+  }
+  const std::string b64 =
+      Base64Encode(Bytes(reinterpret_cast<const std::uint8_t*>(raw.data()), raw.size()));
+  std::string data_url = "data:" + mime + ";base64," + b64;
+  if (data_url.size() > kMaxDataUrlBytes) {
+    if (error != nullptr) {
+      *error = "参考图编码后超过官方上限（data URL 上限 20 MiB）: " + path;
+    }
+    return false;
+  }
+  if (out != nullptr) *out = std::move(data_url);
+  return true;
+}
+
+/// 读一个可选整数：缺省/null 返回 false（= 没给）；给了但非数字 -> bad=true。
+bool ReadOptionalInt(const Json& args, const char* key, std::int64_t* out, bool* bad) {
+  if (bad != nullptr) *bad = false;
+  const Json* value = args.find(key);
+  if (value == nullptr || value->is_null()) return false;
+  if (!value->is_number()) {
+    if (bad != nullptr) *bad = true;
+    return false;
+  }
+  if (out != nullptr) *out = value->as_int64(0);
+  return true;
+}
 /// 6 位十六进制的随机后缀（等价桌面插件的 crypto.randomBytes(3).toString('hex')）。
 std::string RandomHex6() {
   const std::string raw = RandomBytes(3);
@@ -601,6 +697,169 @@ std::string SuccessText(const std::vector<ImageGenFile>& files) {
 
 }  // namespace
 
+bool PrepareImageGenRequest(const Json& args, const std::string& final_model,
+                            const std::string& final_size, std::int64_t n,
+                            ImageGenRequest* out, std::string* error) {
+  auto fail = [error](const std::string& why) {
+    if (error != nullptr) *error = "生图失败：" + why;
+    return false;
+  };
+  if (out == nullptr) return fail("内部错误：out 为空");
+  *out = ImageGenRequest();
+
+  const std::string prompt = TrimText(args.get_string("prompt"));
+  if (prompt.empty()) return fail("prompt 不能为空");
+
+  // ---- output_format（含 gif）----
+  const std::string format = LowerText(TrimText(args.get_string("output_format")));
+  const bool format_given = !format.empty();
+  if (format_given && format != "png" && format != "webp" && format != "jpeg" &&
+      format != "gif") {
+    return fail("output_format 只能是 png / webp / jpeg / gif");
+  }
+  const bool is_gif = format == "gif";
+
+  // ---- GIF 帧参数：只允许与 gif 搭配 ----
+  bool frame_bad = false;
+  std::int64_t frame_count = 0;
+  const bool has_frame_count = ReadOptionalInt(args, "frame_count", &frame_count, &frame_bad);
+  if (frame_bad) return fail("frame_count 必须是整数（2–16，仅 output_format=gif 时可用）");
+  std::int64_t frame_duration = 0;
+  const bool has_frame_duration =
+      ReadOptionalInt(args, "frame_duration_ms", &frame_duration, &frame_bad);
+  if (frame_bad) {
+    return fail("frame_duration_ms 必须是整数（>=20，仅 output_format=gif 时可用）");
+  }
+  const bool has_frame_param = has_frame_count || has_frame_duration;
+  if (has_frame_param && !is_gif) {
+    return fail(has_frame_count ? "frame_count 只能与 output_format=gif 一起使用"
+                                : "frame_duration_ms 只能与 output_format=gif 一起使用");
+  }
+  if (has_frame_count && (frame_count < kMinFrameCount || frame_count > kMaxFrameCount)) {
+    return fail("frame_count 必须在 2–16 之间（当前 " + std::to_string(frame_count) + "）");
+  }
+  if (has_frame_duration && frame_duration < kMinFrameDurationMs) {
+    return fail("frame_duration_ms 必须 >= 20（当前 " + std::to_string(frame_duration) + "）");
+  }
+
+  // ---- mask（路径先记下来，合法性要等 is_edit 确定后才能给出准确文案）----
+  const std::string mask_path = TrimText(args.get_string("mask"));
+
+  // ---- images：图生图入口 ----
+  std::vector<std::string> image_paths;
+  if (const Json* list = args.find("images"); list != nullptr && !list->is_null()) {
+    if (!list->is_array()) return fail("images 必须是字符串数组（本地图片绝对路径）");
+    for (const Json& one : list->array()) {
+      if (!one.is_string()) return fail("images 必须是字符串数组（本地图片绝对路径）");
+      const std::string path = TrimText(one.as_string());
+      if (!path.empty()) image_paths.push_back(path);
+    }
+  }
+  if (!image_paths.empty()) {
+    if (static_cast<int>(image_paths.size()) < kMinInputImages) {
+      return fail("images 至少要 1 张");
+    }
+    if (static_cast<int>(image_paths.size()) > kMaxInputImages) {
+      return fail("images 最多 16 张（当前 " + std::to_string(image_paths.size()) + " 张）");
+    }
+  }
+  const bool is_edit = !image_paths.empty();
+
+  // ---- mask 的合法性（必须在 is_edit 之后判，才能给出准确文案）----
+  if (!mask_path.empty()) {
+    if (!is_edit) {
+      // 没有 images 却给了 mask：mask 只在图生图路径上有意义，调用方用错了。
+      return fail("mask 只能与 images 一起使用（图生图）；没有 images 时无法应用蒙版");
+    }
+    if (is_gif) {
+      // 图生图且要 GIF：官方 GIF 不支持 mask。文案点明是图生图场景，用户才知道
+      // 该把 output_format 改成 png/webp/jpeg 而不是去掉 mask。
+      return fail("GIF 不支持 mask：图生图带蒙版请改用 png / webp / jpeg");
+    }
+  }
+
+  out->kind = is_edit ? ImageGenRequest::Kind::kEdits : ImageGenRequest::Kind::kGenerations;
+  out->path = is_edit ? "/images/edits" : "/images/generations";
+  out->ext = ExtForFormat(format);
+  out->output_format = format;
+
+  // ---- 参考图 -> data URL ----
+  std::vector<std::string> image_urls;
+  if (is_edit) {
+    image_urls.reserve(image_paths.size());
+    for (const std::string& path : image_paths) {
+      const std::string mime = MimeForPath(path);
+      if (mime.empty()) {
+        return fail("不支持的参考图扩展名（只认 png / jpg / jpeg / webp / gif）: " + path);
+      }
+      std::string data_url;
+      std::string why;
+      if (!BuildDataUrl(path, mime, &data_url, &why)) return fail(why);
+      ImageGenInputFile record;
+      record.path = path;
+      record.mime = mime;
+      out->images.push_back(std::move(record));
+      image_urls.push_back(std::move(data_url));
+    }
+  }
+  std::string mask_url;
+  if (!mask_path.empty()) {
+    const std::string mime = MimeForPath(mask_path);
+    if (mime.empty()) {
+      return fail("不支持的 mask 扩展名（只认 png / jpg / jpeg / webp）: " + mask_path);
+    }
+    std::string why;
+    if (!BuildDataUrl(mask_path, mime, &mask_url, &why)) return fail(why);
+    out->has_mask = true;
+  }
+
+  // ---- 拼 body ----
+  JsonObject payload;
+  payload.emplace_back("model", Json(final_model));
+  payload.emplace_back("prompt", Json(prompt));
+  payload.emplace_back("n", Json(n));
+  payload.emplace_back("size", Json(final_size));
+
+  if (!is_edit) {
+    // 纯文字路径：`response_format=b64_json` 是既有行为，保持不变。
+    //
+    // **output_format 必须也发出去**（format_given 时）：服务端默认产物是 png，而落盘
+    // 扩展名是 `ExtForFormat(format)` 决定的 —— 不发的话 output_format=webp/jpeg/gif
+    // 都会「扩展名说 webp、内容却是 png」，GIF 更是等于没生效（帧参数发了也没用，
+    // 因为服务端根本不知道要出 gif）。这是 v1 复审抓到的真问题。
+    //
+    // 未给 output_format 时不发：保持「服务端默认 png」的既有语义。
+    payload.emplace_back("response_format", Json(std::string("b64_json")));
+    if (format_given) payload.emplace_back("output_format", Json(format));
+    if (is_gif) {
+      if (has_frame_count) payload.emplace_back("frame_count", Json(frame_count));
+      if (has_frame_duration) payload.emplace_back("frame_duration_ms", Json(frame_duration));
+    }
+  } else {
+    // 图生图路径：官方 edits 文档**没有** response_format 字段，所以不发。
+    // 响应仍然带 data[].b64_json。
+    if (format_given) payload.emplace_back("output_format", Json(format));
+    JsonArray images_json;
+    for (const std::string& url : image_urls) {
+      JsonObject item;
+      item.emplace_back("image_url", Json(url));
+      images_json.emplace_back(Json(JsonObject(std::move(item))));
+    }
+    payload.emplace_back("images", Json(std::move(images_json)));
+    if (!mask_url.empty()) {
+      JsonObject mask;
+      mask.emplace_back("image_url", Json(mask_url));
+      payload.emplace_back("mask", Json(JsonObject(std::move(mask))));
+    }
+    if (is_gif) {
+      if (has_frame_count) payload.emplace_back("frame_count", Json(frame_count));
+      if (has_frame_duration) payload.emplace_back("frame_duration_ms", Json(frame_duration));
+    }
+  }
+  out->body = Json(JsonObject(std::move(payload))).dump();
+  return true;
+}
+
 ImageGenTool::ImageGenTool(std::string base_url, std::string model, std::string api_key,
                            std::string size, std::string out_dir, int timeout_ms)
     : base_url_(std::move(base_url)),
@@ -634,12 +893,6 @@ ToolResult ImageGenTool::Run(const Json& args) {
   }
 
   // ---- 1. 入参 ----
-  const std::string prompt = TrimText(args.get_string("prompt"));
-  if (prompt.empty()) return fail("生图失败：prompt 不能为空");
-  const std::string format = TrimText(args.get_string("output_format"));
-  if (!format.empty() && format != "png" && format != "webp" && format != "jpeg") {
-    return fail("生图失败：output_format 只能是 png / webp / jpeg");
-  }
   std::int64_t n = args.get_int64("n", 1);
   if (n < 1) n = 1;
   if (n > 4) n = 4;
@@ -652,19 +905,25 @@ ToolResult ImageGenTool::Run(const Json& args) {
   const std::string out_dir = out_dir_;
   if (out_dir.empty()) return fail("生图失败：没有指定落盘目录（out_dir 为空）");
 
-  // ---- 2. 端点 + 请求体 ----
+  // ---- 2. 端点 ----
   EndpointUrl url;
   {
     const Status parsed = ParseEndpoint(base_url_, &url);
     if (!parsed.ok()) return fail("生图失败：" + parsed.message());
   }
-  JsonObject payload;
-  payload.emplace_back("model", Json(final_model));
-  payload.emplace_back("prompt", Json(prompt));
-  payload.emplace_back("n", Json(n));
-  payload.emplace_back("size", Json(final_size));
-  payload.emplace_back("response_format", Json(std::string("b64_json")));
-  const std::string body_text = Json(JsonObject(std::move(payload))).dump();
+
+  // ---- 2b. 校验 + 构造请求 ----
+  // 全部在 PrepareImageGenRequest 里（纯函数：generations / edits 分派、GIF 参数、
+  // 参考图读成 data URL）。抽出去是为了能被单测直接断言请求形状，见 image_gen.h。
+  ImageGenRequest request;
+  {
+    std::string why;
+    if (!PrepareImageGenRequest(args, final_model, final_size, n, &request, &why)) {
+      return fail(why);
+    }
+  }
+  const std::string body_text = request.body;
+  const bool is_edit = request.kind == ImageGenRequest::Kind::kEdits;
 
   std::vector<std::pair<std::string, std::string>> headers;
   if (!api_key_.empty()) {
@@ -675,7 +934,12 @@ ToolResult ImageGenTool::Run(const Json& args) {
     headers.emplace_back("Authorization", "Bearer " + api_key_);
   }
 
-  const std::string target = url.path + "/images/generations";
+  // 端点路径由 request 决定：纯文字 -> /images/generations，带参考图 -> /images/edits。
+  const std::string target = url.path + request.path;
+  if (is_edit) {
+    std::fprintf(stderr, "[image-gen] 图生图：%zu 张参考图 -> %s\n", request.images.size(),
+                 target.c_str());
+  }
   HttpResponse resp;
   {
     const Status st = IssueRequest(url, "POST", target, headers, body_text, timeout_ms_, &resp);
@@ -699,7 +963,7 @@ ToolResult ImageGenTool::Run(const Json& args) {
                 PreviewBody(body.dump(), kErrorBodyPreview));
   }
 
-  const std::string ext = ExtForFormat(format);
+  const std::string ext = request.ext;
   const std::string stamp = StampNow();
   const std::size_t total = items->array().size();
   std::vector<ImageGenFile> saved;
