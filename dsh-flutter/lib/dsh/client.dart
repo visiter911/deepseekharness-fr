@@ -556,12 +556,33 @@ class DshClient extends ChangeNotifier {
   /// 测试用 RPC 替身（见 [DshRpcTransport]）；生产路径恒为 null。
   DshRpcTransport? _testRpcTransport;
 
-  /// 测试入口：装上替身并**保持**到测试结束（附件选/传/发整条链都要走它）。
+
   ///
   /// 与 [loadModelsWithTransportForTest] 的区别：那个是「装一次、拉目录、即卸」。
   // ignore: use_setters_to_change_properties
   void setRpcTransportForTest(DshRpcTransport? transport) {
     _testRpcTransport = transport;
+  }
+
+  /// 测试入口：装上「已连接」所需的 HttpClient（审计 L10 面：让真实 HTTP 发包
+  /// 路径可测）。
+  ///
+  /// 为什么需要：`_http` 只在 [connect] 里创建，而 connect 还要交换 cookie、
+  /// 拉模型目录、开会话与事件流 —— 测试里没法只借它拿出一个 HttpClient。于是
+  /// 各端点测试只能止步于 `_http == null` 的早退分支，「真实 POST 的路径与 body」
+  /// 从未被验证过（`session/resumeQueue` 的 kRequest 壳就是这么漏掉的）。
+  ///
+  /// 生产路径不受影响：`connect()` 仍按原逻辑创建自己的 HttpClient，本方法只在
+  /// 测试里被调用。传 null 即恢复「未连接」。
+  @visibleForTesting
+  void setHttpClientForTest(HttpClient? http) {
+    _http = http;
+  }
+
+  /// 测试入口：设置 cookie（用于断言请求头）。
+  @visibleForTesting
+  void setCookieForTest(String cookie) {
+    _cookie = cookie;
   }
 
   /// 测试入口：模拟「用户在会话里选了某个模型」（不经过 `session/selectModel`），

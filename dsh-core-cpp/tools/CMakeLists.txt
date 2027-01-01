@@ -1,11 +1,16 @@
-add_executable(dsh_smoke smoke.cc)
-target_include_directories(dsh_smoke PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/../include
-  ${CMAKE_CURRENT_SOURCE_DIR}/../src/core/include
-)
-target_compile_features(dsh_smoke PRIVATE cxx_std_20)
-target_link_libraries(dsh_smoke PRIVATE dsh_core_engine)
-target_link_libraries(dsh_smoke PRIVATE ws2_32 bcrypt)
+# smoke：链接 dsh_core_engine，所以继承 Engine 的 QuickJS 依赖（MSVC 下不构建）。
+if(MSVC)
+  message(STATUS "MSVC: skipping tools/dsh_smoke (Android/Linux only)")
+else()
+  add_executable(dsh_smoke smoke.cc)
+  target_include_directories(dsh_smoke PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/core/include
+  )
+  target_compile_features(dsh_smoke PRIVATE cxx_std_20)
+  target_link_libraries(dsh_smoke PRIVATE dsh_core_engine)
+  target_link_libraries(dsh_smoke PRIVATE ws2_32 bcrypt)
+endif()
 
 # render_probe：验证 React 元素树序列化 + 记录型 hooks + 回调表。
 #
@@ -32,15 +37,20 @@ endif()
 # 注意：根 CMakeLists 只在非 ANDROID 构建里 add_subdirectory(tools)，所以本文件
 # 里的探针目标只在桌面构建里生成；Android 上跑探针沿用仓库既有做法（dns_probe /
 # tls_probe 同款）：用 NDK clang 手工编，命令行写在 tools/fetch_probe.cc 顶部。
-add_executable(dsh_install_rpc_probe install_rpc_probe.cc)
-target_include_directories(dsh_install_rpc_probe PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/../include
-  ${CMAKE_CURRENT_SOURCE_DIR}/../src/core/include
-)
-target_compile_features(dsh_install_rpc_probe PRIVATE cxx_std_20)
-target_link_libraries(dsh_install_rpc_probe PRIVATE dsh_core_engine)
-if(WIN32)
-  target_link_libraries(dsh_install_rpc_probe PRIVATE ws2_32 bcrypt)
+# MSVC 跳过：链接 dsh_core_engine（QuickJS 依赖），Windows 下不构建。
+if(MSVC)
+  message(STATUS "MSVC: skipping tools/dsh_install_rpc_probe (Android/Linux only)")
+else()
+  add_executable(dsh_install_rpc_probe install_rpc_probe.cc)
+  target_include_directories(dsh_install_rpc_probe PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/core/include
+  )
+  target_compile_features(dsh_install_rpc_probe PRIVATE cxx_std_20)
+  target_link_libraries(dsh_install_rpc_probe PRIVATE dsh_core_engine)
+  if(WIN32)
+    target_link_libraries(dsh_install_rpc_probe PRIVATE ws2_32 bcrypt)
+  endif()
 endif()
 
 # idle_timeout_probe：LLM 流式读空闲超时 + 错误码分类的真跑探针
@@ -81,12 +91,17 @@ target_link_libraries(dsh_r2h_auto_resume_probe PRIVATE dsh_autoresume)
 # r2s_session_list_probe：1.9.13 回归 —— Engine::SessionList 自死锁。
 # 真的起一个 Engine 并走 HTTP session/list（只链 dsh_core_engine）。
 # 安卓上直接跑：adb push 到 /data/local/tmp 再执行；桌面 MSVC 编不了 core（quickjs）。
-add_executable(dsh_r2s_session_list_probe r2s_session_list_probe.cc)
-target_include_directories(dsh_r2s_session_list_probe PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/../include
-  ${CMAKE_CURRENT_SOURCE_DIR}/../src/core/include)
-target_compile_features(dsh_r2s_session_list_probe PRIVATE cxx_std_20)
-target_link_libraries(dsh_r2s_session_list_probe PRIVATE dsh_core_engine)
+# MSVC 跳过：链接 dsh_core_engine（QuickJS 依赖），Windows 下不构建。
+if(MSVC)
+  message(STATUS "MSVC: skipping tools/dsh_r2s_session_list_probe (Android/Linux only)")
+else()
+  add_executable(dsh_r2s_session_list_probe r2s_session_list_probe.cc)
+  target_include_directories(dsh_r2s_session_list_probe PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/core/include)
+  target_compile_features(dsh_r2s_session_list_probe PRIVATE cxx_std_20)
+  target_link_libraries(dsh_r2s_session_list_probe PRIVATE dsh_core_engine)
+endif()
 
 # r3x_forcekill_probe：1.9.15 强杀回归复现（真 Engine + 预置强杀现场）。
 # 与 t77_engine_probe 同款：只在非 MSVC 的桌面/Android 构建里声明（Engine 依赖 quickjs）。

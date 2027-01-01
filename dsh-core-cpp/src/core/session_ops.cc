@@ -178,6 +178,46 @@ Status Engine::SessionUnarchive(const Json& args, Json* value, void* user) {
 //
 // 锁纪律：mu_ 只护 sessions_ 的快照（summary + cwd/origin/archived）；ReadAll 读盘与
 // 匹配都在锁外做（与 SessionOriginUnlisted 的「读盘不持 mu_」同一条纪律）。
+void Engine::TouchSearchCacheLocked(const std::string& session_id) {
+  // 调用方持 search_mu_。把该 id 提到 LRU 表头（最近使用）。
+  for (auto it = search_lru_.begin(); it != search_lru_.end(); ++it) {
+    if (*it == session_id) {
+      if (it != search_lru_.begin()) search_lru_.splice(search_lru_.begin(), search_lru_, it);
+      return;
+    }
+  }
+  search_lru_.push_front(session_id);
+}
+
+void Engine::TrimSearchCacheLocked() {
+  // 调用方持 search_mu_。从表尾（最久未用）淘汰到容量上限。
+  while (search_lru_.size() > search_cache_capacity_) {
+    const std::string victim = search_lru_.back();
+    search_lru_.pop_back();
+    search_cache_.erase(victim);
+  }
+  // 容量被调到小于现有缓存时，上面的循环已经把多余条目清掉；
+  // 这里再兜一次「map 里还有但 LRU 链里已经没有」的孤儿（防御性）。
+  for (auto it = search_cache_.begin(); it != search_cache_.end();) {
+    bool in_lru = false;
+    for (const std::string& id : search_lru_) {
+      if (id == it->first) { in_lru = true; break; }
+    }
+    it = in_lru ? std::next(it) : search_cache_.erase(it);
+  }
+}
+
+void Engine::SetSearchCacheCapacity(std::size_t capacity) {
+  const std::lock_guard<std::mutex> lock(search_mu_);
+  search_cache_capacity_ = capacity;
+  TrimSearchCacheLocked();
+}
+
+std::size_t Engine::SearchCacheSize() const {
+  const std::lock_guard<std::mutex> lock(search_mu_);
+  return search_cache_.size();
+}
+
 Status Engine::SessionSearch(const Json& args, Json* value, void* user) {
   Engine* e = Eng(user);
   const dsh::SessionSearchQuery query = dsh::CompileSessionSearchQuery(args.get_string("query"));
@@ -216,10 +256,6 @@ Status Engine::SessionSearch(const Json& args, Json* value, void* user) {
   struct Candidate {
     Json summary;
     std::string session_id;
-    /// L7：折叠器游标（缓存失效键）。
-    std::int64_t cursor = -1;
-    /// 游标不可用（kNoEventCursor 等）时不写缓存。
-    bool cursor_stale = false;
     dsh::SessionSearchRankKey rank;
     dsh::SessionSearchSessionMatch match;
   };
@@ -237,83 +273,105 @@ Status Engine::SessionSearch(const Json& args, Json* value, void* user) {
       Candidate candidate;
       candidate.summary = s.folder.summary();
       candidate.session_id = s.session_id;
-      // L7：把折叠器游标带出锁外当缓存键。游标在 mu_ 内读，读盘在锁外做，
-      // 中间可能有新事件推进游标 —— 那只会让缓存键比实际日志略旧，
-      // 下次搜索发现键不匹配就重算，**不会**返回陈旧文本（宁可多算不可错算）。
-      candidate.cursor = s.folder.cursor();
-      candidate.cursor_stale = candidate.cursor < 0;
+      // L7：缓存失效键**不是**折叠器游标，而是 `SessionStore::ReadCursor`
+      // （字节 offset + 锚点哨兵），在下面的读盘段按实际读到的位置维护。
       candidates.push_back(std::move(candidate));
     }
   }
 
   // 2) 锁外读 durable 事件并匹配（读盘不持 mu_）。
   //
-  // L7：按 (sessionId, folder.cursor()) 命中缓存的可搜索文本，避免每次搜索都对
-  // 每个候选会话 ReadAll + BuildSessionSearchTexts。
-  //   * 快照阶段（上面 step 1）已经在 mu_ 内取到了 cursor，键因此与日志进度一致；
-  //   * 缓存**不**做增量续读：游标变了就整体重算该会话（日志只追加，重算是正确的；
-  //     增量续读要先支持「按 seq 之后读取」，store 目前只有 ReadAll，属于更大的改动）；
-  //   * 失效键是 `folder.cursor()` = **折叠器**（内存里已折进的事件进度），
-  //     不是文件 size/mtime；读盘仍走 `store_->ReadAll`（整份读文件）。
-  //     compaction 会往日志**追加** `session/compaction` 事件，折叠器折到它时
-  //     游标同样推进 —— 所以 compaction 之后的下一次搜索会因键变化而重算，
-  //     不会继续用 compaction 之前的旧文本。
+  // L7（增量 + LRU）：对每个候选会话，用缓存的读盘锚点做 `ReadFrom`：
+  //   * 文件只追加 -> 只读 offset 之后的新行，把新事件抽出的文本**追加**进缓存；
+  //   * 文件被 compaction 重写/截断/替换 -> 指纹变化，ReadFrom 整份重读并返回
+  //     `restarted=true`，此时用重读结果**整体替换**缓存（绝不留旧文本）；
+  //   * 首次读 -> 整份读。
+  // 缓存命中与否都要重新匹配：匹配是纯内存计算，比读盘便宜得多。
   std::vector<Candidate> matched;
   matched.reserve(candidates.size());
   for (Candidate& candidate : candidates) {
-    std::vector<dsh::SessionSearchText> texts;
-    bool used_cache = false;
+    // ---- 取缓存锚点与已有文本（短临界区，不读盘）----
+    SessionStore::ReadCursor from;
+    std::vector<Json> cached_texts;
+    bool had_cache = false;
     {
       const std::lock_guard<std::mutex> cache_lock(e->search_mu_);
       const auto it = e->search_cache_.find(candidate.session_id);
-      if (it != e->search_cache_.end() && it->second.cursor == candidate.cursor &&
-          !candidate.cursor_stale) {
-        // 反序列化回 SessionSearchText（缓存里存 Json 以免头文件依赖索引类型）。
-        for (const Json& raw : it->second.texts) {
-          if (!raw.is_object()) continue;
-          dsh::SessionSearchText t;
-          t.field = raw.get_string("field");
-          t.text = raw.get_string("text");
-          t.seq = raw.get_int64("seq", 0);
-          t.time = raw.get_int64("time", 0);
-          texts.push_back(std::move(t));
-        }
-        used_cache = true;
+      if (it != e->search_cache_.end()) {
+        from = it->second.cursor;
+        cached_texts = it->second.texts;
+        had_cache = true;
+        // 命中即标记为最近使用（LRU 表头）。
+        e->TouchSearchCacheLocked(candidate.session_id);
       }
     }
-    if (!used_cache) {
-      std::vector<Json> events;
-      if (e->store_ == nullptr || !e->store_->ReadAll(candidate.session_id, &events).ok()) continue;
-      texts = dsh::BuildSessionSearchTexts(events);
-      // 回填缓存：序列化一份 Json 快照 + 记下这一轮的游标键。
-      JsonArray snapshot;
-      const std::size_t reserve_hint = texts.size();
-      (void)reserve_hint;
-      for (const dsh::SessionSearchText& t : texts) {
-        JsonObject row;
-        row.emplace_back("field", Json(t.field));
-        row.emplace_back("text", Json(t.text));
-        row.emplace_back("seq", Json(t.seq));
-        row.emplace_back("time", Json(t.time));
-        snapshot.push_back(Json(JsonObject(std::move(row))));
-      }
-      {
-        const std::lock_guard<std::mutex> cache_lock(e->search_mu_);
-        // 游标未知（cursor_stale）时不写缓存：下一次搜索拿到真游标再填，避免缓存
-        // 记下一个可能已经过期的键。
-        if (!candidate.cursor_stale) {
-          if (e->search_cache_.size() >= Engine::kSearchCacheMaxEntries &&
-              e->search_cache_.find(candidate.session_id) == e->search_cache_.end()) {
-            // 淘汰实现：丢 `begin()` 那条，即 **sessionId 字典序最小**的一条。
-            // 不是 LRU，也不是游标最旧 —— 注释与代码必须一致（L1）。
-            e->search_cache_.erase(e->search_cache_.begin());
-          }
-          auto& slot = e->search_cache_[candidate.session_id];
-          slot.cursor = candidate.cursor;
-          slot.texts = std::move(snapshot);
-        }
+
+    // ---- 增量读盘（锁外）----
+    std::vector<dsh::SessionSearchText> texts;
+    if (had_cache) {
+      for (const Json& raw : cached_texts) {
+        if (!raw.is_object()) continue;
+        dsh::SessionSearchText t;
+        t.field = raw.get_string("field");
+        t.text = raw.get_string("text");
+        t.seq = raw.get_int64("seq", 0);
+        t.time = raw.get_int64("time", 0);
+        texts.push_back(std::move(t));
       }
     }
+
+    std::vector<Json> delta_events;
+    SessionStore::ReadCursor next_cursor = from;
+    bool restarted = false;
+    if (e->store_ != nullptr) {
+      if (!e->store_->ReadFrom(candidate.session_id, from, &delta_events, nullptr, &next_cursor,
+                               &restarted).ok()) {
+        continue;
+      }
+    } else {
+      continue;
+    }
+    if (restarted) {
+      // 指纹失效：整份重读，缓存整体重建（丢弃旧文本）。
+      texts.clear();
+    }
+    {
+      const std::vector<dsh::SessionSearchText> added = dsh::BuildSessionSearchTexts(delta_events);
+      texts.insert(texts.end(), added.begin(), added.end());
+    }
+
+    // ---- 回写缓存（短临界区）----
+    //
+    // **必须先在同一临界区内复查条目是否还在**。读盘在两段临界区之间（锁外），
+    // 这段时间里：
+    //   * 另一个线程的一次搜索可能因超容量把本条目**淘汰**掉了；
+    //   * 或本条目被 compaction 失效路径整条清掉。
+    // 若此时直接 `search_cache_[id] = ...` 无条件写回，被淘汰的条目会**复活**（
+    // 变成一条不在 LRU 链里的游离 entry，永不失效、永不淘汰）。所以：
+    //     1) 写回前看条目是否仍存在 —— 不存在就**只读不写**（本次搜索照常返回，
+    //        但不把结果塞回一个已被淘汰的表）；
+    //     2) 写回与 trim 都在**同一个临界区**内完成，中间不会被插队。
+    {
+      const std::lock_guard<std::mutex> cache_lock(e->search_mu_);
+      if (e->search_cache_capacity_ > 0 &&
+          e->search_cache_.find(candidate.session_id) != e->search_cache_.end()) {
+        JsonArray snapshot;
+        for (const dsh::SessionSearchText& t : texts) {
+          JsonObject row;
+          row.emplace_back("field", Json(t.field));
+          row.emplace_back("text", Json(t.text));
+          row.emplace_back("seq", Json(t.seq));
+          row.emplace_back("time", Json(t.time));
+          snapshot.push_back(Json(JsonObject(std::move(row))));
+        }
+        auto& slot = e->search_cache_[candidate.session_id];
+        slot.cursor = next_cursor;
+        slot.texts = std::move(snapshot);
+        e->TouchSearchCacheLocked(candidate.session_id);
+        e->TrimSearchCacheLocked();
+      }
+    }
+
     dsh::SessionSearchSessionMatch match;
     if (!dsh::MatchSessionSearchSession(texts, query, &match)) continue;
     candidate.match = std::move(match);
@@ -507,6 +565,61 @@ std::int64_t Engine::InboxSpliceLocked(SessionRuntime* session, const std::strin
   return seq;
 }
 
+std::int64_t Engine::InboxMoveLocked(SessionRuntime* session, const std::string& from,
+                                     const std::string& to, const std::string& message_id) {
+  // L2 跨进程原子性：**一条** agent/inbox/moved 事件同时改两个队列。
+  //
+  // 旧做法是两条 agent/inbox/spliced（删 + 插 + 失败补偿）：进程内同临界区是原子的，
+  // 但两次 AppendEvent 之间崩溃/断电就留下「删了没插」的永久空洞，重放恢复不回来。
+  // 单事件迁移把这个窗口彻底消掉：崩溃在事件前 = 日志无变化；事件后 = 完整迁移。
+  //
+  // 本函数不自取 mu_（与 InboxSpliceLocked 同契约：调用方已持）。
+  if (session == nullptr) return 0;
+  if (from != "next-turn" && from != "next-step") return 0;
+  if (to != "next-turn" && to != "next-step") return 0;
+  if (from == to) return 0;
+  if (message_id.empty()) return 0;
+
+  // 预演：确认源队列里真有这条、且迁移后仍满足跨队列 id 唯一（纯函数判，不落事件）。
+  InboxState preview = session->folder.inbox();
+  Json data(JsonObject{});
+  data["from"] = Json(from);
+  data["to"] = Json(to);
+  data["messageId"] = Json(message_id);
+  if (!InboxApplyMove(&preview, data)) return 0;
+  // 幂等分支：源队列里没有这条（已被 claim 领走）—— 不落事件、返回 0 让调用方知道
+  // 「没有发生迁移」，避免把一条无副作用的 moved 塞进日志。
+  {
+    const std::vector<Json>& src = from == "next-turn" ? preview.next_turn : preview.next_step;
+    const std::vector<Json>& dst = to == "next-turn" ? preview.next_turn : preview.next_step;
+    bool moved_in_dst = false;
+    for (const Json& m : dst) {
+      if (InboxMessageId(m) == message_id) {
+        moved_in_dst = true;
+        break;
+      }
+    }
+    bool still_in_src = false;
+    for (const Json& m : src) {
+      if (InboxMessageId(m) == message_id) {
+        still_in_src = true;
+        break;
+      }
+    }
+    // 源里没有 + 目标里有了 = 确实发生了迁移；否则视为幂等 no-op。
+    if (!moved_in_dst || still_in_src) return 0;
+  }
+
+  SessionEvent event;
+  event.type = "agent/inbox/moved";
+  event.time = NowMs();
+  event.seq = session->folder.cursor() + 1;
+  event.data = std::move(data);
+  const std::int64_t seq = event.seq;
+  AppendEventLocked(session, std::move(event));
+  return seq;
+}
+
 std::vector<Json> Engine::InboxClaim(const std::string& session_id, bool turn_start) {
   std::vector<Json> claimed;
   std::lock_guard<std::mutex> lock(mu_);
@@ -589,12 +702,12 @@ Status SteerUnavailable() {
 //   * edit：content 必须是 text 块数组且含非空白文本（原版 :483-497）；原地替换（同 id）。
 //   * remove：从所在队列移除（outcome:'canceled'）。
 //   * steer：仅当消息在 next-turn 且 agent 在跑（本内核 = SessionRunGate::Busy）时可用
-//     （原版 :518-520）；**先从 next-turn 移除、再 append 到 next-step**（agent.steer）。
-//     这个顺序不是可选偏好：`InboxApplySplice` 强制跨队列 id 唯一，同一 id 不能同时
-//     出现在两个队列，先插 next-step 会被直接拒（inbox.cc:56-64）。插入失败时在
-//     同一临界区内把刚删掉的那条放回 next-turn（M1 补偿），保证原消息仍只有一份。
+//     （原版 :518-520）；把消息从 next-turn 迁移到 next-step（agent.steer）。
+//     迁移用**一条** `agent/inbox/moved` 事件（`Engine::InboxMoveLocked`）——
+//     一次 AppendEvent 同时改两个队列，所以跨进程崩溃也不会留下「删了没插」的空洞
+//     （见函数体内 L2 注释）。旧的「两条 splice + 补偿」方案已移除。
 //
-// L2：定位（itemId → target/index）与 splice 在**同一个 mu_ 临界区**内完成，
+// L2：定位（itemId → target/index）与落盘在**同一个 mu_ 临界区**内完成，
 // 消除「锁外缓存 index 失效」造成改错/删错条目或 remove 静默假成功的 TOCTOU。
 Status Engine::SessionUpdateQueue(const Json& args, Json* value, void* user) {
   Engine* e = Eng(user);
@@ -670,37 +783,24 @@ Status Engine::SessionUpdateQueue(const Json& args, Json* value, void* user) {
       }
     } else {  // steer
       if (target != "next-turn" || !busy) return SteerUnavailable();
-      // L2：steer 的两次 splice **在同一临界区内**，消除进程内并发交错与旧快照。
+      // L2（跨进程原子性）：steer = **一条** `agent/inbox/moved` 事件把消息从
+      // next-turn 搬到 next-step。
       //
-      // **顺序必须是「先删 next-turn、再插 next-step」**，不能反过来：
-      // `InboxApplySplice`（inbox.cc:56-64）强制**跨队列 id 唯一**，同一 id 不能同时
-      // 存在于两个队列 —— 先插 next-step 会因为 next-turn 里还有原件而被直接拒（返回 0），
-      // steer 根本走不到第二步。这条约束是上游语义（原版 spliceQueue 同款），
-      // 所以「先插后删」在协议上不可实现，不是性能取舍。
+      // 为什么不能再做「两条 splice（删 + 插 + 失败补偿）」：那套在进程内同临界区是
+      // 原子的，但**两次 AppendEvent 之间崩溃/断电**会留下「删了没插」的永久空洞，
+      // 重放日志恢复不回来。而且顺序也不能反过来（先插会被跨队列 id 唯一直接拒）。
       //
-      // 于是剩下的风险是：删除已落盘、插入失败/未落盘时消息去哪了。
-      // M1 的做法是**在同一临界区内补偿**：把刚删掉的那条重新放回 next-turn，
-      // 恢复「原消息仍在 next-turn 一份」的不变量，再如实报错。
-      const std::vector<Json> removed_copy{located};
-      if (e->InboxSpliceLocked(session, target, at, 1, std::vector<Json>(), true, nullptr) == 0) {
+      // 单事件迁移把窗口消干净：
+      //   * 事件落盘前崩溃 -> 日志里什么都没有 -> 无变化；
+      //   * 事件落盘后崩溃 -> 完整迁移 -> 不丢不重。
+      // 折叠/回放侧见 `dsh::InboxApplyMove`（inbox.cc）。
+      //
+      // `InboxMoveLocked` 返回 0 有两种来源：参数/状态非法（源队列里没有该 id，通常是被
+      // 并发 claim 领走了）与幂等分支（确实没有发生迁移）。两者对调用方都是
+      // 「这条已不在队列」—— 回 queue-item-not-found，与原版 agent.steer 对已领走条目
+      // 的处理一致（不是内部错误）。
+      if (e->InboxMoveLocked(session, target, "next-step", item_id) == 0) {
         return QueueItemNotFound();
-      }
-      const std::vector<Json> inserted{located};
-      if (e->InboxSpliceLocked(session, "next-step", -1, 0, inserted, true, nullptr) == 0) {
-        // M1 补偿：删除已成功、插入失败。不补偿的话这条消息会**彻底消失**
-        // （next-turn 没了、next-step 也没有）。这里把它放回 next-turn，
-        // 恢复不变量后如实报错 —— 用户看到「steer 失败」，消息仍在待发队列里。
-        //
-        // 放回位置用「当时的下标」在当前队列上归一化（队列因本条删除而变短，
-        // NormalizeInboxSplice 的夹取语义会安全落回原位或队尾）。
-        const bool restored =
-            e->InboxSpliceLocked(session, target, at, 0, removed_copy, true, nullptr) != 0;
-        return Status::Error(ErrorCode::kGatewayInternal,
-                             restored
-                                 ? "queue steer failed to insert into next-step (the original "
-                                   "item was restored to next-turn; it is still queued once)"
-                                 : "queue steer failed to insert into next-step, and restoring "
-                                   "the original to next-turn also failed (the item may be lost)");
       }
     }
   }

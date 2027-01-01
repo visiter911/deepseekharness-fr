@@ -381,6 +381,154 @@ RUN_TEST(Inbox_L9_ValidIntegerDoubleStillApplies) {
                                    SpliceDoubleStart("next-turn", 1.0, One(Msg("b", "B")))));
   EXPECT_EQ(state.next_turn.size(), static_cast<std::size_t>(2));
 }
+// ---- agent/inbox/moved：单条事件的原子队列迁移（L2 跨进程原子性）----
+//
+// 一次事件同时改两个队列：崩溃在事件落盘前 = 无变化，落盘后 = 完整迁移。
+// 这两条用例覆盖「迁移成功 / 幂等 / 坏数据 / 旧日志兼容」四种情形。
+
+Json Move(const char* from, const char* to, const char* message_id) {
+  JsonObject data;
+  data.emplace_back("from", Json(std::string(from)));
+  data.emplace_back("to", Json(std::string(to)));
+  data.emplace_back("messageId", Json(std::string(message_id)));
+  return Json(std::move(data));
+}
+
+RUN_TEST(Inbox_MoveTransfersItemAtomicallyAcrossQueues) {
+  // next-turn 里放 m1、m2；把 m1 迁移到 next-step。
+  dsh::InboxState state;
+  {
+    JsonArray ins;
+    ins.push_back(Msg("m1", "A"));
+    ins.push_back(Msg("m2", "B"));
+    EXPECT_TRUE(dsh::InboxApplyEvent(&state, "agent/inbox/spliced",
+                                     Splice("next-turn", 0, 0, ins)));
+  }
+  EXPECT_EQ(QueueIds(state, true).size(), static_cast<std::size_t>(2));
+  EXPECT_EQ(QueueIds(state, false).size(), static_cast<std::size_t>(0));
+
+  // 一条 moved 事件：m1 从 next-turn 到 next-step。
+  EXPECT_TRUE(dsh::InboxApplyEvent(&state, "agent/inbox/moved",
+                                   Move("next-turn", "next-step", "m1")));
+  // 源队列只剩 m2（顺序保持）；目标队列恰好一条 m1。
+  {
+    const std::vector<std::string> turn = QueueIds(state, true);
+    const std::vector<std::string> step = QueueIds(state, false);
+    EXPECT_EQ(turn.size(), static_cast<std::size_t>(1));
+    EXPECT_EQ(turn.empty() ? std::string() : turn[0], std::string("m2"));
+    EXPECT_EQ(step.size(), static_cast<std::size_t>(1));
+    EXPECT_EQ(step.empty() ? std::string() : step[0], std::string("m1"));
+  }
+  // 跨队列 id 唯一仍成立（各一份，总量不变）。
+  EXPECT_EQ(QueueIds(state, true).size() + QueueIds(state, false).size(),
+            static_cast<std::size_t>(2));
+}
+
+RUN_TEST(Inbox_MoveReplayIsIdempotent) {
+  // 同一条 moved 事件回放两次：第二次源队列里已没有该 id -> 幂等 no-op，不破坏状态。
+  dsh::InboxState state;
+  {
+    JsonArray ins;
+    ins.push_back(Msg("m1", "A"));
+    EXPECT_TRUE(dsh::InboxApplyEvent(&state, "agent/inbox/spliced",
+                                     Splice("next-turn", 0, 0, ins)));
+  }
+  EXPECT_TRUE(dsh::InboxApplyEvent(&state, "agent/inbox/moved",
+                                   Move("next-turn", "next-step", "m1")));
+  const std::size_t turn_after_first = state.next_turn.size();
+  const std::size_t step_after_first = state.next_step.size();
+  // 第二次回放：返回 true（幂等，不判坏日志），状态不变。
+  EXPECT_TRUE(dsh::InboxApplyEvent(&state, "agent/inbox/moved",
+                                   Move("next-turn", "next-step", "m1")));
+  EXPECT_EQ(state.next_turn.size(), turn_after_first);
+  EXPECT_EQ(state.next_step.size(), step_after_first);
+}
+
+RUN_TEST(Inbox_MoveRejectsMalformedDataWithoutChangingState) {
+  dsh::InboxState state;
+  {
+    JsonArray ins;
+    ins.push_back(Msg("m1", "A"));
+    EXPECT_TRUE(dsh::InboxApplyEvent(&state, "agent/inbox/spliced",
+                                     Splice("next-turn", 0, 0, ins)));
+  }
+  const std::size_t turn_before = state.next_turn.size();
+  const std::size_t step_before = state.next_step.size();
+  // 同队列迁移（from == to）：坏数据。
+  EXPECT_TRUE(!dsh::InboxApplyEvent(&state, "agent/inbox/moved",
+                                    Move("next-turn", "next-turn", "m1")));
+  // 未知队列名。
+  EXPECT_TRUE(!dsh::InboxApplyEvent(&state, "agent/inbox/moved",
+                                    Move("next-turn", "next-bogus", "m1")));
+  // 空 messageId。
+  EXPECT_TRUE(!dsh::InboxApplyEvent(&state, "agent/inbox/moved",
+                                    Move("next-turn", "next-step", "")));
+  EXPECT_EQ(state.next_turn.size(), turn_before);
+  EXPECT_EQ(state.next_step.size(), step_before);
+}
+
+RUN_TEST(Inbox_MoveOnEmptyOrMissingIdIsNoOp) {
+  // 源队列里没有这个 id（例如已被 claim 领走）：幂等 no-op，不算坏日志。
+  dsh::InboxState state;
+  EXPECT_TRUE(dsh::InboxApplyEvent(&state, "agent/inbox/moved",
+                                   Move("next-turn", "next-step", "ghost")));
+  EXPECT_EQ(state.next_turn.size(), static_cast<std::size_t>(0));
+  EXPECT_EQ(state.next_step.size(), static_cast<std::size_t>(0));
+}
+
+RUN_TEST(Inbox_MoveMissingIdInNonEmptyQueueIsNoOpAndKeepsState) {
+  // 「找不到源 id」是**无条件** no-op：源队列非空、但里面没有这个 id 时也一样。
+  //
+  // 这条覆盖的是**损坏日志**那一类：前面的 splice 事件丢了/被篡改，导致 id 根本
+  // 不在队列里。此时必须**跳过该事件**（返回 true 不改状态），而不是判坏日志 ——
+  // 判非法会让整个会话的重放失败，而漏搬一条最多是「它没被搬过去」，状态仍自洽。
+  dsh::InboxState state;
+  {
+    JsonArray ins;
+    ins.push_back(Msg("m1", "A"));
+    ins.push_back(Msg("m2", "B"));
+    EXPECT_TRUE(dsh::InboxApplyEvent(&state, "agent/inbox/spliced",
+                                     Splice("next-turn", 0, 0, ins)));
+  }
+  {
+    JsonArray ins;
+    ins.push_back(Msg("n1", "C"));
+    EXPECT_TRUE(dsh::InboxApplyEvent(&state, "agent/inbox/spliced",
+                                     Splice("next-step", 0, 0, ins)));
+  }
+  EXPECT_EQ(QueueIds(state, true).size(), static_cast<std::size_t>(2));
+  EXPECT_EQ(QueueIds(state, false).size(), static_cast<std::size_t>(1));
+
+  // m9 根本不存在：no-op，两个队列一条都不动。
+  EXPECT_TRUE(dsh::InboxApplyEvent(&state, "agent/inbox/moved",
+                                   Move("next-turn", "next-step", "m9")));
+  EXPECT_EQ(QueueIds(state, true).size(), static_cast<std::size_t>(2));
+  EXPECT_EQ(QueueIds(state, false).size(), static_cast<std::size_t>(1));
+  EXPECT_EQ(QueueIds(state, false)[0], std::string("n1"));
+
+  // 反向也一样（next-step 里没有就从 next-step 找，找不到同样 no-op）。
+  EXPECT_TRUE(dsh::InboxApplyEvent(&state, "agent/inbox/moved",
+                                   Move("next-step", "next-turn", "m1")));
+  EXPECT_EQ(QueueIds(state, true).size(), static_cast<std::size_t>(2));
+  EXPECT_EQ(QueueIds(state, false).size(), static_cast<std::size_t>(1));
+}
+
+RUN_TEST(Inbox_OldLogWithoutMoveStillReplays) {
+  // 兼容性：旧日志只有 spliced / step-start / turn-end 等，没有 moved。
+  // 回放结果必须与「从未见过 moved」完全一致。
+  dsh::InboxState state;
+  {
+    JsonArray ins;
+    ins.push_back(Msg("m1", "A"));
+    EXPECT_TRUE(dsh::InboxApplyEvent(&state, "agent/inbox/spliced",
+                                     Splice("next-turn", 0, 0, ins)));
+  }
+  EXPECT_TRUE(dsh::InboxApplyEvent(&state, "step/start", Obj({})));
+  EXPECT_TRUE(dsh::InboxApplyEvent(&state, "turn/end", TurnEnd("completed")));
+  // 旧语义下 m1 仍在 next-turn（没有任何迁移发生）。
+  EXPECT_EQ(QueueIds(state, true).size(), static_cast<std::size_t>(1));
+  EXPECT_EQ(QueueIds(state, false).size(), static_cast<std::size_t>(0));
+}
 RUN_TEST(Inbox_LocateFindsAcrossBothQueues) {
   dsh::InboxState state;
   const Json m1 = Msg("m1", "one");

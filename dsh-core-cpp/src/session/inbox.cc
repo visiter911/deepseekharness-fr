@@ -86,8 +86,72 @@ bool InboxApplySplice(InboxState* state, const std::string& target, std::int64_t
   return true;
 }
 
+bool InboxValidateMove(const Json& data, std::string* from, std::string* to,
+                       std::string* message_id) {
+  if (!data.is_object()) return false;
+  const std::string f = data.get_string("from");
+  const std::string t = data.get_string("to");
+  const std::string id = data.get_string("messageId");
+  if (f != "next-turn" && f != "next-step") return false;
+  if (t != "next-turn" && t != "next-step") return false;
+  if (f == t) return false;  // 同队列「迁移」是坏数据，不要当成功。
+  if (id.empty()) return false;
+  if (from != nullptr) *from = f;
+  if (to != nullptr) *to = t;
+  if (message_id != nullptr) *message_id = id;
+  return true;
+}
+
+bool InboxApplyMove(InboxState* state, const Json& data) {
+  if (state == nullptr) return false;
+  std::string from;
+  std::string to;
+  std::string message_id;
+  if (!InboxValidateMove(data, &from, &to, &message_id)) return false;
+
+  const std::vector<Json>& src = from == "next-turn" ? state->next_turn : state->next_step;
+  // 按 id 精确查找（不用日志里的 index：回放期间 claimed/被删的条目会让下标漂移）。
+  std::size_t index = 0;
+  bool found = false;
+  for (std::size_t i = 0; i < src.size(); ++i) {
+    if (InboxMessageId(src[i]) == message_id) {
+      index = i;
+      found = true;
+      break;
+    }
+  }
+  if (!found) {
+    // 幂等：这条已经不在源队列（被 claim 领走、或重复回放同一条 moved）。
+    // 不改状态、不算坏日志 —— 原版 agent.steer 对「已不在队列」同样是 no-op。
+    return true;
+  }
+
+  InboxState next = *state;
+  std::vector<Json>& src_q = from == "next-turn" ? next.next_turn : next.next_step;
+  std::vector<Json>& dst_q = to == "next-turn" ? next.next_turn : next.next_step;
+  Json moved = src_q[index];
+  src_q.erase(src_q.begin() + static_cast<std::ptrdiff_t>(index));
+  // 迁移是「移除 + 追加到队尾」（原版 agent.steer 的 append 语义）。
+  dst_q.push_back(std::move(moved));
+
+  // 迁移只搬运同一条消息，总量不变；仍复核一次跨队列 id 唯一（防御坏数据）。
+  std::set<std::string> ids;
+  for (const std::vector<Json>* list : {&next.next_turn, &next.next_step}) {
+    for (const Json& m : *list) {
+      const std::string id = InboxMessageId(m);
+      if (id.empty()) return false;
+      if (!ids.insert(id).second) return false;
+    }
+  }
+  *state = std::move(next);
+  return true;
+}
+
 bool InboxApplyEvent(InboxState* state, const std::string& type, const Json& data) {
   if (state == nullptr) return false;
+  if (type == "agent/inbox/moved") {
+    return InboxApplyMove(state, data);
+  }
   if (type == "agent/inbox/spliced") {
     if (!data.is_object()) return false;
     const std::string target = data.get_string("target");

@@ -5,6 +5,16 @@
 #     用它的模块也得看见 quickjs.h；
 #   * 不链接 dsh_wire：路由接线由装配层做（Router 在 src/wire），本模块只提供
 #     InvokeEndpoint/Endpoints，反过来依赖 Router 会形成环。
+#
+# MSVC 跳过：本目录 PUBLIC 链接 quickjs，host.cc/context.cc 又直接持有
+# JSRuntime / JSContext；QuickJS 在 MSVC 下编不过（见根 CMakeLists 的说明）。
+# 根 CMakeLists 已把 pluginhost 从 DSH_MODULES 里剔除，正常不会走到这里；
+# 这段 guard 是为了「有人单独 add_subdirectory 本目录」时给出明确报错而不是诡秘失败。
+if(MSVC)
+  message(STATUS "MSVC: skipping src/pluginhost (Android/Linux only)")
+  return()
+endif()
+
 add_library(dsh_pluginhost STATIC
   host.cc
   context.cc

@@ -1,5 +1,12 @@
 # 出站网络客户端：WebSocket 客户端与桥接一元转发。
 # 只依赖 foundation（IO 基元）与 wire（HTTP/WS 协议），不反向依赖任何模块。
+# MSVC 跳过：ed25519.cc #include <dlfcn.h> / <fcntl.h> / <unistd.h>，靠 dlopen 系统
+# libcrypto 取 ED25519_*（Android/Linux 专属）；Windows 无同名实现且不是产物目标。
+if(MSVC)
+  message(STATUS "MSVC: skipping src/net (Android/Linux only)")
+  return()
+endif()
+
 add_library(dsh_net STATIC
   ws_client.cc
   bridge_forward.cc

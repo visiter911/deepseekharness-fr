@@ -12,6 +12,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <string>
 #include <utility>
@@ -19,6 +21,7 @@
 
 #include "dsh/core/json.h"
 #include "dsh/session/session_search_index.h"
+#include "dsh/session/store.h"
 
 namespace dsh_test {
 bool Register(const char* name, void (*fn)());
@@ -559,4 +562,165 @@ RUN_TEST(SessionSearch_LimitDefaultsExpandedAndClamp) {
   EXPECT_EQ(dsh::SessionSearchResolveLimit(false, &zero), static_cast<std::size_t>(20));
   const Json negative(static_cast<std::int64_t>(-3));
   EXPECT_EQ(dsh::SessionSearchResolveLimit(false, &negative), static_cast<std::size_t>(20));
+}
+// ---- L7：SessionStore 的增量读（ReadFrom）与指纹失效 ----
+
+namespace fs = std::filesystem;
+
+/// 造一个独立临时会话目录（用例之间互不干扰，跑完删除）。
+struct TempDir {
+  fs::path dir;
+  TempDir() {
+    dir = fs::temp_directory_path() /
+          ("dsh-readfrom-" + std::to_string(static_cast<long long>(::rand())));
+    fs::create_directories(dir);
+  }
+  ~TempDir() {
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+  }
+  std::string utf8() const {
+    const std::u8string s = dir.u8string();
+    return std::string(reinterpret_cast<const char*>(s.data()), s.size());
+  }
+};
+
+Json Ev(int seq) {
+  dsh::JsonObject o;
+  o.emplace_back("type", dsh::Json(std::string("turn/start")));
+  o.emplace_back("seq", dsh::Json(static_cast<std::int64_t>(seq)));
+  o.emplace_back("time", dsh::Json(static_cast<std::int64_t>(seq * 10)));
+  dsh::JsonObject data;
+  data.emplace_back("turn", dsh::Json(static_cast<std::int64_t>(seq)));
+  o.emplace_back("data", dsh::Json(std::move(data)));
+  return dsh::Json(std::move(o));
+}
+
+/// 用 store.List 拿到唯一的 jsonl 文件名（避免手工推导路径规则）。
+std::string OnlySessionId(dsh::SessionStore* store) {
+  std::vector<std::string> ids;
+  if (!store->List(&ids).ok() || ids.empty()) return std::string();
+  return ids.front();
+}
+
+RUN_TEST(StoreReadFrom_IncrementalReadsOnlyNewEvents) {
+  TempDir tmp;
+  dsh::SessionStore store(tmp.utf8());
+  const std::string sid = "s1";
+  for (int i = 0; i < 3; ++i) EXPECT_TRUE(store.Append(sid, Ev(i)).ok());
+
+  // 首次：没有有效锚点 -> 整份读（restarted=true）。
+  std::vector<dsh::Json> out;
+  dsh::SessionStore::ReadCursor next;
+  bool restarted = false;
+  EXPECT_TRUE(store.ReadFrom(sid, dsh::SessionStore::ReadCursor{}, &out, nullptr, &next,
+                             &restarted).ok());
+  EXPECT_TRUE(restarted);
+  EXPECT_EQ(out.size(), static_cast<std::size_t>(3));
+
+  // 再追加 2 条，用上一轮锚点增量读：只应得到新增的 2 条。
+  for (int i = 3; i < 5; ++i) EXPECT_TRUE(store.Append(sid, Ev(i)).ok());
+  std::vector<dsh::Json> delta;
+  dsh::SessionStore::ReadCursor next2;
+  bool restarted2 = true;
+  EXPECT_TRUE(store.ReadFrom(sid, next, &delta, nullptr, &next2, &restarted2).ok());
+  EXPECT_TRUE(!restarted2);
+  EXPECT_EQ(delta.size(), static_cast<std::size_t>(2));
+  if (!delta.empty()) EXPECT_EQ(delta[0].get_int64("seq", -1), static_cast<std::int64_t>(3));
+
+  // 没有新写入时再读：增量返回空、仍是增量路径。
+  std::vector<dsh::Json> none;
+  dsh::SessionStore::ReadCursor next3;
+  bool restarted3 = true;
+  EXPECT_TRUE(store.ReadFrom(sid, next2, &none, nullptr, &next3, &restarted3).ok());
+  EXPECT_TRUE(!restarted3);
+  EXPECT_EQ(none.size(), static_cast<std::size_t>(0));
+}
+
+RUN_TEST(StoreReadFrom_FileRewriteFallsBackToFullRead) {
+  // 文件被外部重写（指纹变化）时增量失效、整份重读，绝不返回旧偏移的数据。
+  TempDir tmp;
+  dsh::SessionStore store(tmp.utf8());
+  const std::string sid = "s2";
+  for (int i = 0; i < 4; ++i) EXPECT_TRUE(store.Append(sid, Ev(i)).ok());
+  std::vector<dsh::Json> out;
+  dsh::SessionStore::ReadCursor cur;
+  bool restarted = false;
+  EXPECT_TRUE(store.ReadFrom(sid, dsh::SessionStore::ReadCursor{}, &out, nullptr, &cur,
+                             &restarted).ok());
+  EXPECT_EQ(out.size(), static_cast<std::size_t>(4));
+
+  // 外部替换整份日志：内容完全不同的 2 条（seq 100/101）。
+  {
+    const std::string sid_name = OnlySessionId(&store);
+    EXPECT_TRUE(!sid_name.empty());
+    const std::string path = store.dir() + "/" + sid_name + ".jsonl";
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    file << Ev(100).dump() << "\n" << Ev(101).dump() << "\n";
+  }
+  std::vector<dsh::Json> after;
+  dsh::SessionStore::ReadCursor cur2;
+  bool restarted2 = false;
+  EXPECT_TRUE(store.ReadFrom(sid, cur, &after, nullptr, &cur2, &restarted2).ok());
+  EXPECT_TRUE(restarted2);  // 指纹变了 -> 整份重读
+  EXPECT_EQ(after.size(), static_cast<std::size_t>(2));
+  if (!after.empty()) EXPECT_EQ(after[0].get_int64("seq", -1), static_cast<std::int64_t>(100));
+}
+
+// ---- L7：尾部「半行」不得被消费，补齐后才算一条完整事件 ----
+//
+// 崩溃/断电或写入中途被打断时，日志末尾可能是一条**没有换行的半行**。
+// 必须保证：
+//   1) 半行不被当作已消费（否则下次续读会从半行中间开始，把它错切两条垃圾）；
+//   2) 半行那一轮可以「先看到」它，但不推进 offset；
+//   3) 把换行补齐后，续读**只**返回这条新事件，且**不重复**之前的事件。
+RUN_TEST(StoreReadFrom_PartialTrailingLineIsNotConsumed) {
+  TempDir tmp;
+  dsh::SessionStore store(tmp.utf8());
+  const std::string sid = "s3";
+  for (int i = 0; i < 2; ++i) EXPECT_TRUE(store.Append(sid, Ev(i)).ok());
+
+  // 锚点：读完这 2 条完整行。
+  std::vector<dsh::Json> first;
+  dsh::SessionStore::ReadCursor cur;
+  bool restarted = false;
+  EXPECT_TRUE(store.ReadFrom(sid, dsh::SessionStore::ReadCursor{}, &first, nullptr, &cur,
+                             &restarted).ok());
+  EXPECT_EQ(first.size(), static_cast<std::size_t>(2));
+  EXPECT_TRUE(cur.offset > 0);
+
+  // 直接往文件末尾追加**半行**（没有换行）：一个合法 JSON 事件，但缺终止符。
+  const std::string name = OnlySessionId(&store);
+  EXPECT_TRUE(!name.empty());
+  const std::string path = store.dir() + "/" + name + ".jsonl";
+  {
+    std::ofstream file(path, std::ios::binary | std::ios::app);
+    file << Ev(2).dump();  // 注意：没有 "\n"
+  }
+
+  // 半行这一轮：offset 必须**停在 2 条完整行之后**（不被半行推进）。
+  std::vector<dsh::Json> mid;
+  dsh::SessionStore::ReadCursor mid_cur;
+  bool mid_restarted = false;
+  EXPECT_TRUE(store.ReadFrom(sid, cur, &mid, nullptr, &mid_cur, &mid_restarted).ok());
+  EXPECT_TRUE(!mid_restarted);  // 仍是增量（锚点哨兵未变）
+  // 关键断言：offset 不因半行而前进 —— 补齐后必须仍从这里续读。
+  EXPECT_EQ(mid_cur.offset, cur.offset);
+  EXPECT_EQ(mid_cur.signature, cur.signature);
+
+  // 补齐换行：现在它才是一条完整事件。
+  {
+    std::ofstream file(path, std::ios::binary | std::ios::app);
+    file << "\n";
+  }
+  std::vector<dsh::Json> tail;
+  dsh::SessionStore::ReadCursor tail_cur;
+  bool tail_restarted = false;
+  EXPECT_TRUE(store.ReadFrom(sid, cur, &tail, nullptr, &tail_cur, &tail_restarted).ok());
+  EXPECT_TRUE(!tail_restarted);  // 增量，不是整份重读
+  // **只**读出这条完整事件，不重复旧的 2 条。
+  EXPECT_EQ(tail.size(), static_cast<std::size_t>(1));
+  if (!tail.empty()) EXPECT_EQ(tail[0].get_int64("seq", -1), static_cast<std::int64_t>(2));
+  // offset 越过这条完整行（前进了一段，且不超过文件大小）。
+  EXPECT_TRUE(tail_cur.offset > cur.offset);
 }

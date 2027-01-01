@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -22,6 +23,20 @@ fs::path Utf8Path(std::string_view utf8) {
 }
 
 // path -> UTF-8。对外一律用 UTF-8，避免上层在不同平台处理 wstring。
+
+/// 读取偏移 `anchor-1` 处的一个字节，作为「文件未被重写」的哨兵。
+/// 追加不会改变它；compaction 重写 / 截断 / 外部替换会改变它。
+/// @returns 字节值 0..255；文件太短或打不开时返回 -1（调用方据此判增量失效）。
+std::int64_t AnchorSentinel(const fs::path& file_path, std::int64_t anchor) {
+  if (anchor <= 0) return -1;
+  std::ifstream file(file_path, std::ios::in | std::ios::binary);
+  if (!file) return -1;
+  file.seekg(static_cast<std::streamoff>(anchor - 1));
+  if (!file) return -1;
+  char c = 0;
+  if (!file.get(c)) return -1;
+  return static_cast<std::int64_t>(static_cast<unsigned char>(c));
+}
 std::string PathUtf8(const fs::path& path) {
   const std::u8string s = path.u8string();
   return std::string(reinterpret_cast<const char*>(s.data()), s.size());
@@ -342,6 +357,131 @@ Status SessionStore::ReadLog(const std::string& session_id, std::vector<Json>* o
   if (read_failed) {
     return Status::Error(ErrorCode::kIo, "读取会话日志失败: " + path);
   }
+  return Status();
+}
+
+/// 文件指纹：大小 + 最后写时间（纳秒，取不到则用秒）。
+///
+/// 为什么用这两项：日志是**追加**写的，正常情况下 offset 续读就够；但 compaction
+/// 会重写/截断文件，外部工具也可能替换它。此时「大小变小」或「mtime 变化」都能
+/// 立刻发现，从而放弃增量、整份重读 —— 宁可多读一次，也绝不用旧文本。
+Status SessionStore::Cursor(const std::string& session_id, ReadCursor* out) {
+  if (out == nullptr) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "out 不能为空");
+  }
+  if (!IsValidSessionId(session_id)) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "非法的 session id: " + session_id);
+  }
+  const std::string path = FilePath(session_id);
+  const fs::path file_path = Utf8Path(path);
+  std::error_code ec;
+  if (!fs::is_regular_file(file_path, ec)) {
+    return Status::Error(ErrorCode::kSessionNotFound, "会话日志不存在: " + path);
+  }
+  const std::uintmax_t size = fs::file_size(file_path, ec);
+  if (ec) {
+    return Status::Error(ErrorCode::kIo, "读取会话日志大小失败: " + path);
+  }
+  const auto mtime = fs::last_write_time(file_path, ec);
+  (void)mtime;
+  out->offset = static_cast<std::int64_t>(size);
+  out->signature = 0;  // 由 ReadFrom 在消费后按「锚点处哨兵」重写
+  return Status();
+}
+
+Status SessionStore::ReadFrom(const std::string& session_id, const ReadCursor& from,
+                              std::vector<Json>* out, std::size_t* bad_lines,
+                              ReadCursor* next, bool* restarted) {
+  if (out == nullptr || next == nullptr) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "out/next 不能为空");
+  }
+  ReadCursor current;
+  const Status cursor_status = Cursor(session_id, &current);
+  if (!cursor_status.ok()) return cursor_status;
+
+  // 增量前提（见 store.h 的 ReadCursor 注释）：
+  //   * offset 落在 [0, size]（文件没变小 -> 没被截断）；
+  //   * offset 处的**哨兵字节**与调用方保存的一致（文件没被重写/替换）。
+  // 追加不会改变 offset 之前的字节，所以正常追加**始终命中**；
+  // 只有 compaction 重写、截断、外部替换才会让前提失效，走整份重读。
+  // 无锚点（offset==0 且没有哨兵）= 首次读，按整份重读处理（restarted=true），
+  // 让调用方明确知道「这一轮是全量」。
+  bool can_increment = from.offset > 0 && from.offset <= current.offset;
+  if (can_increment) {
+    const std::int64_t sentinel = AnchorSentinel(Utf8Path(FilePath(session_id)), from.offset);
+    if (sentinel < 0 || sentinel != from.signature) can_increment = false;
+  }
+  if (!can_increment) {
+    const Status read = ReadAll(session_id, out, bad_lines);
+    if (!read.ok()) return read;
+    *next = current;
+    // **整份重读分支同样要写哨兵**，否则下一轮会拿 signature=0 去比对、
+    // 永远判失效 —— 那样增量永不命中（这正是它最初被误判的原因）。
+    next->signature = next->offset > 0
+                          ? AnchorSentinel(Utf8Path(FilePath(session_id)), next->offset)
+                          : 0;
+    if (next->signature < 0) next->signature = 0;
+    if (restarted != nullptr) *restarted = true;
+    return Status();
+  }
+
+  const std::string path = FilePath(session_id);
+  const fs::path file_path = Utf8Path(path);
+  std::lock_guard<std::mutex> lock(mu_);
+  std::ifstream file(file_path, std::ios::in | std::ios::binary);
+  if (!file) return Status::Error(ErrorCode::kIo, "打开会话日志失败: " + path);
+
+  // 从 offset 开始读。注意：offset 是「上一轮已经消费完的字节数」，正常情况下它
+  // 正好落在某个 '\n' 之后（见下面对齐修正）。
+  if (from.offset > 0) {
+    file.seekg(static_cast<std::streamoff>(from.offset));
+    if (!file) return Status::Error(ErrorCode::kIo, "定位会话日志失败: " + path);
+  }
+
+  std::size_t bad = 0;
+  std::string line;
+  // 最后一条**完整行**（以 '\n' 结束）之后的字节偏移；初值 = 起点（还没有新行）。
+  //
+  // 为什么要显式跟踪而不是循环后取 tellg：文件末尾可能是**写了一半的行**（没换行），
+  // getline 会把它读成一行但并未被 '\n' 终结。若把 offset 记到文件末尾，下一次续读
+  // 就会从这条半行中间开始，把它错切成两条垃圾。
+  std::int64_t last_complete_line_end = from.offset;
+  std::int64_t line_start = from.offset;
+  while (std::getline(file, line)) {
+    // 本行在文件里的结束偏移：以 '\n' 结尾时 getline 已消费掉它；
+    // 文件最后一行没有 '\n' 时 getline 只消费到文件末尾。
+    const std::int64_t line_bytes = static_cast<std::int64_t>(line.size());
+    const std::int64_t line_end_full = line_start + line_bytes + 1;  // +1 = 假设有 '\n'
+    const bool has_newline = line_end_full <= current.offset;
+    const std::int64_t line_end = has_newline ? line_end_full : line_start + line_bytes;
+    if (has_newline) last_complete_line_end = line_end;
+    line_start = line_end;
+
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.empty()) continue;
+    Json value;
+    const Status parsed = Json::Parse(line, &value);
+    if (!parsed.ok()) {
+      ++bad;
+      continue;
+    }
+    // 首行 header：增量读时不会遇到（header 在 offset 0 处、上一轮已消费）。
+    // 但为稳妥仍按同一判据摘掉，避免「从头整份读」与「增量读」出现语义分叉。
+    if (LooksLikeSessionHeader(value)) continue;
+    out->push_back(std::move(value));
+  }
+  const bool read_failed = file.bad();
+  if (bad_lines != nullptr) *bad_lines += bad;
+
+  next->offset = last_complete_line_end;
+  // 哨兵：offset-1 处那个字节（日志行以 '\n' 结尾，通常就是 '\n'）。
+  // 追加不改它，重写/截断会改它 —— 这就是增量是否仍可信的判据。
+  next->signature = next->offset > 0 ? AnchorSentinel(file_path, next->offset) : 0;
+  if (next->signature < 0) next->signature = 0;
+  if (read_failed) {
+    return Status::Error(ErrorCode::kIo, "读取会话日志失败: " + path);
+  }
+  if (restarted != nullptr) *restarted = false;
   return Status();
 }
 

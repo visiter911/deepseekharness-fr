@@ -1,3 +1,9 @@
+# MSVC 跳过：team_board.cc 用 clock_gettime / CLOCK_REALTIME（POSIX 专属），MSVC 无。
+if(MSVC)
+  message(STATUS "MSVC: skipping src/team (Android/Linux only)")
+  return()
+endif()
+
 add_library(dsh_team STATIC
   team_board.cc
   # 原版 dsh-tool-agent-team 的四个工具（team_task_create/list/get/update）。

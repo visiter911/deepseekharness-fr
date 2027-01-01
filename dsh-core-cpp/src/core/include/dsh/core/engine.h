@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -565,6 +566,16 @@ class Engine final {
                                  std::int64_t start, std::int64_t delete_count,
                                  const std::vector<Json>& inserted, bool discard_removed,
                                  std::vector<Json>* removed = nullptr);
+
+  /// **调用方已持 `mu_`** 时落盘一条 `agent/inbox/moved`：把一条消息从一个队列
+  /// 原子地搬到另一个队列（L2 跨进程原子性的落盘半边）。
+  ///
+  /// 与 [InboxSpliceLocked] 的区别是**一个事件改两个队列**：崩溃在事件落盘前 =
+  /// 无变化，落盘后 = 完整迁移，不存在「删了没插」的空洞。折叠侧见
+  /// `dsh::InboxApplyEvent` 的 `agent/inbox/moved` 分支。
+  /// @returns 落盘事件 seq；0 = 会话不存在 / 参数非法 / 源队列里没有该 id。
+  std::int64_t InboxMoveLocked(SessionRuntime* session, const std::string& from,
+                               const std::string& to, const std::string& message_id);
   /// 领取本 step 的消息（原版 ReactLoopInbox.claim）：next-step 全部 + (turn_start 时) next-turn 第一条；
   /// 落盘无 outcome 的 splice（removed 进 claim.pending），返回被领走的消息（next-step → next-turn 顺序）。
   std::vector<Json> InboxClaim(const std::string& session_id, bool turn_start);
@@ -760,20 +771,38 @@ class Engine final {
   // BuildSessionSearchTexts（重新抽字段）。会话几百个、单日志几 MB 时，每次输入
   // 搜索词都要全盘重扫一遍。这里缓存「提取后的可搜索文本」，用
   // (sessionId, folder.cursor()) 做失效键：游标是折叠器的权威进度，日志只追加，
-  // 所以游标变了就说明有新事件 —— 直接重算该条目（不做增量续读，见实现注释）。
+  // 所以游标变了就说明有新事件。
+  //
+  // **增量 + LRU（修订）**：缓存记住上次读盘锚点（`SessionStore::ReadCursor` = 字节
+  // offset + 文件指纹），只读 offset 之后的新行并**追加**文本；文件被 compaction
+  // 重写/截断/替换时指纹变化，`ReadFrom` 整份重读并返回 restarted=true，此时整体
+  // 替换缓存（绝不留旧文本）。淘汰是真正的 LRU：`search_lru_` 双向链，表头最近使用，
+  // 超容量从表尾淘汰。
   //
   // 锁纪律：search_mu_ 只保护这张表，**绝不**在持 mu_ 时取它、也不在持它时取 mu_。
   // 搜索流程因此是「mu_ 内取快照 → 放锁 → search_mu_ 内查缓存 → 放锁 → 读盘/匹配」。
   struct SearchCacheEntry {
-    std::int64_t cursor = -1;
-    std::vector<Json> texts;  // 已抽取的可搜索文本（BuildSessionSearchTexts 的产物）
+    /// 上次读盘锚点（offset + 文件指纹）。
+    SessionStore::ReadCursor cursor;
+    /// 已抽取的可搜索文本（按 Json 存，避免内部头文件依赖索引类型）。
+    std::vector<Json> texts;
   };
   mutable std::mutex search_mu_;
   std::map<std::string, SearchCacheEntry> search_cache_;
-  /// 缓存条数上限。**淘汰策略是按 `sessionId` 字典序丢弃第一条**（`erase(begin())`），
-  /// 不是严格 LRU、也不是「游标最旧优先」—— 实现与这句注释必须一致。
-  /// 对搜索场景够用（上限 256 远大于常见会话数），但不是最优淘汰。
+  /// LRU 链：表头最近使用，表尾最久未用。
+  std::list<std::string> search_lru_;
+  /// 缓存条数上限（`SetSearchCacheCapacity` 可在测试里调小以覆盖淘汰路径）。
   static constexpr std::size_t kSearchCacheMaxEntries = 256;
+  std::size_t search_cache_capacity_ = kSearchCacheMaxEntries;
+
+  /// 测试入口：调整搜索缓存容量（0 = 关闭缓存）。
+  void SetSearchCacheCapacity(std::size_t capacity);
+  /// 测试入口：当前缓存条目数。
+  std::size_t SearchCacheSize() const;
+  /// 调用方须持 search_mu_：从表尾淘汰到容量上限。
+  void TrimSearchCacheLocked();
+  /// 调用方须持 search_mu_：把 session_id 提到 LRU 表头。
+  void TouchSearchCacheLocked(const std::string& session_id);
 
   std::unique_ptr<settings::SettingsStore> settings_;
   std::unique_ptr<schedule::ScheduleStore> schedules_;

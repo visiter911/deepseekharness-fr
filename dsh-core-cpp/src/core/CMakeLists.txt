@@ -1,3 +1,11 @@
+# MSVC 跳过：engine.cc 直接 include pluginhost/{host,event_bus,data_bridge,serialize}.h
+# 并 new pluginhost::PluginHost（51 处引用），在无 quickjs 的平台上无法成立。
+# 根 CMakeLists 已把 core 从 DSH_MODULES 里剔除；这段 guard 用于单独引用本目录时明确报错。
+if(MSVC)
+  message(STATUS "MSVC: skipping src/core (Android/Linux only)")
+  return()
+endif()
+
 add_library(dsh_core_engine STATIC
   engine.cc
   endpoints.cc

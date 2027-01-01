@@ -16,6 +16,20 @@ endif()
 option(DSH_BUILD_TESTS "Build unit tests" ON)
 option(DSH_WERROR "Treat warnings as errors" OFF)
 
+# macOS/MSVC 之外的桌面构建才是本内核的产物目标：Android(Linux) 是主产物，
+# 桌面 Linux 用于开发调试。**Windows/MSVC 从来不是目标平台**——内核里有多处
+# Android/Linux 专用实现（dlopen libcrypto、setpgid、CLOCK_REALTIME、
+# sys/time.h 等），QuickJS 也只在 C99+GNU 扩展下能编。
+#
+# 因此 MSVC 构建走「明确跳过 Android/Linux 专用目标」的路线：能编的照常编
+# （foundation/session/llm/loop/tools/werkflow/... 与 dsh_tests），编不了的
+# 在 configure 期打印 STATUS 明示跳过，而不是让默认构建在编译中途炸掉。
+# 条件**只按 MSVC** 判断：Linux/Android 下这份跳过逻辑完全不生效，行为与之前一致。
+if(MSVC)
+  set(DSH_POSIX_ONLY_REASON "Android/Linux only")
+  message(STATUS "MSVC: desktop MSVC is not a product target; skipping Android/Linux-only targets (see DSH_POSIX_ONLY_REASON)")
+endif()
+
 if(MSVC)
   add_compile_options(/W4 /utf-8 /permissive- /Zc:__cplusplus /EHsc)
   if(DSH_WERROR)
@@ -29,7 +43,11 @@ else()
 endif()
 
 # 第三方：QuickJS 插件宿主引擎（静态库，只有 plugins 模块用到）。
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/quickjs/CMakeLists.txt")
+# MSVC 跳过：QuickJS 是 C99 + GNU 扩展（__attribute__((packed))、sys/time.h），
+# MSVC 编不过，也没有 Windows 产物需要它（Windows 侧真正的内核来自 NDK）。
+if(MSVC)
+  message(STATUS "MSVC: skipping third_party/quickjs (Android/Linux only)")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/quickjs/CMakeLists.txt")
   add_subdirectory("third_party/quickjs")
 endif()
 
@@ -89,17 +107,35 @@ set(DSH_MODULES
   core
 )
 
+# MSVC 下必须跳过的模块（实测编译失败，错误码见右侧注释）：
+#   net        —— src/net/ed25519.cc 用 dlfcn.h / fcntl.h（dlopen 系统 libcrypto）
+#   team       —— src/team/team_board.cc 用 CLOCK_REALTIME / clock_gettime
+#   pluginhost —— PUBLIC 链接 quickjs，且 host.cc 依赖 JSRuntime
+#   recommend  —— PUBLIC 链接 dsh_net（被 net 连带）
+#   core       —— engine.cc 直接 include pluginhost/{host,event_bus,data_bridge,serialize}.h
+# 其余模块（foundation/session/llm/loop/tools/workspace/... 共 17 个）在 MSVC 下照常构建。
+if(MSVC)
+  set(DSH_MSVC_SKIPPED_MODULES net team pluginhost recommend core)
+endif()
+
 foreach(mod ${DSH_MODULES})
-  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/${mod}/CMakeLists.txt")
+  if(MSVC AND mod IN_LIST DSH_MSVC_SKIPPED_MODULES)
+    message(STATUS "MSVC: skipping src/${mod} (Android/Linux only)")
+  elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/${mod}/CMakeLists.txt")
     add_subdirectory("src/${mod}")
   endif()
 endforeach()
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ffi/CMakeLists.txt")
+# FFI 层（共享库）只把 dsh_core_engine 包一层，MSVC 下 engine 不构建，故一并跳过。
+if(MSVC)
+  message(STATUS "MSVC: skipping src/ffi (Android/Linux only)")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ffi/CMakeLists.txt")
   add_subdirectory("src/ffi")
 endif()
 
 # tools/ 里的 smoke 是可执行文件：Android 上不需要（也用不起来），只在桌面构建。
+# MSVC 仍进入 tools/（其中多数探针只链 dsh_llm/dsh_loop/dsh_autoresume/dsh_tools 等可编库），
+# 但链接 dsh_core_engine / quickjs 的探针逐个在 tools/CMakeLists.txt 里按 MSVC 跳过。
 if(NOT ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/CMakeLists.txt")
   add_subdirectory(tools)
 endif()

@@ -77,6 +77,43 @@ class SessionStore final {
   Status ReadLog(const std::string& session_id, std::vector<Json>* out,
                  std::size_t* bad_lines, SessionHeader* header, bool* has_header);
 
+  // ---- L7：增量读盘（session/search 的缓存续读）----
+
+  /// 一次读盘锚点：`offset` = **已消费到的字节数**（下一次从它继续读），
+  /// `signature` = 文件指纹（见下）。两者必须一起保存、一起失效。
+  ///
+  /// 为什么需要 signature：日志理论上只追加，但**compaction 可能重写/截断**文件
+  /// （也可能被外部工具替换）。只凭 offset 续读，遇到「文件变短/内容被改」时会读到
+  /// 错位甚至旧内容。所以每次读之前先比对指纹，不一致就**放弃增量、整份重读**。
+  struct ReadCursor {
+    std::int64_t offset = 0;
+    /// 锚点处的哨兵：`offset > 0` 时是 offset-1 处那个字节的值；0 表示「无锚点」。
+    std::int64_t signature = 0;
+  };
+
+  /// 当前文件的读盘锚点（只 stat，不读内容）。
+  /// @returns 文件不存在时 code=kSessionNotFound。
+  Status Cursor(const std::string& session_id, ReadCursor* out);
+
+  /// 从 [from] 锚点继续读新增的事件。
+  ///
+  /// 语义（增量判定只依赖**锚点处的字节是否还对得上**，不依赖文件大小/时间 ——
+  /// 追加本身就会改变大小与 mtime，用它们做签名会让增量永远失效）：
+  ///   * `from.offset <= 当前文件大小` 且 `from.signature` 与「anchor 处哨兵字节」一致
+  ///     -> 只读 offset 之后的新行（**追加**不会改变 anchor 之前的字节，所以仍命中）；
+  ///   * 否则（文件被 compaction 重写/截断、被外部替换、offset 越界、或 from 为空）
+  ///     -> **整份重读**，`out` 给出全部事件，并在 [restarted] 标记「这次是重读」。
+  ///   * 返回的 [next] 是本轮消费结束时的锚点，调用方直接保存即可。
+  ///
+  /// 为什么 anchor 哨兵足够：日志是**追加**写的，能改变「offset 之前的字节」的操作只有
+  /// 重写/截断/替换 —— 那正是我们要检测的。哨兵取 offset-1 处的那一个字节（日志行以
+  /// '\n' 结尾，offset-1 通常就是 '\n'），重写后极难偶然相等。
+  /// @param bad_lines 累计被跳过的坏行数（可空）。
+  /// @param restarted 输出：是否走了整份重读（true = 增量失效）。
+  Status ReadFrom(const std::string& session_id, const ReadCursor& from,
+                  std::vector<Json>* out, std::size_t* bad_lines, ReadCursor* next,
+                  bool* restarted);
+
   /// 列出目录下所有 session id（去掉 .jsonl 后缀，字典序，已过滤非法文件名）。
   /// 目录尚不存在时返回成功且为空——"没有会话"不是错误。
   Status List(std::vector<std::string>* out);
