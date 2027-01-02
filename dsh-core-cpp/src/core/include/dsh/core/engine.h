@@ -191,7 +191,29 @@ class StreamSink {
   virtual ~StreamSink() = default;
   /// 投递一个文本帧；返回失败表示连接已断，引擎应清理该连接的所有流。
   virtual Status SendText(const std::string& text) = 0;
+  /// 返回指向自己的强引用（传输层用 enable_shared_from_this::shared_from_this）。
+  ///
+  /// Engine 把 sink 存进 followers / connection_streams_ / deferred_sends_ 以及
+  /// 「锁内收集、锁外发送」的局部批次时，用 HoldSink 取强引用保活：连接读线程
+  /// 在 HandleWsClose 之后就会释放自己的 sink，若批次里只剩裸指针，锁外 SendText
+  /// 会打到已析构的 ConnectionSink 上（UAF）。
+  /// 默认返回空 = 不是 shared_ptr 管理的 sink（探针里的栈对象），HoldSink 用不拥有
+  /// 的别名指针兜底，生命周期仍由调用方负责（与改动前一致）。
+  virtual std::shared_ptr<StreamSink> shared_this() { return nullptr; }
 };
+
+/// 引擎内部持有的 sink 强引用类型。
+using SinkPtr = std::shared_ptr<StreamSink>;
+
+/// 取得 sink 的强引用：shared_ptr 管理的 sink（真实传输层 ConnectionSink）返回
+/// 它自己的 shared_ptr；非 shared_ptr 管理的 sink（探针/测试里的栈对象）返回一个
+/// 不拥有的别名指针（deleter 为空），行为与改动前的裸指针一致。
+inline SinkPtr HoldSink(StreamSink* sink) {
+  if (sink == nullptr) return nullptr;
+  SinkPtr owned = sink->shared_this();
+  if (owned) return owned;
+  return SinkPtr(sink, [](StreamSink*) {});
+}
 
 /// 一个会话的运行时状态（事件折叠 + 订阅者）。
 struct SessionRuntime {
@@ -219,7 +241,8 @@ struct SessionRuntime {
   /// 判定注释），所以它们不会出现在本向量里。
   std::vector<Json> pending_wire_events;
   /// 该会话上的 follow 订阅：streamId → sink。
-  std::map<std::string, StreamSink*> followers;
+  /// 持 shared_ptr：AppendEvent 的帧在锁外发送，批次要能把 sink 保活到发送结束。
+  std::map<std::string, SinkPtr> followers;
 };
 
 class Engine final {
@@ -763,7 +786,7 @@ class Engine final {
   /// socket 会永久阻塞，把整把 `mu_` 连同所有 RPC 一起卡死。
   struct DeferredSend {
     std::string session_id;
-    StreamSink* sink = nullptr;
+    SinkPtr sink;
     std::string text;
   };
   /// 待发送的 follower 帧，受 `mu_` 保护；只由 AppendEvent 追加、FlushDeferredSends 取走。
@@ -793,7 +816,8 @@ class Engine final {
   std::size_t title_threads_running_ = 0;
 
   /// connection_key → (streamId → sink)：用于断连清理。
-  std::map<std::string, std::map<std::string, StreamSink*>> connection_streams_;
+  /// 持 shared_ptr：Broadcast* 都是锁内收集 sink、锁外 SendText，批次要保活。
+  std::map<std::string, std::map<std::string, SinkPtr>> connection_streams_;
   /// 每条连接上 $events 流的 streamId（一条连接最多一个）。
   std::map<std::string, std::string> events_streams_;
   std::string event_client_id_;

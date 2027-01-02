@@ -261,8 +261,13 @@ void Engine::ObserveAutoResume(SessionRuntime* session, const SessionEvent& even
 Status Engine::OpenAutoResumeWatch(const std::string& connection_key, StreamSink* sink,
                                    const std::string& stream_id) {
   if (sink == nullptr) return Status::Error(ErrorCode::kArgumentsInvalid, "sink is null");
-  StreamSink* raw = sink;
-  const auto send = [raw](const std::string& text) { (void)raw->SendText(text); };
+  // watcher 的 send 捕获 SinkPtr（不是裸指针）：连接读线程在 HandleWsClose 之后
+  // 会释放自己的 sink；PublishAutoResume 锁外发送时可能已把 send 拷进局部批次，
+  // 强引用把 sink 保活到发送结束。HandleWsClose 也会按 connection_key 摘 watcher。
+  const SinkPtr held = HoldSink(sink);
+  const auto send = [held](const std::string& text) {
+    if (held) (void)held->SendText(text);
+  };
   bool stopping = false;
   {
     std::lock_guard<std::mutex> lock(auto_resume_mu_);
@@ -278,12 +283,12 @@ Status Engine::OpenAutoResumeWatch(const std::string& connection_key, StreamSink
   // ObserveAutoResume 取 auto_resume_mu_，等于把整把 mu_ 一起卡死。
   if (stopping) {
     // 服务没开（或已停）：一帧 end 收尾，客户端据此关流（与原版生成器立即返回同义）。
-    (void)sink->SendText(autoresume::BuildWatchEndFrame(stream_id).dump());
+    (void)held->SendText(autoresume::BuildWatchEndFrame(stream_id).dump());
     return Status();
   }
   // 首帧：完整视图（原版 :180-182 的「打开时先给一帧」）。
   // 与 publish 帧同形，**必须带这条流自己的 streamId**（客户端按它分流）。
-  return sink->SendText(autoresume::BuildWatchFrame(stream_id, AutoResumeView()).dump());
+  return held->SendText(autoresume::BuildWatchFrame(stream_id, AutoResumeView()).dump());
 }
 
 // ---------------------------------------------------------------- 恢复
@@ -492,8 +497,13 @@ void Engine::ResumeOneAutoResume(const std::string& session_id) {
   }
   if (session == nullptr) {
     // 原版 :337-343：标记可能比会话活得久 -> 忘记它，不报告。
-    const bool changed = auto_resume_ != nullptr && auto_resume_->Forget(session_id);
-    (void)changed;
+    // 状态机（auto_resume_）的所有读写都在 auto_resume_mu_ 下（与 Decide / 其它
+    // 恢复 worker 并发改同一张标记表）：这里原来裸调 Forget 是数据竞争。
+    // PersistAutoResume/PublishAutoResume 自己会取锁，必须放在本 block 之外。
+    {
+      std::lock_guard<std::mutex> lock(auto_resume_mu_);
+      if (auto_resume_ != nullptr) (void)auto_resume_->Forget(session_id);
+    }
     PersistAutoResume();
     PublishAutoResume();
     return;

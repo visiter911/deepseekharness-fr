@@ -892,21 +892,51 @@ Status ScheduleStore::Load() {
 // 已持锁的写盘：**调用方已持有 mutex_**，快照直接拷（不再加锁 → 不会重入）。
 Status ScheduleStore::WriteLockedNoRelock() const {
   std::vector<Task> snapshot(tasks_);
-  return WriteSnapshot(snapshot);
+  // 调用方持 mutex_：拷快照并领递增序号（同一把锁下，序号顺序 == 快照先后）。
+  const std::uint64_t seq = ++snapshot_seq_;
+  return WriteSnapshot(snapshot, seq);
 }
 
 // 锁外入口：取一次快照（这是 mutex_ 唯一的加锁点），再交给 WriteSnapshot。
 Status ScheduleStore::WriteLocked() const {
   std::vector<Task> snapshot;
+  std::uint64_t seq = 0;
+  std::function<void()> before_write;
   {
     const std::lock_guard<std::mutex> lock(mutex_);
     snapshot = tasks_;
+    seq = ++snapshot_seq_;
+    before_write = write_before_write_hook_;
   }
-  return WriteSnapshot(snapshot);
+  // 测试钩子：只在锁外调（钩子里可能回调本 store）。生产代码不设置，为空。
+  if (before_write) before_write();
+  // 注意：此处已放掉 mutex_。与持 mutex_ 的 WriteLockedNoRelock 并发时，靠序号
+  // 判断谁新谁旧（见 WriteSnapshot），不会让旧快照覆盖新快照。
+  return WriteSnapshot(snapshot, seq);
 }
 
-Status ScheduleStore::WriteSnapshot(const std::vector<Task>& snapshot) const {
-  // 只做序列化与写盘，锁外执行（1.9.21 审查高 #3 的连带项）。
+void ScheduleStore::SetWriteBeforeWriteHookForTest(std::function<void()> hook) {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  write_before_write_hook_ = std::move(hook);
+}
+
+Status ScheduleStore::WriteSnapshot(const std::vector<Task>& snapshot,
+                                   std::uint64_t snapshot_seq) const {
+  // ---- 写盘串行化 + 旧快照跳过（P1）----
+  //
+  // 锁序：mutex_ → write_mu_。本函数不取 mutex_（纯 IO），所以持 write_mu_ 时不会
+  // 再要 mutex_，不成环。WriteLocked() 已在进本函数前放掉 mutex_，所以它在等
+  // write_mu_ 时不会挡住持 mutex_ 的写者；WriteLockedNoRelock 的调用方持 mutex_
+  // 进本函数等 write_mu_，而 write_mu_ 的持有者（另一个写盘）不再需要 mutex_。
+  //
+  // 旧快照：snapshot_seq < last_write_seq_ 说明另一个写者已经用更新的快照写过/
+  // 尝试写过（包括它先拿到 write_mu_ 的情形），此时直接跳过并返回成功 —— 文件里
+  // 要么已是更新的状态，要么由那一次负责；绝不能拿旧快照覆盖它。
+  std::lock_guard<std::mutex> write_lock(write_mu_);
+  if (snapshot_seq < last_write_seq_) return Status();
+  last_write_seq_ = snapshot_seq;
+
+  // 只做序列化与写盘：不持 mutex_（1.9.21 审查高 #3 的连带项；现在由上面的 write_mu_ 串行化）。
   //
   // 原实现持 mutex_ 一路写文件：写盘是几毫秒到几十毫秒的系统调用，期间任何
   // 其它线程的 schedule/create、list、Find 以及 tick 全被挡住。而 Task 按值

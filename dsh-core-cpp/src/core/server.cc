@@ -417,11 +417,19 @@ MuxAdmission AdmitMuxUpgrade(const HttpRequest& request, const Engine& engine) {
 }
 
 /// 把 Engine 包成 StreamSink：WS 帧经这条路径回写。
-class ConnectionSink final : public StreamSink {
+///
+/// 生命周期：由 ServeConnection 用 make_shared 创建，Engine 的 followers /
+/// connection_streams_ / deferred_sends_ / 广播局部批次都持 shared_ptr 保活；
+/// 同时持有 Connection 的 shared_ptr（Server::connections_ 也持一份），所以即使
+/// 连接读线程已退出并 Close 了连接，锁外发送也不会打到悬垂的 Connection 上
+/// （Close 后 SendText 走 WriteAllWithTimeout 的 closed 检查直接回错误）。
+class ConnectionSink final : public StreamSink,
+                             public std::enable_shared_from_this<ConnectionSink> {
  public:
-  explicit ConnectionSink(Connection* conn) : conn_(conn) {}
+  explicit ConnectionSink(std::shared_ptr<Connection> conn) : conn_(std::move(conn)) {}
 
   Status SendText(const std::string& text) override {
+    if (conn_ == nullptr) return Status::Error(ErrorCode::kDisconnected, "closed");
     WsFrame frame;
     frame.fin = true;
     frame.opcode = WsOpcode::kText;
@@ -436,8 +444,12 @@ class ConnectionSink final : public StreamSink {
     return conn_->WriteAllWithTimeout(bytes.data(), bytes.size(), kSinkWriteTimeoutMs);
   }
 
+  SinkPtr shared_this() override {
+    return std::static_pointer_cast<StreamSink>(shared_from_this());
+  }
+
  private:
-  Connection* conn_;
+  std::shared_ptr<Connection> conn_;
   std::mutex write_mu_;  ///< 多个流的广播可能并发写同一 socket
 };
 
@@ -464,15 +476,16 @@ Status Server::Start() {
         continue;
       }
       const std::string key = "c" + std::to_string(next_key_.fetch_add(1));
-      Connection* raw = conn.get();
       {
+        // shared_ptr 所有权：Server 的 connections_ 持一份；ServeConnection 取一份
+        // 交给 ConnectionSink 持有，保证引擎里可能还活着的 sink 引用不会悬垂。
+        std::shared_ptr<Connection> shared(std::move(conn));
         std::lock_guard<std::mutex> lock(mu_);
-        connections_[key] = std::move(conn);
+        connections_[key] = std::move(shared);
       }
       // 每个连接一条读线程。数量上远小于线程池上限（手机端通常 1-3 条）。
-      readers_.emplace_back([this, key, raw]() {
+      readers_.emplace_back([this, key]() {
         ServeConnection(std::unique_ptr<Connection>(), key);
-        (void)raw;
       });
     }
   });
@@ -494,14 +507,17 @@ void Server::Stop() {
 }
 
 void Server::ServeConnection(std::unique_ptr<Connection>, std::string key) {
-  Connection* conn = nullptr;
+  std::shared_ptr<Connection> conn;
   {
     std::lock_guard<std::mutex> lock(mu_);
     auto it = connections_.find(key);
     if (it == connections_.end()) return;
-    conn = it->second.get();
+    conn = it->second;
   }
-  ConnectionSink sink(conn);
+  if (conn == nullptr) return;
+  // sink 由 shared_ptr 管理：Engine 的订阅容器/延迟发送批次持强引用；sink 自己又
+  // 持有 Connection 的 shared_ptr，所以锁外发送时即使读线程已退出也不会 UAF。
+  std::shared_ptr<ConnectionSink> sink = std::make_shared<ConnectionSink>(conn);
   HttpRequestParser http;
   WsFrameParser ws;
   bool upgraded = false;
@@ -603,7 +619,7 @@ void Server::ServeConnection(std::unique_ptr<Connection>, std::string key) {
                                    &reject_reason)) {
             std::fprintf(stderr, "[trust-fence] reject ws upgrade: %s\n",
                          reject_reason.c_str());
-            RejectUpgrade(conn, 403, "forbidden");
+            RejectUpgrade(conn.get(), 403, "forbidden");
             connection_closing = true;
             break;
           }
@@ -612,7 +628,7 @@ void Server::ServeConnection(std::unique_ptr<Connection>, std::string key) {
           // 与 rejectRemoteStreamUpgrade（stream-server.ts:486-497）逐字一致。
           const MuxAdmission admission = AdmitMuxUpgrade(request, *engine_);
           if (!admission.allowed) {
-            RejectUpgrade(conn, admission.rejection,
+            RejectUpgrade(conn.get(), admission.rejection,
                           admission.rejection == 409 ? "conflict" : "unauthorized");
             connection_closing = true;
             break;
@@ -731,7 +747,7 @@ void Server::ServeConnection(std::unique_ptr<Connection>, std::string key) {
         // 帧处理失败必须回给客户端：早期版本直接忽略返回值，于是
         // 「切换到一个内核不认识的会话」这种错误在界面上完全静默，
         // 用户只觉得「点了没反应」。这里转成一条 error 帧。
-        const Status handled = engine_->HandleWsFrame(key, &sink, frame.payload);
+        const Status handled = engine_->HandleWsFrame(key, sink.get(), frame.payload);
         if (!handled.ok()) {
           Json err(JsonObject{});
           err["code"] = Json(std::string(ErrorCodeName(handled.code())));
@@ -745,7 +761,7 @@ void Server::ServeConnection(std::unique_ptr<Connection>, std::string key) {
             const std::string stream_id = parsed.get_string("streamId");
             if (!stream_id.empty()) error_frame["streamId"] = Json(stream_id);
           }
-          sink.SendText(error_frame.dump());
+          sink->SendText(error_frame.dump());
         }
       } else if (frame.opcode == WsOpcode::kClose) {
         WsFrame reply;

@@ -176,6 +176,11 @@ class ScheduleStore final {
   /// 原子落盘：先写 <file>.tmp 再改名覆盖；失败时不破坏既有文件。
   Status Save() const;
 
+  /// 测试专用：设置「WriteLocked() 取完快照并放掉 mutex_ 之后、写盘之前」的钩子。
+  /// 用于并发回归测试确定性地制造「旧快照晚于新快照写盘」的交错；生产代码不设置。
+  /// 传空函数清除。钩子调用时 mutex_ 已释放，钩子里可以再调本 store 的其它方法。
+  void SetWriteBeforeWriteHookForTest(std::function<void()> hook);
+
   /// @returns 全部任务，保持插入顺序。
   std::vector<Task> All() const;
 
@@ -255,9 +260,32 @@ class ScheduleStore final {
   Status WriteLockedNoRelock() const;
 
   /// 纯写盘：只序列化+落盘，不碰 mutex_。
-  Status WriteSnapshot(const std::vector<Task>& snapshot) const;
+  /// @param snapshot 要写的任务表快照。
+  /// @param snapshot_seq 取快照时在 mutex_ 下领到的序号（见 snapshot_seq_）。
+  /// 写盘在 write_mu_ 下串行；序号比已写过的旧快照直接跳过（防旧快照覆盖新数据）。
+  Status WriteSnapshot(const std::vector<Task>& snapshot,
+                       std::uint64_t snapshot_seq) const;
 
   mutable std::mutex mutex_;
+
+  /// 写盘串行化与「旧快照不覆盖新数据」。
+  ///
+  /// 为什么需要：WriteLocked()/Save() 在 mutex_ 内取完快照就放锁再写盘，两个写者
+  /// 交错时（A 取旧快照 -> B 取新快照并写完 -> A 再写）旧快照会把新数据覆盖掉。
+  /// 这里给每次取快照（在 mutex_ 内）领一个递增序号 snapshot_seq_，写盘时在
+  /// write_mu_ 下检查：序号小于 last_write_seq_（已有更新的快照被写过/尝试过）就跳过。
+  ///
+  /// 锁序：mutex_ → write_mu_。WriteLockedNoRelock 的调用方已持 mutex_，在
+  /// WriteSnapshot 内取 write_mu_；WriteLocked() 在 mutex_ 内只取快照+序号就放锁，
+  /// 之后在 write_mu_ 下写盘（不持 mutex_），所以没有反向边。write_mu_ 下不再取
+  /// mutex_（WriteSnapshot 是纯 IO，不碰任务表），不会成环。
+  mutable std::mutex write_mu_;
+  /// 快照序号，受 mutex_ 保护（每次取写盘快照 +1；序号顺序 == 快照先后）。
+  mutable std::uint64_t snapshot_seq_ = 0;
+  /// 已尝试写盘的最大快照序号，受 write_mu_ 保护。
+  mutable std::uint64_t last_write_seq_ = 0;
+  /// 测试专用钩子，受 mutex_ 保护；WriteLocked() 在锁内拷贝出来、锁外调用。
+  std::function<void()> write_before_write_hook_;
   std::string home_dir_;
   std::vector<Task> tasks_;
   /// 创建时校验 workspace 是否存在（原版 validateTarget：arming 拒 invalid_rule）。

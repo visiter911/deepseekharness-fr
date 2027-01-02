@@ -15,11 +15,13 @@
 //   domain.ts:1151-1169 提醒 framing；runtime.ts:493-502 会话标题命名
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -672,3 +674,62 @@ RUN_TEST(ScheduleTarget_DestroySchedulerInsideFireHook) {
 }
 
 }  // namespace
+
+// ------------------------- 10) 1.9.46 P1：旧快照不得覆盖新快照
+//
+// 旧实现：WriteLocked()/Save() 在 mutex_ 内取完快照就放锁再写盘。两个写者交错
+// （A 取旧快照 -> B 取新快照并写完 -> A 再写）时，A 的旧快照会把 B 的新数据
+// 覆盖掉（lost update）。这里用测试钩子把 A 卡在「取完快照、尚未写盘」的位置，
+// 让 B 先写，再放 A：A 的旧快照必须被序号判断跳过，磁盘上保留 B 的 2 条任务。
+RUN_TEST(ScheduleTarget_StaleSnapshotDoesNotOverwriteNewerWrite) {
+  const fs::path home = TempHome("stale-snapshot");
+  dsh::schedule::ScheduleStore store(home.string());
+  if (!store.Load().ok()) {
+    ExpectEq("load empty home", "failed", "ok");
+    return;
+  }
+  dsh::schedule::Task first;
+  if (!store.Create(MakeRequest("first", 3600), &first).ok()) {
+    ExpectEq("create first", "failed", "ok");
+    return;
+  }
+
+  std::mutex gate_mu;
+  std::condition_variable gate_cv;
+  bool hook_entered = false;
+  bool release = false;
+  store.SetWriteBeforeWriteHookForTest([&]() {
+    std::unique_lock<std::mutex> lk(gate_mu);
+    hook_entered = true;
+    gate_cv.notify_all();
+    gate_cv.wait(lk, [&]() { return release; });
+  });
+
+  // A：Save() 取走 1 条任务的旧快照（序号 2），在钩子处停住。
+  std::thread saver([&store]() { (void)store.Save(); });
+  {
+    std::unique_lock<std::mutex> lk(gate_mu);
+    gate_cv.wait(lk, [&]() { return hook_entered; });
+  }
+
+  // B：再建一条任务（持 mutex_ 写盘，序号 3，2 条任务）——此刻 A 尚未写盘。
+  dsh::schedule::Task second;
+  const dsh::Status created = store.Create(MakeRequest("second", 3600), &second);
+  ExpectEq("create second", created.ok() ? "ok" : created.message(), "ok");
+
+  {
+    std::lock_guard<std::mutex> lk(gate_mu);
+    release = true;
+  }
+  gate_cv.notify_all();
+  saver.join();
+  store.SetWriteBeforeWriteHookForTest(nullptr);
+
+  // 磁盘上必须是 B 写下的 2 条任务；A 的 1 条旧快照不能覆盖它。
+  dsh::schedule::ScheduleStore reopened(home.string());
+  const dsh::Status loaded = reopened.Load();
+  ExpectEq("reload after stale write", loaded.ok() ? "ok" : loaded.message(), "ok");
+  ExpectEq("disk keeps the newer 2-task snapshot",
+           std::to_string(reopened.All().size()), "2");
+  ExpectEq("memory still has 2 tasks", std::to_string(store.All().size()), "2");
+}

@@ -51,7 +51,8 @@ class Server final {
 
   std::mutex mu_;
   /// 活跃连接：key → 连接（Stop 时需要能强制关闭）。
-  std::map<std::string, std::unique_ptr<Connection>> connections_;
+  /// shared_ptr：ConnectionSink 也持一份，锁外发送时连接对象不会悬垂。
+  std::map<std::string, std::shared_ptr<Connection>> connections_;
   std::vector<std::thread> readers_;
 };
 

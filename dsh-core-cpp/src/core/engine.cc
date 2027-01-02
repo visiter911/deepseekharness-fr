@@ -1856,7 +1856,7 @@ void Engine::BroadcastWaterfall(const questions::PendingEvent& pending) {
   //   2. 整段加锁 -> SendText 在持锁状态下写网络，对端不读就永久阻塞，
   //      模型线程卡死，整个会话「发了没反应」。
   // 正确做法是锁内拷贝 sink 指针与 frame，锁外发送。
-  std::vector<std::pair<StreamSink*, std::string>> outgoing;
+  std::vector<std::pair<SinkPtr, std::string>> outgoing;
   {
     std::lock_guard<std::mutex> lock(mu_);
     for (const auto& kv : events_streams_) {
@@ -1889,7 +1889,7 @@ void Engine::BroadcastPluginNeedsRender(const std::string& value_json) {
 
   // 锁内只收集「要发给谁」，锁外再写 socket（同 BroadcastWaterfall：
   // 持锁写网络时对端不读会阻塞，整条事件链路跟着卡死）。
-  std::vector<std::pair<StreamSink*, std::string>> outgoing;
+  std::vector<std::pair<SinkPtr, std::string>> outgoing;
   {
     std::lock_guard<std::mutex> lock(mu_);
     for (const auto& kv : events_streams_) {
@@ -1925,7 +1925,7 @@ void Engine::BroadcastForwardedEvent(const std::string& value_json) {
 
   // 锁内只收集「要发给谁」，锁外再写 socket（同 BroadcastWaterfall：
   // 持锁写网络时对端不读会阻塞，整条事件链路跟着卡死）。
-  std::vector<std::pair<StreamSink*, std::string>> outgoing;
+  std::vector<std::pair<SinkPtr, std::string>> outgoing;
   {
     std::lock_guard<std::mutex> lock(mu_);
     for (const auto& kv : events_streams_) {
@@ -1948,7 +1948,7 @@ void Engine::BroadcastWorkspaceValue(Json value) {
   // workspace/follow 的流记在 connection_streams_ 里（不是会话 followers），
   // 所以按 streamId 前缀识别。锁内只收集「要发给谁」，锁外再写 socket
   // （并发遍历 std::map 会自旋，见 upsert 的历史教训）。
-  std::vector<std::pair<StreamSink*, std::string>> outgoing;
+  std::vector<std::pair<SinkPtr, std::string>> outgoing;
   {
     std::lock_guard<std::mutex> lock(mu_);
     for (const auto& conn : connection_streams_) {
@@ -1982,7 +1982,7 @@ void Engine::BroadcastWorkspaceUpsert(const WorkspaceView* workspace) {
   // session/create 里 AttachSession 触发本函数后，mu_ 再也不被释放，
   // 随后的 session/prompt 永远卡在 lock(mu_)（点击测试里点「发送」就永远转圈）。
   // 所以锁内只收集「要发给谁」，锁外再写 socket。
-  std::vector<std::pair<StreamSink*, std::string>> outgoing;
+  std::vector<std::pair<SinkPtr, std::string>> outgoing;
   {
     std::lock_guard<std::mutex> lock(mu_);
     for (const auto& conn : connection_streams_) {
@@ -2010,7 +2010,7 @@ void Engine::BroadcastChunk(SessionRuntime* session, const Json& chunk) {
   // 锁内只收集 sink（followers 由 mu_ 保护），锁外 SendText：持 mu_ 写 socket 时
   // 对端不读会永久阻塞，把整把 mu_ 与所有 RPC 一起卡死（本次审查 F1）。
   // 调用方**不得**持 mu_ 调用本函数（本函数自己取 mu_ 收集，收集完即放）。
-  std::vector<std::pair<StreamSink*, std::string>> outgoing;
+  std::vector<std::pair<SinkPtr, std::string>> outgoing;
   {
     std::lock_guard<std::mutex> lock(mu_);
     for (const auto& kv : session->followers) {
@@ -2272,18 +2272,34 @@ void Engine::HandleWsClose(const std::string& connection_key) {
   // attachWait 的挂接先与连接一起摘掉：sink 随连接销毁，留着就是悬垂指针。
   // 只摘 claim、不结算提问（原版 timed-wait.ts:52-58 的 release 语义）。
   questions::WaitAttachHub::Instance().DropConnection(connection_key);
-  std::lock_guard<std::mutex> lock(mu_);
-  auto it = connection_streams_.find(connection_key);
-  if (it != connection_streams_.end()) {
-    for (auto& kv : it->second) {
-      // 从各会话的 followers 里摘掉
-      for (auto& s : sessions_) {
-        s.second->followers.erase(kv.first);
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = connection_streams_.find(connection_key);
+    if (it != connection_streams_.end()) {
+      for (auto& kv : it->second) {
+        // 从各会话的 followers 里摘掉
+        for (auto& s : sessions_) {
+          s.second->followers.erase(kv.first);
+        }
+      }
+      connection_streams_.erase(it);
+    }
+    events_streams_.erase(connection_key);
+  }
+  // auto_resume/watch 的订阅也挂在连接上：连接关了要摘掉。否则 watcher 的 send
+  // 回调（现在捕获 SinkPtr）会一直保活已断开的 sink/Connection，既泄漏又让
+  // PublishAutoResume 往死连接写帧。即使 PublishAutoResume 已把 send 拷进局部
+  // 批次（锁外发送），SinkPtr 也会把 sink 保活到那一次 SendText 结束。
+  {
+    std::lock_guard<std::mutex> lock(auto_resume_mu_);
+    for (auto it = auto_resume_watchers_.begin(); it != auto_resume_watchers_.end();) {
+      if (it->second.connection_key == connection_key) {
+        it = auto_resume_watchers_.erase(it);
+      } else {
+        ++it;
       }
     }
-    connection_streams_.erase(it);
   }
-  events_streams_.erase(connection_key);
 }
 
 Status Engine::HandleStreamOpen(const std::string& connection_key, StreamSink* sink,
@@ -2315,7 +2331,8 @@ Status Engine::HandleStreamOpen(const std::string& connection_key, StreamSink* s
       // 原版：重复 open 同一 streamId 是违规。
       return Status::Error(ErrorCode::kArgumentsInvalid, "stream already open: " + stream_id);
     }
-    streams[stream_id] = sink;
+    // 存强引用：Broadcast* 会在锁外 SendText，连接关闭后批次里可能还有这条 sink。
+    streams[stream_id] = HoldSink(sink);
   }
 
   if (endpoint == "$events") return OpenEventsStream(connection_key, sink, stream_id);
@@ -2380,10 +2397,12 @@ Status Engine::HandleStreamOpen(const std::string& connection_key, StreamSink* s
     const Json* args = payload ? payload->find("args") : nullptr;
     const std::string agent_id = args ? args->get_string("agentId") : std::string();
     const std::string call_id = args ? args->get_string("callId") : std::string();
-    StreamSink* raw_sink = sink;
+    // 挂接表可能在连接关闭后的竞态窗口里仍持有 send_text：捕获 SinkPtr（强引用）
+    // 把 sink 保活到发送结束（DropConnection 仍会在 HandleWsClose 里摘掉挂接）。
+    const SinkPtr held_sink = HoldSink(sink);
     // 把「发一帧」绑定到这条流上：挂接表在结算时回调用它补 end。
-    const auto send_text = [raw_sink](const std::string& text) {
-      if (raw_sink != nullptr) (void)raw_sink->SendText(text);
+    const auto send_text = [held_sink](const std::string& text) {
+      if (held_sink) (void)held_sink->SendText(text);
     };
     bool attached = false;
     const Status opened =
@@ -2558,7 +2577,9 @@ Status Engine::OpenSessionFollow(const std::string& connection_key, StreamSink* 
   {
     // followers 的增删由 mu_ 保护（AppendEvent 持 mu_ 遍历它）。
     std::lock_guard<std::mutex> lock(mu_);
-    session->followers[stream_id] = sink;
+    // 存强引用：AppendEvent 只把帧收集进 deferred_sends_，真正 SendText 在锁外；
+    // 期间连接可能已关闭并释放自己的 sink，这里必须保活。
+    session->followers[stream_id] = HoldSink(sink);
   }
   // 帧在锁外发（见 HandleStreamOpen 的「锁纪律」）。
   return sink->SendText(out.dump());
