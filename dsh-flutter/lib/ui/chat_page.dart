@@ -163,11 +163,28 @@ class ChatPage extends StatefulWidget {
   /// 距底不超过它就算「贴底」：切回对话时据此决定停在底部。
   static const double kConversationAttachPx = 8.0;
 
-  /// 流式跟随底部的**匀速**追赶速度（逻辑像素/秒）。
+  /// 跟随底部的**基准**追赶速度（逻辑像素/秒）。
   ///
-  /// 用户建议：把模型输出的突发/停顿滤掉，观感就是「匀速慢慢上滑」。取 72px/s
-  /// （一行约 24px，约 3 行/秒），既跟得上常见输出速度，也不会让画面猛冲。
+  /// 内容停止增长时的回落速度（自适应速度的下限），也是测试的钉值基准：
+  /// 实测输出速度用它做参照，见 [kFollowSpeedScale] / [kFollowMaxPxPerSec]。
   static const double kSmoothFollowPxPerSec = 72;
+
+  /// 自适应速度相对内容增长速度的倍率：追得比长稍快，差距才不会越拉越大。
+  static const double kFollowSpeedScale = 1.2;
+
+  /// 自适应速度上限（逻辑像素/秒）：内容暴涨时也不瞬跳。
+  static const double kFollowMaxPxPerSec = 360;
+
+  /// 自适应速度下限（逻辑像素/秒）：内容停住后仍收敛到底。
+  static const double kFollowMinPxPerSec = 72;
+
+  /// 内容增长速度的 EMA 平滑系数（每帧）：越大越跟手，越小越平滑。
+  static const double kFollowSpeedEma = 0.18;
+
+  /// 内容增长速度的**统计窗口**（秒）：取窗口内 `maxScrollExtent` 的净增长
+  /// 除以窗口时长 —— 比「相邻帧差分」稳（Markdown 排版、思考块追高都是成批
+  /// 长高的，逐帧差分噪声大）。
+  static const double kFollowRateWindowSec = 0.25;
 
   const ChatPage({
     super.key,
@@ -1165,6 +1182,14 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
   int followTicks = 0;
   double lastFollowStepPx = 0;
 
+  /// 当前用于追赶的**自适应**速度（px/秒）。由「内容增长速度」推出来：
+  /// 输出快就追得快、慢就慢，停住时回落到 [ChatPage.kFollowMinPxPerSec]。
+  double followSpeedForTest = ChatPage.kSmoothFollowPxPerSec;
+
+  /// 内容增长速度的 EMA（px/秒），[ChatPage.kFollowSpeedEma] 平滑。
+  double _contentRate = 0;
+  final List<(int, double)> _rateWindow = <(int, double)>[];
+
   /// 每帧回调次数（含 dt<=0 的空转帧），诊断用。
   int followTicksSeen = 0;
 
@@ -1176,7 +1201,9 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
     if (_followBottomFallbackDisabled) return;
     _ticker ??= createTicker(_onAnimTick);
     if (_followFrameActive && _ticker!.isActive) return;
-    if (!_followFrameActive) _followLastElapsed = Duration.zero;
+    if (!_followFrameActive) {
+      _followLastElapsed = Duration.zero;
+    }
     _followFrameActive = true;
     _ticker!.start();
   }
@@ -1247,13 +1274,48 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
     // 循环让追赶永远停在原地）。dt<0 视为整帧跳过。
     if (dt < 0) return;
     final double dtEff = dt > 0 ? dt : 1 / 60.0;
-    final double step = ChatPage.kSmoothFollowPxPerSec * dtEff;
+    // 自适应速度：按最近 `kFollowRateWindowSec` 内 maxScrollExtent 的净增长算
+    // 「模型输出速度」，再用 EMA 平滑；夹在 [min, max] 之间。
+    final double speed = _updateFollowSpeed(elapsed.inMicroseconds, target, dtEff);
+    final double step = speed * dtEff;
     followTicks++;
     lastFollowStepPx = step;
     _followJump(pos, gap < step ? target : pos.pixels + step);
     _debugFollowTickLog?.call(elapsed, pos.pixels, target);
     _debugFollowTrace?.call(pos.pixels);
     // ignore: avoid_print
+  }
+
+  /// 根据「内容增长速度」更新自适应跟随速度，返回本次使用的速度（px/秒）。
+  ///
+  /// * 速率取窗口内 `maxScrollExtent` 的**净增长 / 时长**（抵消逐帧差分噪声），
+  ///   再用 [ChatPage.kFollowSpeedEma] 做 EMA；
+  /// * 目标速度 = 速率 × [ChatPage.kFollowSpeedScale]，夹在
+  ///   [ChatPage.kFollowMinPxPerSec]（停住时仍收敛到底）与
+  ///   [ChatPage.kFollowMaxPxPerSec]（暴涨也不瞬跳）之间。
+  double _updateFollowSpeed(int nowUs, double maxExtent, double dtEff) {
+    _rateWindow.add((nowUs, maxExtent));
+    final int horizonUs =
+        (ChatPage.kFollowRateWindowSec * 1000000).round();
+    while (_rateWindow.length > 2 &&
+        nowUs - _rateWindow.first.$1 > horizonUs) {
+      _rateWindow.removeAt(0);
+    }
+    double rate = 0;
+    if (_rateWindow.length >= 2) {
+      final (int t0, double m0) = _rateWindow.first;
+      final double secs = (nowUs - t0) / 1000000.0;
+      if (secs > 0) rate = (maxExtent - m0) / secs;
+    }
+    if (rate < 0) rate = 0; // 内容变短（收起思考块等）不算「输出加速」
+    _contentRate = _contentRate == 0
+        ? rate
+        : _contentRate + (rate - _contentRate) * ChatPage.kFollowSpeedEma;
+    double speed = _contentRate * ChatPage.kFollowSpeedScale;
+    if (speed < ChatPage.kFollowMinPxPerSec) speed = ChatPage.kFollowMinPxPerSec;
+    if (speed > ChatPage.kFollowMaxPxPerSec) speed = ChatPage.kFollowMaxPxPerSec;
+    followSpeedForTest = speed;
+    return speed;
   }
 
   /// 程序性贴底位移：期间 `_onScroll` 不参与「用户是否上翻」的判定。

@@ -110,14 +110,13 @@ void main() {
     expect(px, isNotEmpty, reason: '必须真的采到样本');
     expect(reversals, 0,
         reason: '贴底过程中位移出现 $reversals 次回退（应对 AnimatedSize 追高误触）');
-    // 1.9.44 起跟随是**匀速**的（kSmoothFollowPxPerSec=72px/s × 16ms ≈ 1.152px/帧），
-    // 不再「同帧贴底」：内容每帧长高一点，落后量 ≈ 每帧增长量；采样末尾有差距
-    // 属正常。这里只要求「差距有上限」（没被内容甩开），再补推一串帧要求收敛。
-    // 帧预算按当前差距算：72px/s × 16ms ≈ 1.152px/帧，帧数 = ceil(gap/step) + 余量。
-    // （只 pump 不加内容即可：追随循环本身是 Ticker 驱动，不再依赖客户端通知。）
-    final double step = ChatPage.kSmoothFollowPxPerSec * 0.016;
+    // 1.9.44+ 跟随速度**自适应**内容增长速度（min 72 / max 360 px/s）：输出快就追得
+    // 快、慢就慢，停住后回落到下限继续收敛。所以不再有「固定步长」，单帧位移
+    // 的上限是极限速度的一帧步长。
+    final double stepMin = ChatPage.kFollowMinPxPerSec * 0.016;
+    final double stepMax = ChatPage.kFollowMaxPxPerSec * 0.016;
     final int budget =
-        ((ctrl.position.maxScrollExtent - ctrl.position.pixels) / step).ceil() +
+        ((ctrl.position.maxScrollExtent - ctrl.position.pixels) / stepMin).ceil() +
             600;
     for (int i = 0; i < budget; i += 1) {
       await tester.pump(const Duration(milliseconds: 16));
@@ -126,8 +125,8 @@ void main() {
     final double gapEnd = ctrl.position.maxScrollExtent - ctrl.position.pixels;
 
 
-    expect(gapEnd, lessThan(step + 1.0),
-        reason: '停止增长后若干帧内必须匀速收敛到一帧步长以内（当前差 $gapEnd px）');
+    expect(gapEnd, lessThan(stepMax + 1.0),
+        reason: '停止增长后若干帧内必须收敛到一帧步长以内（当前差 $gapEnd px）');
     // 内容确实在长高（否则「0 次回退」没有意义）。
     expect(maxes.last, greaterThan(maxes.first + 100),
         reason: 'maxScrollExtent 只涨了 ${maxes.last - maxes.first}px，样本不足');
@@ -139,13 +138,13 @@ void main() {
     }
     // 逐帧不做「差距必须缩小」的断言：思考块 AnimatedSize 追高、Markdown 异步
     // 排版会在一帧里成批长高（实测差距可以从 220px 直接跳到 447px）。真正的
-    // 不变量是**追赶在逐帧推进** —— 位移单调不减、每帧位移不超过匀速步长，
+    // 不变量是**追赶在逐帧推进** —— 位移单调不减、每帧位移不超过极限步长，
     // 以及上面「停止增长后收敛」那条。
     for (int i = 1; i < px.length; i += 1) {
       expect(px[i], greaterThanOrEqualTo(px[i - 1] - 0.5),
           reason: '第 $i 帧出现回退');
-      expect(px[i] - px[i - 1], lessThanOrEqualTo(step + 1.0),
-          reason: '第 $i 帧位移超过匀速步长（又变成瞬跳）');
+      expect(px[i] - px[i - 1], lessThanOrEqualTo(stepMax + 1.0),
+          reason: '第 $i 帧位移超过极限步长（又变成瞬跳）');
     }
   });
 }

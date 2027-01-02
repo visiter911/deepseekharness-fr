@@ -3850,6 +3850,21 @@ class DshClient extends ChangeNotifier {
       if (_attemptId.isNotEmpty && _attemptId != attemptId) {
         _retireAttemptRows(_attemptId, remove: true);
       }
+      // **同一个 attempt 又收到 start**（重连 rebaseline / 宿主补帧）：
+      //
+      // 不能只把 revision/index 归零就接着往下接。行里已经画着「这一轮到目前为止
+      // 的全部正文」，重新从 index 0 追加等于把已写的内容再写一遍 —— 实测就是
+      // 「代码块从某一行起每行成对重复」（1.9.43 实机现象；`r44_stream_dup_e2e_test`
+      // 的 `流中途再收到一帧 start` 用例可以复现）。而水位去重对 start **无效**：
+      // start 会把水位清成 -1，重放的第一条 chunk（index 0）于是必然通过。
+      //
+      // 正解：把这一 attempt 已画出的流式行**摘掉**再重新锚定 —— 从 index 0 开始
+      // 重新画一遍，画面只会出现一份（等同于一次干净的 rebaseline）。
+      // 已经提交成 'a:<seq>' / 'r:<seq>' 持久行的内容不受影响（_retireAttemptRows
+      // 只动 'as:' / 'rs:' 前缀的行）。
+      if (_attemptId == attemptId && _attemptId.isNotEmpty) {
+        _retireAttemptRows(_attemptId, remove: true);
+      }
       // 新 attempt 的起点：锚定 revision 基准并重置稠密序号。
       // 旧实现把 revision 当成会话级 +1 计数，第二轮（revision 从 0 重开）
       // 的第一帧就被判「非稠密」→ 丢掉整帧并清空 attemptId，之后再无 start

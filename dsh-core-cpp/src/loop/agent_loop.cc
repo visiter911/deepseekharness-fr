@@ -1764,17 +1764,26 @@ Status AgentLoop::RunTurn(const std::string& user_text, const std::string& model
       // 不必等整段响应读完 —— 否则用户按停止后还要盯着转圈几十秒。
       model_status = cb_.call_model(
           BuildRequest(model, provider),
-          [&chunks, &cancelled, &delivered_chunk, &attempt_id, &attempt_open,
-           this](const Json& chunk) -> Status {
+          [&chunks, &cancelled, &delivered_chunk, this](const Json& chunk) ->
+              Status {
             if (cancelled()) {
               return Status::Error(ErrorCode::kDisconnected, "cancelled by user");
             }
-            // 0.4：把分片投给**本 attempt** 的帧（上游助理流 chunk 帧）。
-            // attemptId 绑定在当前 attempt 上，所以旧 attempt 的流不会被新 attempt 续写：
-            // 重试会先 settle 旧 attempt（发 end），再由 open_attempt 换新 id。
-            if (attempt_open && !attempt_id.empty() && cb_.attempt_frames.chunk) {
-              cb_.attempt_frames.chunk(attempt_id, chunk);
-            }
+            // **不要**在这里再调 `cb_.attempt_frames.chunk` 去发 chunk 帧。
+            //
+            // 1.9.44 实机抓帧：一条消息收到 342 条 chunk（index 0..341 稠密），
+            // 按类型全部精确 ×2（text-delta 210=105×2、reasoning-delta 122=61×2）
+            // —— 同一段文字被广播了两次。原因就是这里：engine 的 `send_chunk`
+            // 已经拼好帧并 BroadcastChunk（engine.cc:7569-7589），再把 chunk
+            // 交给 loop 时，loop 又经 attempt_frames.chunk 走 engine 的
+            // send_attempt_chunk **二次 BroadcastChunk**；两条路共用同一个
+            // revision/chunk_index 递增器，于是同一内容以连续两个 index 各发一次，
+            // 客户端（水位/稠密序号都合法）只能照单全收 → 正文翻倍。
+            //
+            // 设计分工（engine.cc:9480 的注释）：loop 决定「何时开新 attempt、
+            // 何时结算」，engine 负责「分 id、发 start、发 chunk、发 end」。帧的
+            // 发放点因此**只能有 engine 的 send_chunk 一处**；loop 这里只把 chunk
+            // 累积进 StepChunks（见下面的 `chunks.Consume`）。
             // 只有**用户可见的正文/思考增量**才算「已交付分片」。
             //
             // 0.4 起这个判据**只回答「取消时有没有可见前缀」**，不再拿它拦重试：

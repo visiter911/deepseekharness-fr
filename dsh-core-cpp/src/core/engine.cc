@@ -7024,19 +7024,17 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
     BroadcastChunk(session, start);
     attempt_started = true;
   };
-  // loop 交回的分片 -> 本 attempt 的 chunk 帧（与 call_model 内部那条通路同形）。
-  auto send_attempt_chunk = [&](const std::string& id, const Json& chunk) {
-    if (id.empty() || id != attempt_id || !attempt_started) return;
-    Json frame(JsonObject{});
-    frame["type"] = Json(std::string("chunk"));
-    frame["attemptId"] = Json(id);
-    frame["revision"] = Json(++revision);
-    frame["index"] = Json(chunk_index++);
-    frame["time"] = Json(NowMs());
-    frame["chunk"] = chunk;
-    std::lock_guard<std::mutex> lock(mu_);
-    BroadcastChunk(session, frame);
-  };
+  // **不要**在这里再放第二个 chunk 发放点。
+  //
+  // 历史上这里有一个 `send_attempt_chunk`：loop 把分片交回来后在这里再拼一帧并
+  // BroadcastChunk。它和 call_model 内部的 `send_chunk` 共用同一个 revision/
+  // chunk_index 递增器，于是同一内容以**连续两个 index** 各广播一次 —— 客户端
+  // （水位/稠密序号都判合法）只能照单全收，正文就翻倍。1.9.44 实机抓帧：一条
+  // 消息 342 条 chunk，按类型全部精确 ×2（text-delta 210=105×2、reasoning 122=61×2）。
+  //
+  // 帧的发放点因此**只有** `send_chunk`（见上方 call_model 里的定义）一处：
+  // start 帧在 open_attempt_frames 发、chunk 帧在 send_chunk 发、end 帧在
+  // settle/abandon_attempt_frames 发。三者产物不同，不存在重复。
   // 结算：先 append（seq 由 loop 的 EmitEvent 落盘时确定）再发 end —— 顺序照
   // 上游 settle()：`seq = append(); emit(end{outcome:{kind:'committed', eventType, seq}})`。
   auto settle_attempt_frames = [&](const std::string& id, const std::string& event_type,
@@ -9486,9 +9484,6 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
   cb.attempt_frames.start = [&open_attempt_frames](const std::string& id, int turn,
                                                     int step_number) {
     open_attempt_frames(id, turn, step_number);
-  };
-  cb.attempt_frames.chunk = [&send_attempt_chunk](const std::string& id, const Json& chunk) {
-    send_attempt_chunk(id, chunk);
   };
   cb.attempt_frames.settle = [&settle_attempt_frames](const std::string& id,
                                                       const std::string& event_type,

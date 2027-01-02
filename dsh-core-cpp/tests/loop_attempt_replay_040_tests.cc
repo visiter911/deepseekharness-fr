@@ -476,6 +476,56 @@ RUN_TEST(AttemptReplay040_OneAttemptPerModelCallAcrossSteps) {
   }
 }
 
+RUN_TEST(AttemptReplay040_LoopNeverEmitsChunkFramesItself) {
+  // 1.9.44 实机事故的守卫：一条消息收到 **342** 条 chunk（index 0..341 稠密），
+  // 按类型全部精确 ×2（text-delta 210=105×2、reasoning-delta 122=61×2）。
+  // 根因是**两个发放点**：engine 的 `send_chunk` 已经拼帧并 BroadcastChunk，
+  // loop 又经 `attempt_frames.chunk` 让 engine 再拼一帧广播一次；两者共用同一个
+  // revision/chunk_index 递增器，于是同一内容以连续两个 index 各发一次 ——
+  // 客户端（水位/稠密序号都判合法）只能照单全收，正文翻倍。
+  //
+  // 现在 `AttemptFrames` 里**没有** chunk 回调（agent_loop.h 有说明），帧的发放点
+  // 只剩 engine 的 send_chunk。本用例钉住 loop 的这一侧纪律：
+  //   * 模型吐出的每一条 chunk 只进 attempt_frames **一次**；
+  //   * 序号（revision/index）逐条稠密、无重复条目 —— 「双发」会立刻破坏它。
+  //
+  // 注意：engine.cc 那一路（真实 BroadcastChunk）不在本机可编译范围内（MSVC 上
+  // 编不出 core engine），所以这里只能守住 loop 侧；engine 侧靠「只有一个发送点」
+  // 的代码结构与注释来保证。
+  AttemptFixture f;
+  const dsh::Status st = RunAttemptScenario(&f, "single chunk", /*first_fails=*/false,
+                                            "unused", "stop", 0);
+  EXPECT_TRUE(st.ok());
+  EXPECT_EQ(f.calls, static_cast<std::size_t>(1));
+  EXPECT_EQ(f.frames.start_ids.size(), static_cast<std::size_t>(1));
+  // 一次成功调用至少 2 条 chunk（text-delta + finish）。
+  EXPECT_TRUE(f.frames.chunks.size() >= static_cast<std::size_t>(2));
+  {
+    std::map<std::string, std::int64_t> seen;
+    std::vector<std::string> raw;
+    for (const std::string& entry : f.frames.chunks) {
+      const std::size_t first_colon = entry.find(':');
+      const std::size_t second_colon = entry.find(':', first_colon + 1);
+      EXPECT_TRUE(first_colon != std::string::npos && second_colon != std::string::npos);
+      if (first_colon == std::string::npos || second_colon == std::string::npos) continue;
+      const std::string id = entry.substr(0, first_colon);
+      const std::int64_t revision =
+          std::stoll(entry.substr(first_colon + 1, second_colon - first_colon - 1));
+      const std::int64_t index = std::stoll(entry.substr(second_colon + 1));
+      const std::int64_t next = ++seen[id];
+      EXPECT_EQ(revision, next);   // revision 从 1 起稠密
+      EXPECT_EQ(index, next - 1);  // index 从 0 起连续
+      raw.push_back(entry);
+    }
+    // 不存在两条相同的 (attempt, revision, index)：那是双发的指纹。
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+      for (std::size_t j = i + 1; j < raw.size(); ++j) {
+        EXPECT_TRUE(raw[i] != raw[j]);
+      }
+    }
+  }
+}
+
 RUN_TEST(AttemptReplay040_OutcomeSeqUsesEmitBackfilledSeq) {
   // end{outcome.seq} 必须是**落盘 seq**（接线层回传的那个），不是 loop 自己的计数器值。
   // 上游 settle()：`seq = append(); emit(end{outcome:{kind:'committed', eventType, seq}})`。

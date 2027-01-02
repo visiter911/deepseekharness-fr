@@ -254,7 +254,10 @@ struct LoopCallbacks {
   /// 语义（逐条对齐上游 AssistantStreamAttempt）：
   ///   * 每个 attempt 由接线层分配**独立 attemptId**；本 loop 只调用，不生成 id；
   ///   * `start(attempt_id, turn, step)`              -> 帧 {type:'start', attemptId, revision, turn, step}；
-  ///   * `chunk(attempt_id, chunk)`                   -> 帧 {type:'chunk', attemptId, revision, index, time, chunk}；
+  ///   * chunk 帧**不**由 loop 发：帧 {type:'chunk', attemptId, revision, index, time, chunk}
+  ///     的唯一发放点是 engine 的 `send_chunk`（它拼帧并 BroadcastChunk）。loop 若也
+  ///     发一遍，同一内容会以连续两个 index 各广播一次（1.9.44 实机：342 = 171×2）。
+  ///     所以这里没有 `chunk` 回调 —— 这是刻意的，不是遗漏。
   ///   * `settle(attempt_id, event_type, seq)`        -> 帧 {type:'end', attemptId, revision, index,
   ///        outcome:{kind:'committed', eventType, seq}}，其中 eventType 是
   ///        'assistant/message' 或 'assistant/attempt'、seq 是**那条事件落盘后的 seq**；
@@ -267,7 +270,6 @@ struct LoopCallbacks {
   /// 为空 = 不发 attempt 帧（行为与改动前逐字节一致，便于既有测试不变）。
   struct AttemptFrames {
     std::function<void(const std::string& attempt_id, int turn, int step)> start;
-    std::function<void(const std::string& attempt_id, const Json& chunk)> chunk;
     std::function<void(const std::string& attempt_id, const std::string& event_type,
                        std::int64_t seq)>
         settle;
