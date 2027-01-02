@@ -1000,6 +1000,8 @@ Status Engine::SessionPrompt(const Json& args, Json* value, void* user) {
       }
     }
   }
+  // AppendEvent 只在 mu_ 内收集 follower 帧；上面那段已放锁，这里锁外统一发。
+  e->FlushDeferredSends();
 
   // ---- 0.4 会话标题 LLM 在这里**不**触发 ----
   //

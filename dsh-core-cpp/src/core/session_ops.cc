@@ -56,20 +56,23 @@ Status Engine::SessionRename(const Json& args, Json* value, void* user) {
                          "session title must contain visible characters");
   }
 
-  std::lock_guard<std::mutex> lock(e->mu_);
-  SessionRuntime* session = e->FindSession(session_id);
-  if (session == nullptr) {
-    return Status::Error(ErrorCode::kSessionNotFound, "no such session: " + session_id);
+  {
+    std::lock_guard<std::mutex> lock(e->mu_);
+    SessionRuntime* session = e->FindSession(session_id);
+    if (session == nullptr) {
+      return Status::Error(ErrorCode::kSessionNotFound, "no such session: " + session_id);
+    }
+    SessionEvent event;
+    event.type = "session/title";
+    event.seq = session->folder.cursor() + 1;
+    event.time = NowMs();
+    Json data(JsonObject{});
+    data["title"] = Json(flat);
+    data["source"] = Json(JsonObject{{"kind", Json(std::string("user"))}});
+    event.data = std::move(data);
+    e->AppendEvent(session, std::move(event));
   }
-  SessionEvent event;
-  event.type = "session/title";
-  event.seq = session->folder.cursor() + 1;
-  event.time = NowMs();
-  Json data(JsonObject{});
-  data["title"] = Json(flat);
-  data["source"] = Json(JsonObject{{"kind", Json(std::string("user"))}});
-  event.data = std::move(data);
-  e->AppendEvent(session, std::move(event));
+  e->FlushDeferredSends();
 
   Json out(JsonObject{});
   out["sessionId"] = Json(session_id);
@@ -100,6 +103,7 @@ Status Engine::SessionArchive(const Json& args, Json* value, void* user) {
     event.data = Json(JsonObject{{"archived", Json(true)}});
     e->AppendEvent(session, std::move(event));
   }
+  e->FlushDeferredSends();
   // ---------------- 同步注册表级归档集合（原版 archiveSession 的同一件写入）----------------
   //
   // 上面写的是**会话自己的**事件流（折叠器据此决定列表显隐）；workspace/follow 的
@@ -146,6 +150,7 @@ Status Engine::SessionUnarchive(const Json& args, Json* value, void* user) {
     event.data = Json(JsonObject{{"archived", Json(false)}});
     e->AppendEvent(session, std::move(event));
   }
+  e->FlushDeferredSends();
   // 同步注册表级归档集合（锁外，理由同 SessionArchive）。unarchive **不恢复置顶**
   // （原版 index.ts:671-674：取消归档只动 archived 集合），所以这里只删不补。
   const Status registry = e->SyncWorkspaceArchiveRegistry(session_id, false);
@@ -526,11 +531,17 @@ std::int64_t Engine::InboxSplice(const std::string& session_id, const std::strin
                                  const std::vector<Json>& inserted, bool discard_removed,
                                  std::vector<Json>* removed) {
   if (target != "next-turn" && target != "next-step") return 0;
-  std::lock_guard<std::mutex> lock(mu_);
-  SessionRuntime* session = FindSession(session_id);
-  if (session == nullptr) return 0;
-  return InboxSpliceLocked(session, target, start, delete_count, inserted, discard_removed,
-                           removed);
+  std::int64_t seq = 0;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    SessionRuntime* session = FindSession(session_id);
+    if (session == nullptr) return 0;
+    seq = InboxSpliceLocked(session, target, start, delete_count, inserted, discard_removed,
+                            removed);
+  }
+  // AppendEvent 只在 mu_ 内收集 follower 帧，这里锁外统一发。
+  FlushDeferredSends();
+  return seq;
 }
 
 std::int64_t Engine::InboxSpliceLocked(SessionRuntime* session, const std::string& target,
@@ -632,32 +643,36 @@ std::int64_t Engine::InboxMoveLocked(SessionRuntime* session, const std::string&
 
 std::vector<Json> Engine::InboxClaim(const std::string& session_id, bool turn_start) {
   std::vector<Json> claimed;
-  std::lock_guard<std::mutex> lock(mu_);
-  SessionRuntime* session = FindSession(session_id);
-  if (session == nullptr) return claimed;
-  // 原版 claim(target, turn)：先领 next-step 全部，target=='next-turn' 时再领 next-turn 一条；
-  // 两次都是「无 outcome 的 splice」（removed 进 claim.pending，由随后的 step/start 结清）。
-  auto claim_queue = [&](const char* target, std::size_t count) {
-    if (count == 0) return;
-    const InboxState& inbox = session->folder.inbox();
-    const std::vector<Json>& queue = std::string(target) == "next-turn" ? inbox.next_turn : inbox.next_step;
-    const std::size_t take = std::min(count, queue.size());
-    for (std::size_t i = 0; i < take; ++i) claimed.push_back(queue[i]);
-    if (take == 0) return;
-    Json data(JsonObject{});
-    data["target"] = Json(std::string(target));
-    data["start"] = Json(static_cast<std::int64_t>(0));
-    data["removedCount"] = Json(static_cast<std::int64_t>(take));
-    data["inserted"] = Json(JsonArray{});
-    SessionEvent event;
-    event.type = "agent/inbox/spliced";
-    event.time = NowMs();
-    event.seq = session->folder.cursor() + 1;
-    event.data = std::move(data);
-    AppendEvent(session, std::move(event));
-  };
-  claim_queue("next-step", session->folder.inbox().next_step.size());
-  if (turn_start) claim_queue("next-turn", 1);
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    SessionRuntime* session = FindSession(session_id);
+    if (session == nullptr) return claimed;
+    // 原版 claim(target, turn)：先领 next-step 全部，target=='next-turn' 时再领 next-turn 一条；
+    // 两次都是「无 outcome 的 splice」（removed 进 claim.pending，由随后的 step/start 结清）。
+    auto claim_queue = [&](const char* target, std::size_t count) {
+      if (count == 0) return;
+      const InboxState& inbox = session->folder.inbox();
+      const std::vector<Json>& queue = std::string(target) == "next-turn" ? inbox.next_turn : inbox.next_step;
+      const std::size_t take = std::min(count, queue.size());
+      for (std::size_t i = 0; i < take; ++i) claimed.push_back(queue[i]);
+      if (take == 0) return;
+      Json data(JsonObject{});
+      data["target"] = Json(std::string(target));
+      data["start"] = Json(static_cast<std::int64_t>(0));
+      data["removedCount"] = Json(static_cast<std::int64_t>(take));
+      data["inserted"] = Json(JsonArray{});
+      SessionEvent event;
+      event.type = "agent/inbox/spliced";
+      event.time = NowMs();
+      event.seq = session->folder.cursor() + 1;
+      event.data = std::move(data);
+      AppendEvent(session, std::move(event));
+    };
+    claim_queue("next-step", session->folder.inbox().next_step.size());
+    if (turn_start) claim_queue("next-turn", 1);
+  }
+  // AppendEvent 只在 mu_ 内收集 follower 帧，这里锁外统一发。
+  FlushDeferredSends();
   return claimed;
 }
 
@@ -814,6 +829,8 @@ Status Engine::SessionUpdateQueue(const Json& args, Json* value, void* user) {
       }
     }
   }
+  // AppendEvent/AppendEventLocked 只在 mu_ 内收集 follower 帧，这里锁外统一发。
+  e->FlushDeferredSends();
   Json out(JsonObject{});
   out["accepted"] = Json(true);
   *value = std::move(out);

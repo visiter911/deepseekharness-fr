@@ -293,21 +293,44 @@ Status SessionStore::ReadLog(const std::string& session_id, std::vector<Json>* o
     return Status::Error(ErrorCode::kSessionNotFound, "会话日志不存在: " + path);
   }
 
-  std::lock_guard<std::mutex> lock(mu_);
-  std::ifstream file(file_path, std::ios::in | std::ios::binary);
-  if (!file) {
-    return Status::Error(ErrorCode::kIo, "打开会话日志失败: " + path);
+  // ---- 锁纪律（1.9.46 回归）：SessionStore::mu_ 只护「取字节快照」，**JSON 解析放锁外** ----
+  //
+  // mu_ 是进程内所有会话共用的一把锁：Append 也取它。而调用 ReadAll 的线程往往还持着
+  // Engine::mu_（AppendEvent、MaybeGenerateSessionTitle:3249-3256 每次 user/message 后
+  // 都在 mu_ 内读整份日志、RunPrompt 等）。持着 store 锁逐行 Json::Parse 一个很大的旧会话
+  // 日志，会把别的会话的 Append 卡在 store 锁上，而那个 Append 又握着 Engine::mu_ ——
+  // 所有 RPC / session/follow 一起停摆：用户看到的就是「切回主页后旧会话点不开 / app 卡死」。
+  // 锁序本身不是 ABBA（store 是叶子锁），问题是临界区太长。
+  //
+  // 现在锁内只把文件字节读成内存快照（纯拷贝/页缓存），逐行解析在锁外做。快照语义不变：
+  // 写入方 Append 只在锁内整行追加，所以快照里不会出现别的线程写了一半的行。
+  std::string bytes;
+  bool read_failed = false;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::ifstream file(file_path, std::ios::in | std::ios::binary);
+    if (!file) {
+      return Status::Error(ErrorCode::kIo, "打开会话日志失败: " + path);
+    }
+    bytes.assign(std::istreambuf_iterator<char>(file),
+                 std::istreambuf_iterator<char>());
+    read_failed = file.bad();
   }
 
   std::vector<Json> events;
   std::size_t bad = 0;
-  std::string line;
   bool first_line = true;
   bool seen_header = false;
   SessionHeader parsed_header;
-  while (std::getline(file, line)) {
+  // 等价 std::getline 的切行：'\n' 分隔，文件末尾没有换行的残行也算一行（交给解析器判坏）。
+  std::size_t line_pos = 0;
+  while (line_pos < bytes.size()) {
+    const std::size_t nl = bytes.find('\n', line_pos);
+    const std::size_t line_end = nl == std::string::npos ? bytes.size() : nl;
+    std::string_view line(bytes.data() + line_pos, line_end - line_pos);
+    line_pos = nl == std::string::npos ? bytes.size() : nl + 1;
     // 只去掉 CR：行内其它字节原样交给解析器，别替它猜编码。
-    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
     if (line.empty()) continue;  // 空行通常是截断留下的，不算坏数据
     Json value;
     const Status parsed = Json::Parse(line, &value);
@@ -348,7 +371,7 @@ Status SessionStore::ReadLog(const std::string& session_id, std::vector<Json>* o
     events.push_back(std::move(value));
   }
   // 读失败（不是 EOF）才算 IO 错；已解析的事件仍交出去，避免整段历史一起丢。
-  const bool read_failed = file.bad();
+  // （read_failed 是上面持锁取字节快照时记下的 file.bad()；解析在锁外。）
   out->insert(out->end(), std::make_move_iterator(events.begin()),
               std::make_move_iterator(events.end()));
   if (bad_lines != nullptr) *bad_lines = bad;
@@ -427,19 +450,27 @@ Status SessionStore::ReadFrom(const std::string& session_id, const ReadCursor& f
 
   const std::string path = FilePath(session_id);
   const fs::path file_path = Utf8Path(path);
-  std::lock_guard<std::mutex> lock(mu_);
-  std::ifstream file(file_path, std::ios::in | std::ios::binary);
-  if (!file) return Status::Error(ErrorCode::kIo, "打开会话日志失败: " + path);
+  // 与 ReadLog 同一把锁纪律：锁内只取「从 from.offset 到文件尾」的字节快照，
+  // 逐行 Json::Parse 放到锁外（避免长时间占着 SessionStore::mu_ 把别的会话 Append 卡住）。
+  std::string bytes;
+  bool read_failed = false;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::ifstream file(file_path, std::ios::in | std::ios::binary);
+    if (!file) return Status::Error(ErrorCode::kIo, "打开会话日志失败: " + path);
 
-  // 从 offset 开始读。注意：offset 是「上一轮已经消费完的字节数」，正常情况下它
-  // 正好落在某个 '\n' 之后（见下面对齐修正）。
-  if (from.offset > 0) {
-    file.seekg(static_cast<std::streamoff>(from.offset));
-    if (!file) return Status::Error(ErrorCode::kIo, "定位会话日志失败: " + path);
+    // 从 offset 开始读。注意：offset 是「上一轮已经消费完的字节数」，正常情况下它
+    // 正好落在某个 '\n' 之后（见下面对齐修正）。
+    if (from.offset > 0) {
+      file.seekg(static_cast<std::streamoff>(from.offset));
+      if (!file) return Status::Error(ErrorCode::kIo, "定位会话日志失败: " + path);
+    }
+    bytes.assign(std::istreambuf_iterator<char>(file),
+                 std::istreambuf_iterator<char>());
+    read_failed = file.bad();
   }
 
   std::size_t bad = 0;
-  std::string line;
   // 最后一条**完整行**（以 '\n' 结束）之后的字节偏移；初值 = 起点（还没有新行）。
   //
   // 为什么要显式跟踪而不是循环后取 tellg：文件末尾可能是**写了一半的行**（没换行），
@@ -447,7 +478,13 @@ Status SessionStore::ReadFrom(const std::string& session_id, const ReadCursor& f
   // 就会从这条半行中间开始，把它错切成两条垃圾。
   std::int64_t last_complete_line_end = from.offset;
   std::int64_t line_start = from.offset;
-  while (std::getline(file, line)) {
+  // 等价 std::getline 的切行（'\n' 分隔；末尾无换行的残行也算一行）。
+  std::size_t line_pos = 0;
+  while (line_pos < bytes.size()) {
+    const std::size_t nl = bytes.find('\n', line_pos);
+    const std::size_t line_end_in_buf = nl == std::string::npos ? bytes.size() : nl;
+    std::string_view line(bytes.data() + line_pos, line_end_in_buf - line_pos);
+    line_pos = nl == std::string::npos ? bytes.size() : nl + 1;
     // 本行在文件里的结束偏移：以 '\n' 结尾时 getline 已消费掉它；
     // 文件最后一行没有 '\n' 时 getline 只消费到文件末尾。
     const std::int64_t line_bytes = static_cast<std::int64_t>(line.size());
@@ -457,7 +494,7 @@ Status SessionStore::ReadFrom(const std::string& session_id, const ReadCursor& f
     if (has_newline) last_complete_line_end = line_end;
     line_start = line_end;
 
-    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
     if (line.empty()) continue;
     Json value;
     const Status parsed = Json::Parse(line, &value);
@@ -470,7 +507,6 @@ Status SessionStore::ReadFrom(const std::string& session_id, const ReadCursor& f
     if (LooksLikeSessionHeader(value)) continue;
     out->push_back(std::move(value));
   }
-  const bool read_failed = file.bad();
   if (bad_lines != nullptr) *bad_lines += bad;
 
   next->offset = last_complete_line_end;

@@ -219,13 +219,14 @@ void Scheduler::TickOnce() {
       std::lock_guard<std::mutex> lock(mu_);
       retry_counts_.erase(id);
     }
+    // Advance / SetStatus 内部已经持锁落盘（store.cc 的 WriteLockedNoRelock），
+    // 失败时还会把内存回滚成写前状态；这里再调一次 Save() 就是纯重复写盘，
+    // 去掉它 —— 每次到期触发只落一次盘，Stop() 也不会被第二次写挡住。
     if (outcome == FireOutcome::kOk) {
       store->Advance(id, now_ms);
     } else {
       store->SetStatus(id, "ended");
     }
-    // 落盘失败不回滚内存状态：内存是权威，下一轮成功 Save 会把积压一起写下去。
-    store->Save();
   }
 }
 

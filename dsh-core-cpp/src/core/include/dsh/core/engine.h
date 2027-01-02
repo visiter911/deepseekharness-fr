@@ -418,6 +418,16 @@ class Engine final {
     AppendEvent(session, std::move(event));
   }
 
+  /// 把 AppendEvent 在 `mu_` 内收集到的 follower 帧统一发出去。
+  ///
+  /// **锁契约**：调用方必须**未持 `mu_`**（内部会取 `mu_` 取批）。AppendEvent 的
+  /// 调用方都持 `mu_`，所以 AppendEvent 只把 (sessionId, sink, frameText) 压进
+  /// `deferred_sends_`；释放 `mu_` 之后必须调用本函数。发送在 `flush_mu_` 下
+  /// 串行（保证同一 sink 的帧序），发送失败（含写超时）的 sink 再短锁从该会话的
+  /// followers 摘掉。把 SendText 放在 `mu_` 之外，是为了避免「对端不读 socket →
+  /// 写阻塞 → mu_ 被永久占住 → 所有 RPC 一起卡死」。
+  void FlushDeferredSends();
+
   // ---- 会话自动续跑（rc2 session-auto-resume 的内核等价物）----
   //
   // 原版是 Host 插件：storageDomain 三张表 + host-only 投影 + typert Remote
@@ -747,6 +757,21 @@ class Engine final {
 
   std::mutex mu_;  ///< 保护下面全部容器
   std::map<std::string, std::unique_ptr<SessionRuntime>> sessions_;
+
+  /// AppendEvent 在 `mu_` 内收集、待锁外发送的一条 follower 帧。
+  /// 为什么要延后：AppendEvent 的调用方持 `mu_`，而在锁内 SendText 时对端不读
+  /// socket 会永久阻塞，把整把 `mu_` 连同所有 RPC 一起卡死。
+  struct DeferredSend {
+    std::string session_id;
+    StreamSink* sink = nullptr;
+    std::string text;
+  };
+  /// 待发送的 follower 帧，受 `mu_` 保护；只由 AppendEvent 追加、FlushDeferredSends 取走。
+  std::vector<DeferredSend> deferred_sends_;
+  /// 串行化 FlushDeferredSends 的整批发送：保证同一 sink 的帧顺序，且发送（可能被
+  /// 写超时拖到秒级）不持 `mu_`。锁序固定为 `flush_mu_` → `mu_`；全仓没有持
+  /// `mu_` 再取 `flush_mu_` 的路径（FlushDeferredSends 只由释放 `mu_` 后的调用方调用）。
+  std::mutex flush_mu_;
 
   /// 会话 id -> 标题生成世代号（0.4 会话标题 LLM）：每派发一次 +1，
   /// 后台线程在**写事件前**比对，发现不是自己那一代就放弃 —— 这就是

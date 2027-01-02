@@ -180,7 +180,7 @@ class _DshStateDotState extends State<DshStateDot>
                   // TSX:77：`IconCheckOutlineRegular size={edge - 2}`。
                   size: edge - 2,
                   // CSS：step 档的对勾用 `--dsw-alias-label-primary-foreground`。
-                  color: pal.labelOnColor,
+                  color: pal.labelPrimaryForeground,
                 ),
               )
             : null,

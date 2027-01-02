@@ -802,7 +802,8 @@ class _RemoveBadge extends StatelessWidget {
               path: DshIcons.close,
               viewBox: DshIcons.closeVb,
               size: 12,
-              color: pal.labelOnColor,
+              // 原版 color: --dsw-alias-label-primary-inverted（暗色 nb800）。
+              color: pal.labelPrimaryInverted,
               strokeWidth: 1.6,
             ),
           ),

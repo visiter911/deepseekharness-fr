@@ -429,7 +429,11 @@ class ConnectionSink final : public StreamSink {
     // 服务端方向不加掩码（RFC 6455 §5.1）。
     const std::string bytes = WsEncodeFrame(frame, false);
     std::lock_guard<std::mutex> lock(write_mu_);
-    return conn_->WriteAll(bytes.data(), bytes.size());
+    // 写 socket 必须有上界：广播路径会写 followers（见 Engine::FlushDeferredSends /
+    // BroadcastChunk），对端（同进程 UI）忙或退后台暂时不读时，阻塞写会把调用方
+    // 无限期卡住；超时按 kDisconnected 返回，上层把这条 sink 从 followers 摘掉。
+    constexpr int kSinkWriteTimeoutMs = 2000;
+    return conn_->WriteAllWithTimeout(bytes.data(), bytes.size(), kSinkWriteTimeoutMs);
   }
 
  private:

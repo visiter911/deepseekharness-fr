@@ -409,13 +409,15 @@ class _QuestionPanelState extends State<QuestionPanel> {
               margin: const EdgeInsets.only(top: 2),
               alignment: Alignment.center,
               decoration: BoxDecoration(
-                color: active ? pal.labelPrimary : DshColors.nb100,
+                color: active ? pal.labelPrimary : pal.modulePlatform,
                 borderRadius: BorderRadius.circular(DshRadius.xs),
               ),
               child: Icon(
                 Icons.edit_outlined,
                 size: 12,
-                color: active ? pal.labelOnColor : pal.labelSecondary,
+                color: active
+                    ? pal.labelPrimaryForeground
+                    : pal.labelSecondary,
               ),
             ),
           const SizedBox(width: 8),
@@ -568,7 +570,7 @@ class _PillButton extends StatelessWidget {
     final height = compact ? 28.0 : 36.0;
     final fontSize = compact ? 12.0 : 14.0;
     final fill = pal.dark ? pal.labelPrimary : DshColors.nb1000;
-    final onFill = pal.dark ? DshColors.nb1000 : pal.labelOnColor;
+    final onFill = pal.labelPrimaryForeground;
     return Pressable(
       scale: 0.96,
       child: GestureDetector(
@@ -713,7 +715,7 @@ class _NumberBadge extends StatelessWidget {
       margin: const EdgeInsets.only(top: 2),
       alignment: Alignment.center,
       decoration: BoxDecoration(
-        color: selected ? pal.labelPrimary : DshColors.nb100,
+        color: selected ? pal.labelPrimary : pal.modulePlatform,
         borderRadius: BorderRadius.circular(DshRadius.xs),
       ),
       child: Text(
@@ -722,7 +724,9 @@ class _NumberBadge extends StatelessWidget {
           fontSize: 12,
           height: 18 / 12,
           fontWeight: FontWeight.w500,
-          color: selected ? pal.labelOnColor : pal.labelSecondary,
+          color: selected
+              ? pal.labelPrimaryForeground
+              : pal.labelSecondary,
         ),
       ),
     );
@@ -757,7 +761,8 @@ class _CheckBox extends StatelessWidget {
               ),
             ),
             child: checked
-                ? Icon(Icons.check, size: 12, color: pal.labelOnColor)
+                ? Icon(Icons.check,
+                    size: 12, color: pal.labelPrimaryForeground)
                 : null,
           ),
         ),

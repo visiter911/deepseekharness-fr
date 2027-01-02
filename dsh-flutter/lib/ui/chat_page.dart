@@ -1058,6 +1058,22 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
     final pos = _scroll.position;
     if (!pos.hasContentDimensions) return;
     final gap = pos.maxScrollExtent - pos.pixels;
+    // 用户自己把画面滑回底部（或程序性贴底）时，立刻恢复跟随态：
+    // 早先只在滞回判定里按 `_attachPx` 翻回，而 `_awayFromBottom` 的翻回要等
+    // 一次真正的滚动通知；用户在底部再拖一下反而可能被写成 true。
+    if (!_userInteracting && gap <= _attachPx && _awayFromBottom) {
+      setState(() => _awayFromBottom = false);
+    }
+    // **手指在屏上**时，」离底」不再等 24px 阈值：只要不在贴底位置就立刻脱离
+    // 跟随（并停表）。用户一往下拖，下一帧追平位移就不会再来抢拖拽。
+    if (_userInteracting) {
+      final bool awayNow = gap > _attachPx;
+      if (awayNow != _awayFromBottom) {
+        setState(() => _awayFromBottom = awayNow);
+      }
+      if (awayNow) _stopFollowTicker();
+      return;
+    }
     // 滞回：已离开时用 attachPx 判回归，否则用 detachPx 判离开。
     final away = _awayFromBottom ? gap > _attachPx : gap > _detachPx;
     if (away != _awayFromBottom) {
@@ -1158,6 +1174,21 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
   /// 所以程序性位移期间 `_onScroll` 直接返回，不碰「离底」状态机。
   bool _followJumping = false;
 
+  /// 用户手指是否按在对话列表上 / 正在拖动。
+  ///
+  /// 1.9.45 实机：流式期间**根本拖不动**。根因在这一帧一帧的 `jumpTo`：
+  /// `ScrollPosition.jumpTo` 先 `goIdle()` → `beginActivity(IdleScrollActivity)`
+  /// → `_currentDrag?.dispose(); _currentDrag = null`，Scrollable 的 `_drag`
+  /// 被置空后，该次拖拽后续的 `_handleDragUpdate` 全是 no-op。用户的拖拽在
+  /// 累计越过 24px 脱离阈值之前就被下一帧追平位移掐死了。
+  ///
+  /// 所以：手指一按下去就**立刻**停跟随（不等 24px 阈值），拖拽期间一个
+  /// `jumpTo` 都不发。
+  bool _userTouching = false;
+
+  /// 用户手指是否还在屏幕上（按压期间「内容增长也不跟随」）。
+  bool get _userInteracting => _userTouching;
+
 
   /// 测试钩子：每帧追赶后的像素（只在本字段非空时回调；生产恒为 null）。
   void Function(double pixels)? _debugFollowTrace;
@@ -1203,6 +1234,11 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
     if (_followFrameActive && _ticker!.isActive) return;
     if (!_followFrameActive) {
       _followLastElapsed = Duration.zero;
+      // Ticker 停过再 start，elapsed 从 0 重新计时；上一轮的速率窗口/EMA 用的是
+      // 旧时间基，留着会让 nowUs - t0 为负 → rate 恒 0（重启后的首段输出不再
+      // 加速）。所以重启时把速率状态一并清掉，重新从这次的时间基采样。
+      _rateWindow.clear();
+      _contentRate = 0;
     }
     _followFrameActive = true;
     _ticker!.start();
@@ -1214,6 +1250,29 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
     _ticker?.stop(canceled: true);
   }
 
+  /// 贴底停表后的「帧后复查」是否已挂（去重，避免同帧重复注册）。
+  bool _followRecheckScheduled = false;
+
+  /// 贴底停表后的兜底：每个**实际产生的帧**结束后看一眼离底距离，>0.5 就把匀速
+  /// 追赶重新拉起。它只用 addPostFrameCallback（不 scheduleFrame），所以内容
+  /// 静止时不会有帧、也就不会回调 —— 不会回到「Ticker 每帧空转」的老问题；
+  /// 而流式期间别的动画（思考块 shimmer 等）会产帧，复查照常生效。
+  void _scheduleFollowRecheck() {
+    if (_followRecheckScheduled) return;
+    _followRecheckScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _followRecheckScheduled = false;
+      if (!mounted || _awayFromBottom || _userInteracting) return;
+      if (!_scroll.hasClients) return;
+      if (_scroll.position.maxScrollExtent - _scroll.position.pixels <= 0.5) {
+        // 仍贴底：继续挂着，等下一次（无客户端通知的）布局长高。
+        _scheduleFollowRecheck();
+        return;
+      }
+      _ensureFollowTicker();
+    });
+  }
+
   /// 匀速追赶的帧循环是否在跑。
   ///
   /// 用 [Ticker] 而不是 `addPersistentFrameCallback`：持久帧回调只在「帧被生产」
@@ -1221,6 +1280,10 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
   /// 追赶会一步一停（实测 700 帧只走了两步）。Ticker 会自己 `scheduleFrame`，
   /// 保证「还有差距」时每帧都被调用。
   bool _followFrameActive = false;
+
+  /// 测试用：当前的「上翻」状态（true = 已脱离跟随）。
+  @visibleForTesting
+  bool get awayFromBottomForTest => _awayFromBottom;
 
   /// 诊断用：匀速驱动是否在跑（测试读）。
   @visibleForTesting
@@ -1261,12 +1324,23 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
     }
     if (gap <= 0.5) {
       followIdleFrames++;
-      // 已贴底：停表 + 归一时刻。下一次内容增长把表重新拉起，首帧 dt=0 只
-      // 记录时刻，下一帧就按真实 dt 走 —— 不会「在还在长的内容里空转」。
+      // 已贴底：**停表**（1.9.46 回归修复）。
+      //
+      // 早先这里只 return 不 stop，Ticker 会一直 active：Ticker 自己每帧
+      // scheduleFrame，于是发生过一次流式之后整个 app 永远 60fps 空转
+      // （工具执行/空闲期 hasScheduledFrame 恒真、transientCallback 常驻），
+      // 低端机耗电发热掉帧。贴底时没有要追的位移，没有理由继续排帧。
       if (gap > 0) _followJump(pos, target);
-      // 空转无所谓：追随循环就是「每帧看一眼」，停下来的前提是下一次内容增长
-      // 能重新拉起它 —— 而 `_kickSmoothFollow` 依赖惰性合帧通知，间隔放大的
-      // 情况下并不可靠（实测一整段增长只被看到一次）。所以这里保持运行。
+      // 不是 `_followJump` 起的程序性 jumpTo（回到底部按钮 / 切视图恢复 / 测试的
+      // `ctrl.jumpTo`）也会在越界时留下回弹仿真；贴底停表后没有每帧 jumpTo 去
+      // dispose 它，它下一帧的 setPixels 会在 `_onScroll` 里把「离底 34px」误判成
+      // 用户上翻（实测拖拽回归用例「回到底部恢复跟随」因此失败）。收成 idle。
+      if (!_userInteracting && pos is ScrollPositionWithSingleContext) pos.goIdle();
+      _stopFollowTicker();
+      // 内容也可能在**没有客户端通知**的帧里长高（Markdown 异步排版、字体加载）：
+      // 留一个「帧后再看一眼」的钩子（它自己不排帧，静止时零开销），gap 再出现
+      // 时把表重新拉起。不能用 _kickSmoothFollow 代替：那个会立刻重启 Ticker。
+      _scheduleFollowRecheck();
       return;
     }
     // （Ticker 自己每帧 scheduleFrame；这里只保证 active 标记还在。）
@@ -1318,11 +1392,28 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
     return speed;
   }
 
+  /// 抬手/取消：手势结束。是否恢复跟随由 `_onScroll` 按离底距离决定
+  /// （仍在原位或向上滑都不跟；滑回底部附近才恢复）。
+  void _releaseTouch() {
+    if (!_userTouching) return;
+    _userTouching = false;
+    _onScroll();
+    _kickSmoothFollow();
+  }
+
   /// 程序性贴底位移：期间 `_onScroll` 不参与「用户是否上翻」的判定。
   void _followJump(ScrollPosition pos, double to) {
+    // 用户手指在屏上（按下/拖动/惯性抬手前）一律不位移：`jumpTo` 会把
+    // Scrollable 的当前 drag 对象 dispose 掉，之后整个拖拽手势作废。
+    if (_userInteracting) return;
     _followJumping = true;
     try {
       pos.jumpTo(to);
+      // `jumpTo` 结尾会 `goBallistic(0)`：若此刻越界（贴底时内容刚缩短/回弹 1-2px），
+      // 会起一个回弹仿真。它下一帧 `setPixels` → `_onScroll` 时 `_followJumping` 已
+      // 复位，会被当成「用户上翻」→ 停表、之后再也不跟。程序性贴底不需要惯性，
+      // 显式收成 idle。
+      if (pos is ScrollPositionWithSingleContext) pos.goIdle();
     } finally {
       _followJumping = false;
     }
@@ -1330,13 +1421,16 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
 
   /// 内容增长 / 客户端更新后：确保匀速追赶在跑（不直接跳）。
   void _kickSmoothFollow() {
+    // 手指在屏上时不跟随（否则下一帧的 `jumpTo` 会把正在进行的拖拽掐死）。
+    if (_userInteracting) return;
     if (_awayFromBottom || !_scroll.hasClients) return;
     _ensureFollowTicker();
     // 布局也可能在**没有**客户端更新的帧里发生（Markdown 异步排版、思考块动画
     // 追高、系统字体加载），所以跟随态下每帧结束后再看一眼，确保驱动在跑。
     // 驱动已在跑时这个 hook 是 O(1)，不会引起额外重建。
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _awayFromBottom || !_scroll.hasClients) return;
+      if (!mounted || _userInteracting) return;
+      if (_awayFromBottom || !_scroll.hasClients) return;
       if (_scroll.position.maxScrollExtent - _scroll.position.pixels <= 0.5) return;
       _ensureFollowTicker();
     });
@@ -1352,7 +1446,8 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
   void _followBottom() {
     if (_followBottomFallbackDisabled) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scroll.hasClients) return;
+      if (!mounted || _userInteracting) return;
+      if (!_scroll.hasClients) return;
       final pos = _scroll.position;
       if (!pos.hasContentDimensions) return;
       // 吸附条件是「用户没有主动上翻」。
@@ -3116,7 +3211,16 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
       rowById[rows[i].id] = rows[i];
       rowIndexById[rows[i].id] = i;
     }
-    return ListView.builder(
+    return Listener(
+      // 手指一按下就停跟随（见 `_userTouching`）：必须比拖拽阈值更早，
+      // 否则下一帧的追平 `jumpTo` 会在 24px 之内把这次拖拽掐死。
+      onPointerDown: (PointerDownEvent _) {
+        _userTouching = true;
+        _stopFollowTicker();
+      },
+      onPointerUp: (PointerUpEvent _) => _releaseTouch(),
+      onPointerCancel: (PointerCancelEvent _) => _releaseTouch(),
+      child: ListView.builder(
       controller: _scroll,
       // 内容增长时当帧贴底（详见 _BottomStickyPhysics 的说明）。
       physics: _bottomStickyPhysics(),
@@ -3326,6 +3430,7 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
         );
         return result;
       },
+      ),
     );
   }
 

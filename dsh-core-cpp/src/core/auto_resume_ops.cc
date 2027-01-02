@@ -263,14 +263,23 @@ Status Engine::OpenAutoResumeWatch(const std::string& connection_key, StreamSink
   if (sink == nullptr) return Status::Error(ErrorCode::kArgumentsInvalid, "sink is null");
   StreamSink* raw = sink;
   const auto send = [raw](const std::string& text) { (void)raw->SendText(text); };
+  bool stopping = false;
   {
     std::lock_guard<std::mutex> lock(auto_resume_mu_);
     if (auto_resume_stopping_ || auto_resume_ == nullptr) {
-      // 服务没开（或已停）：一帧 end 收尾，客户端据此关流（与原版生成器立即返回同义）。
-      (void)sink->SendText(autoresume::BuildWatchEndFrame(stream_id).dump());
-      return Status();
+      // 服务没开（或已停）：先记下，锁外发 end 帧（见下方注释）。
+      stopping = true;
+    } else {
+      auto_resume_watchers_[stream_id] = AutoResumeWatcher{connection_key, send};
     }
-    auto_resume_watchers_[stream_id] = AutoResumeWatcher{connection_key, send};
+  }
+  // 帧在锁外发（照 PublishAutoResume 的「锁内收集、锁外发」）：持 auto_resume_mu_
+  // 写 socket 时对端不读会阻塞，而 AppendEvent（持 Engine::mu_）会经
+  // ObserveAutoResume 取 auto_resume_mu_，等于把整把 mu_ 一起卡死。
+  if (stopping) {
+    // 服务没开（或已停）：一帧 end 收尾，客户端据此关流（与原版生成器立即返回同义）。
+    (void)sink->SendText(autoresume::BuildWatchEndFrame(stream_id).dump());
+    return Status();
   }
   // 首帧：完整视图（原版 :180-182 的「打开时先给一帧」）。
   // 与 publish 帧同形，**必须带这条流自己的 streamId**（客户端按它分流）。

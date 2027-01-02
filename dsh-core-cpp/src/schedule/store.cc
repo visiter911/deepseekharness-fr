@@ -991,10 +991,17 @@ std::vector<Task> ScheduleStore::All() const {
 
 std::vector<Task> ScheduleStore::Page(bool has_active_filter, bool active, int limit,
                                       int offset, int* out_total) const {
-  const std::lock_guard<std::mutex> lock(mutex_);
+  // 锁内**只**做一件事：把 tasks_ 拷成快照（Task 是值类型，拷完与 tasks_ 全无关系）。
+  // 筛选 / 排序 / 分页全部在锁外做：Page() 是最热的读取路径（schedule/list 每次列表
+  // 刷新都调），稳定的 stable_sort 若占着 mutex_，会把唤醒线程的写路径一起堵住。
+  std::vector<Task> snapshot;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    snapshot = tasks_;
+  }
   std::vector<Task> selected;
-  selected.reserve(tasks_.size());
-  for (const Task& task : tasks_) {
+  selected.reserve(snapshot.size());
+  for (const Task& task : snapshot) {
     if (has_active_filter && (task.status == "active") != active) continue;
     selected.push_back(task);
   }

@@ -54,10 +54,10 @@ class DshSwitch extends StatelessWidget {
               child: Container(
                 width: 16,
                 height: 16,
-                decoration: const BoxDecoration(
-                  // 两种状态 thumb 都是白色（开态 label-primary-foreground，
-                  // 关态 switch-thumb）；统一取 nb00。
-                  color: DshColors.nb00,
+                decoration: BoxDecoration(
+                  // 开态 label-primary-foreground（暗色 nb1000，否则近白轨道上
+                  // 白 thumb 不可见）；关态 switch-thumb（暗色 nb400）。
+                  color: value ? pal.labelPrimaryForeground : pal.switchThumb,
                   shape: BoxShape.circle,
                 ),
               ),

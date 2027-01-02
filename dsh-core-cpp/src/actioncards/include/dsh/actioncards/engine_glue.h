@@ -71,6 +71,7 @@
       ev.seq = runtime->folder.cursor() + 1; \
       (engine_ptr)->AppendEvent(runtime, ::std::move(ev)); \
     } \
+    (engine_ptr)->FlushDeferredSends(); \
     return ::dsh::Status(); \
   }; \
   variable.origin = [engine_ptr](const ::std::string& sid) -> ::std::string { \
@@ -122,4 +123,3 @@
     (*tool_result)["meta"] = propose_value; \
     return ::dsh::Status(); \
   } while (false)
-

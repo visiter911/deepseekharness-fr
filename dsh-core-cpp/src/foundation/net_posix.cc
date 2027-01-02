@@ -1593,6 +1593,48 @@ class PosixConnection final : public Connection {
     return Status();
   }
 
+  /// 带发送截止时间的写（契约见 include/dsh/core/net.h 的 WriteAllWithTimeout）。
+  ///
+  /// 不切 fd 的 O_NONBLOCK：O_NONBLOCK 属于 open file description，同一条连接上
+  /// 的读线程（ServeConnection 的 ReadSome）也会看到非阻塞语义（见文件顶部
+  /// ScopedNonBlocking 的注释）。改用每次 send 带 MSG_DONTWAIT，缓冲满时 poll
+  /// 到截止时间为止 —— 对读线程零影响。
+  Status WriteAllWithTimeout(const void* buf, std::size_t n, int timeout_ms) override {
+    if (timeout_ms <= 0) return WriteAll(buf, n);
+    if (closed_.load()) return Status::Error(ErrorCode::kDisconnected, "closed");
+    const auto* p = static_cast<const char*>(buf);
+    std::size_t sent = 0;
+    const std::int64_t deadline_ms = MonotonicMs() + timeout_ms;
+    while (sent < n) {
+      const ssize_t put =
+          ::send(sock_.get(), p + sent, n - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+      if (put > 0) {
+        sent += static_cast<std::size_t>(put);
+        continue;
+      }
+      const int err = errno;
+      if (err == EINTR) continue;
+      if (err == EAGAIN || err == EWOULDBLOCK) {
+        const std::int64_t left = deadline_ms - MonotonicMs();
+        if (left <= 0) {
+          return Status::Error(ErrorCode::kDisconnected, "write timeout");
+        }
+        int wait_err = 0;
+        const int wait_ms = static_cast<int>(left < 1000000 ? left : 1000000);
+        const int ready = WaitOne(sock_.get(), true, wait_ms, &wait_err);
+        if (ready == 0) {
+          return Status::Error(ErrorCode::kDisconnected, "write timeout");
+        }
+        if (ready < 0) {
+          return Status::Error(ErrorCode::kDisconnected, ErrText("poll", wait_err));
+        }
+        continue;
+      }
+      return Status::Error(ErrorCode::kDisconnected, ErrText("send", err));
+    }
+    return Status();
+  }
+
   std::string PeerAddress() const override { return peer_; }
 
   void Close() override {

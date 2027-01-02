@@ -68,6 +68,7 @@
       ev.seq = runtime->folder.cursor() + 1;                                      \
       (engine_ptr)->AppendEvent(runtime, std::move(ev));                          \
     }                                                                             \
+    (engine_ptr)->FlushDeferredSends();                                            \
     return ::dsh::Status();                                                       \
   }
 // 一条宏完成「装配 -> 执行 -> 信封」：engine.cc 的 call_tool 里只写这一行。

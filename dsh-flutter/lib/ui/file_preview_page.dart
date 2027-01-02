@@ -736,7 +736,8 @@ class _PlainTextBodyState extends State<_PlainTextBody>
         width: math.min(400, math.max(200, c.maxWidth - 32)),
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
         decoration: BoxDecoration(
-          color: DshColors.nb00,
+          // bg-layer-1：亮色 nb00、暗色 nb875（design-platform.css:181/:333）。
+          color: pal.dark ? DshColors.nb875 : DshColors.nb00,
           borderRadius: BorderRadius.circular(DshRadius.lg),
           border: Border.all(color: pal.borderL2, width: 0.5),
           boxShadow: const <BoxShadow>[

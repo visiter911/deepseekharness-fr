@@ -2036,13 +2036,27 @@ class DshClient extends ChangeNotifier {
         // 已经在途的 `snapshot`/`event` 帧会在切换之后才到达 —— 不校验就会把
         // **旧会话**的快照重放进新会话（清空新行、并推进 _cursor，让新会话真正的
         // 事件被当成重复丢弃）。
+        final Map<String, dynamic> value = asMap(frame['value']);
         final Object? sid = frame['streamId'];
         final String? follow = _followStreamId;
-        if (follow != null && sid is String && sid != follow) {
-          // 只放行“没有 streamId”的帧（少数内部推送不带），带 id 且对不上一律丢。
+        // 审计 #3 要防的是 **session/follow 的内容帧**（snapshot / event /
+        // assistant-stream）：旧 follow 流迟到的那几类帧会把旧会话重放进新会话。
+        // 但同一个 socket 上还有别的流：`events`（waterfall 审批/提问、emit、
+        // kernel/dataChanged、plugin/needsRender）、`workspaces`（baseline/upsert）——
+        // 它们的 streamId 本来就不等于 follow。早先这里「其余流帧一律按 follow id
+        // 校验」，把它们全丢了：审批/提问弹窗永远不出现（模型侧卡在等待）、工作区
+        // 清单与增量全部失效（1.9.41 引入，1.9.46 修）。现在只拦 follow 内容帧。
+        final String vtype =
+            value['type'] is String ? value['type'] as String : '';
+        final bool sessionContent = vtype == 'snapshot' ||
+            vtype == 'event' ||
+            vtype == 'assistant-stream';
+        if (follow != null && sid is String && sid != follow && sessionContent) {
+          // 只放行“没有 streamId”的帧（少数内部推送不带），带 id 且对不上的
+          // session/follow 内容帧一律丢。
           break;
         }
-        _onItem(asMap(frame['value']));
+        _onItem(value);
         break;
       case 'error':
         {
@@ -3057,6 +3071,10 @@ class DshClient extends ChangeNotifier {
         if (text.isEmpty) continue;
         _appendDelta(text, isReasoning);
       }
+      // 水位推进到已铺平的最大 index（= nextIndex-1）：baseline 里的块与之后
+      // 重放 index <= 它 的 chunk 都不该再追加一份。早先水位停在 -1，只靠下面
+      // chunk 分支的 `index < _attemptIndex` 兜底（结果对，但两套判据不一致）。
+      _attemptWatermark = _attemptIndex - 1;
     }
     notifyListeners();
     // 快照落定后再判断「队列非空且没有轮次在跑」——这时 inbox 投影与
@@ -4166,6 +4184,9 @@ class DshClient extends ChangeNotifier {
       _revision = 0;
       _attemptId = '';
       _attemptIndex = 0;
+      // 水位同属 attempt 态：snapshot 会再清一次，但 snapshot 没到之前也不该残留
+      // （同一 attemptId 跨会话重名时，旧水位会把新流的前几个 chunk 当成重复丢掉）。
+      _attemptWatermark = -1;
       _attemptRowId = null;
       _reasoningRowId = null;
       _turnKey = '';

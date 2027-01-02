@@ -67,6 +67,21 @@ class Connection {
   /// 写完整个缓冲。
   virtual Status WriteAll(const void* buf, std::size_t n) = 0;
 
+  /// 带发送截止时间的 WriteAll：最多等 timeout_ms 毫秒把整个缓冲写完，到点返回
+  /// code=kDisconnected 的错误（message 为 "write timeout"）。
+  ///
+  /// 为什么要有它：广播路径（Engine 的 followers / assistant-stream）会在本地
+  /// WS 连接上写帧；对端（同进程 UI）忙或退到后台暂时不读时，阻塞写会把调用方
+  /// 线程无限期卡住。给一个上界，超时就按「这条连接已不可用」处理（摘掉 follower）。
+  ///
+  /// 默认实现退化成三参 WriteAll（忽略截止时间）：与四参 ReadSome 的默认实现同
+  /// 口径，Windows / TLS 实现不在本轮范围（Android 服务端 WS 是 POSIX 明文
+  /// TCP，PosixConnection 有真正的 override）。
+  virtual Status WriteAllWithTimeout(const void* buf, std::size_t n, int timeout_ms) {
+    (void)timeout_ms;
+    return WriteAll(buf, n);
+  }
+
   /// @returns 对端地址的可读描述（日志用），如 "127.0.0.1:54321"。
   virtual std::string PeerAddress() const = 0;
 

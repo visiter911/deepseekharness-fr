@@ -1129,6 +1129,7 @@ Status Engine::Start() {
         AppendEvent(target, std::move(title_event));
       }
     }
+    FlushDeferredSends();
     // 模型可见文本：必须走原版的 framing（domain.ts:1151-1169），
     // 否则模型分不清「用户刚说的」和「到点触发的」，也无法引用 schedule_id。
     const std::string text = schedule::RenderReminderFraming(task);
@@ -1659,17 +1660,18 @@ void Engine::AppendEvent(SessionRuntime* session, SessionEvent event) {
   Json frame(JsonObject{});
   frame["type"] = Json(std::string("item"));
   frame["value"] = std::move(envelope);
-  const std::string text = frame.dump();
 
-  std::vector<StreamSink*> dead;
+  // **锁内只收集、绝不在这里 SendText**：本函数的调用方持 `mu_`，而在锁内写
+  // socket 时对端不读会永久阻塞，整把 `mu_` 连同所有 RPC 一起卡死（本次审查 F1）。
+  // 帧压进 `deferred_sends_`，由最外层释放 `mu_` 之后的 FlushDeferredSends() 发送；
+  // 发送失败的 sink 也在那里短锁摘掉。
   for (auto& kv : session->followers) {
     frame["streamId"] = Json(kv.first);
-    if (!kv.second->SendText(frame.dump()).ok()) dead.push_back(kv.second);
-  }
-  for (StreamSink* sink : dead) {
-    for (auto it = session->followers.begin(); it != session->followers.end();) {
-      if (it->second == sink) it = session->followers.erase(it); else ++it;
-    }
+    DeferredSend pending;
+    pending.session_id = session->session_id;
+    pending.sink = kv.second;
+    pending.text = frame.dump();
+    deferred_sends_.push_back(std::move(pending));
   }
 
   // 插件订阅者的推送（session/event）。
@@ -1745,6 +1747,37 @@ void Engine::AppendEvent(SessionRuntime* session, SessionEvent event) {
     pluginhost::PublishKernelDataChanged(pluginhost::data_kind::kSession,
                                          session->session_id, std::string(),
                                          event.type);
+  }
+}
+
+/// 把 AppendEvent 在 `mu_` 内收集到的 follower 帧发出去（锁外）。
+/// 详见 engine.h 的声明注释：整批发送在 flush_mu_ 下串行，写 socket 不持 mu_；
+/// 失败（含 ConnectionSink 的 2s 写超时）的 sink 短锁从对应会话的 followers 摘掉。
+void Engine::FlushDeferredSends() {
+  // 锁序：flush_mu_ → mu_。全仓没有持 mu_ 再取 flush_mu_ 的路径（调用方都已在
+  // 释放 mu_ 之后调用本函数）。整批发送期间一直持 flush_mu_，保证同一 sink 的帧序：
+  // 若允许两个线程各取一批再并发发送，后一批可能先到。
+  std::lock_guard<std::mutex> flush_lock(flush_mu_);
+  for (;;) {
+    std::vector<DeferredSend> batch;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (deferred_sends_.empty()) return;
+      batch.swap(deferred_sends_);
+    }
+    for (DeferredSend& item : batch) {
+      if (item.sink == nullptr) continue;
+      // 锁外写 socket：写超时由 ConnectionSink::SendText 兜底（有界），不会把 mu_ 拖死。
+      if (item.sink->SendText(item.text).ok()) continue;
+      // 失败：这条 follower 已不可用，短锁按 sink 指针摘掉（与旧实现同一口径）。
+      std::lock_guard<std::mutex> lock(mu_);
+      const auto it = sessions_.find(item.session_id);
+      if (it == sessions_.end()) continue;
+      auto& followers = it->second->followers;
+      for (auto fit = followers.begin(); fit != followers.end();) {
+        if (fit->second == item.sink) fit = followers.erase(fit); else ++fit;
+      }
+    }
   }
 }
 
@@ -1974,9 +2007,19 @@ void Engine::BroadcastChunk(SessionRuntime* session, const Json& chunk) {
   Json frame(JsonObject{});
   frame["type"] = Json(std::string("item"));
   frame["value"] = std::move(inner);
-  for (const auto& kv : session->followers) {
-    frame["streamId"] = Json(kv.first);
-    kv.second->SendText(frame.dump());
+  // 锁内只收集 sink（followers 由 mu_ 保护），锁外 SendText：持 mu_ 写 socket 时
+  // 对端不读会永久阻塞，把整把 mu_ 与所有 RPC 一起卡死（本次审查 F1）。
+  // 调用方**不得**持 mu_ 调用本函数（本函数自己取 mu_ 收集，收集完即放）。
+  std::vector<std::pair<StreamSink*, std::string>> outgoing;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto& kv : session->followers) {
+      frame["streamId"] = Json(kv.first);
+      outgoing.emplace_back(kv.second, frame.dump());
+    }
+  }
+  for (auto& item : outgoing) {
+    if (item.first != nullptr) (void)item.first->SendText(item.second);
   }
 }
 
@@ -3334,6 +3377,7 @@ void Engine::MaybeGenerateSessionTitle(SessionRuntime* session) {
         AppendEvent(target, std::move(title_request_event));
       }
     }
+    FlushDeferredSends();
 
     LlmRequest request;
     request.base_url = route.base_url;
@@ -3466,6 +3510,7 @@ void Engine::MaybeGenerateSessionTitle(SessionRuntime* session) {
       event.data = Json(std::move(data));
       AppendEvent(target, std::move(event));
     }
+    FlushDeferredSends();
   }).detach();
 }
 // ------------------------------------------ 0.4 image_search 的两种内核侧图片输入
@@ -6261,6 +6306,7 @@ bool Engine::PruneToolResultsAtStepBoundary(SessionRuntime* session,
         ev.seq = session->folder.cursor() + 1;
         AppendEvent(session, std::move(ev));
       }
+      FlushDeferredSends();
     }
 
     // ② 替换节点：data 其余字段照抄，只换 message.content（原版 index.ts:165-171）。
@@ -6285,6 +6331,7 @@ bool Engine::PruneToolResultsAtStepBoundary(SessionRuntime* session,
         ev.seq = session->folder.cursor() + 1;
         AppendEvent(session, std::move(ev));
       }
+      FlushDeferredSends();
     }
     std::fprintf(stderr, "[compaction] prune: seq=%lld 码点 %zu -> %zu（省 %zu）\n",
                  static_cast<long long>(plan.seq), plan.stats.chars_before,
@@ -6462,16 +6509,19 @@ bool Engine::AutoCompactAtStepBoundary(SessionRuntime* session) {
   };
   deps.append = [this, session](const dsh::PendingSessionEvent& event,
                                std::int64_t* seq_out) -> Status {
-    std::lock_guard<std::mutex> lock(mu_);
-    SessionEvent ev;
-    ev.type = event.type;
-    ev.time = NowMs();
-    ev.data = event.data;
-    ev.surface_op = event.surface_op;
-    ev.source_event_seqs = event.source_event_seqs;
-    ev.seq = session->folder.cursor() + 1;
-    if (seq_out != nullptr) *seq_out = ev.seq;
-    AppendEvent(session, std::move(ev));
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      SessionEvent ev;
+      ev.type = event.type;
+      ev.time = NowMs();
+      ev.data = event.data;
+      ev.surface_op = event.surface_op;
+      ev.source_event_seqs = event.source_event_seqs;
+      ev.seq = session->folder.cursor() + 1;
+      if (seq_out != nullptr) *seq_out = ev.seq;
+      AppendEvent(session, std::move(ev));
+    }
+    FlushDeferredSends();
     return Status();
   };
   // 依赖注入与手动路径**共用一份构造**（含 summarize 调用链）：自动压缩要真的能
@@ -6521,18 +6571,22 @@ Status Engine::BuildCompactionDeps(SessionRuntime* session, const dsh::CompactSp
   deps->append = [e, session](const dsh::PendingSessionEvent& event,
                              std::int64_t* seq_out) -> Status {
     // 每条事件单独取锁：摘要（秒级）绝不能在持锁期间跑，否则所有 RPC 都被卡住。
-    std::lock_guard<std::mutex> lock(e->mu_);
-    SessionEvent ev;
-    ev.type = event.type;
-    ev.time = NowMs();
-    ev.data = event.data;
-    ev.surface_op = event.surface_op;
-    ev.source_event_seqs = event.source_event_seqs;
-    ev.seq = session->folder.cursor() + 1;
-    if (seq_out != nullptr) *seq_out = ev.seq;
-    // AppendEvent 是**唯一落盘汇聚点**：写盘 + 折叠 + 广播 + 插件订阅一次到位。
-    // 压缩事件因此自动出现在 session/follow 与 $events 上，不需要新流。
-    e->AppendEvent(session, std::move(ev));
+    {
+      std::lock_guard<std::mutex> lock(e->mu_);
+      SessionEvent ev;
+      ev.type = event.type;
+      ev.time = NowMs();
+      ev.data = event.data;
+      ev.surface_op = event.surface_op;
+      ev.source_event_seqs = event.source_event_seqs;
+      ev.seq = session->folder.cursor() + 1;
+      if (seq_out != nullptr) *seq_out = ev.seq;
+      // AppendEvent 是**唯一落盘汇聚点**：写盘 + 折叠 + 广播 + 插件订阅一次到位。
+      // 压缩事件因此自动出现在 session/follow 与 $events 上，不需要新流。
+      e->AppendEvent(session, std::move(ev));
+    }
+    // 锁外发 followers 帧（AppendEvent 只在 mu_ 内收集）。
+    e->FlushDeferredSends();
     return Status();
   };
   // 提供方 id 也是 summarize 的记账字段（compaction/summary.provider），先取出来。
@@ -7020,7 +7074,7 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
     start["revision"] = Json(revision);
     start["turn"] = Json(static_cast<std::int64_t>(turn));
     start["step"] = Json(static_cast<std::int64_t>(step_number));
-    std::lock_guard<std::mutex> lock(mu_);
+    // BroadcastChunk 自己短锁收集 sink、锁外发送；这里不再持 mu_ 调用。
     BroadcastChunk(session, start);
     attempt_started = true;
   };
@@ -7050,7 +7104,7 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
     outcome.emplace_back("eventType", Json(event_type));
     outcome.emplace_back("seq", Json(static_cast<std::int64_t>(seq)));
     end["outcome"] = Json(std::move(outcome));
-    std::lock_guard<std::mutex> lock(mu_);
+    // 不再持 mu_ 调用：BroadcastChunk 自己短锁收集、锁外 SendText。
     BroadcastChunk(session, end);
     attempt_started = false;
   };
@@ -7065,7 +7119,7 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
     JsonObject outcome;
     outcome.emplace_back("kind", Json(std::string("abandoned")));
     end["outcome"] = Json(std::move(outcome));
-    std::lock_guard<std::mutex> lock(mu_);
+    // 不再持 mu_ 调用：BroadcastChunk 自己短锁收集、锁外 SendText。
     BroadcastChunk(session, end);
     attempt_started = false;
   };
@@ -7102,9 +7156,12 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
 
   /// 追加一条引擎自己产生的事件：seq 与落盘都必须在锁内取，否则与折叠器错位。
   auto append_session_event = [this, session](SessionEvent ev) {
-    std::lock_guard<std::mutex> lock(mu_);
-    ev.seq = session->folder.cursor() + 1;
-    AppendEvent(session, std::move(ev));
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      ev.seq = session->folder.cursor() + 1;
+      AppendEvent(session, std::move(ev));
+    }
+    FlushDeferredSends();
   };
 
   LoopCallbacks cb;
@@ -7577,11 +7634,9 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
       frame["revision"] = Json(++revision);
       frame["index"] = Json(chunk_index++);
       frame["chunk"] = chunk;
-      {
-        // BroadcastChunk 要遍历 followers（WS 线程会增删），照 start 帧的写法加锁。
-        std::lock_guard<std::mutex> lock(mu_);
-        BroadcastChunk(session, frame);
-      }
+      // BroadcastChunk 自己短锁收集 sink、锁外 SendText；这里不再持 mu_ 调用
+      // （持 mu_ 写 socket 会被对端不读永久卡死，见本次审查 F1）。
+      BroadcastChunk(session, frame);
       // 同一份 chunk 也交给 AgentLoop：它按 chunk 累积正文与工具调用，
       // 回调返回错误即中止本次模型调用。
       return on_chunk(chunk);
@@ -8872,6 +8927,7 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
         ev.seq = session->folder.cursor() + 1;
         AppendEvent(session, std::move(ev));
       }
+      FlushDeferredSends();
       Json out(JsonObject{});
       out["text"] = Json("Updated todo list: " + std::to_string(pending) +
                          " pending, " + std::to_string(in_progress) +
@@ -9268,11 +9324,16 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
     // emit 跑在模型线程上，会和 WS 线程增删 followers 并发。
     // seq 也在这把锁里现取：AppendEvent 会推进 folder 的 cursor，
     // 自己累加一个计数器迟早与折叠器错位（重连快照会对不上）。
-    std::lock_guard<std::mutex> lock(mu_);
-    ev.seq = session->folder.cursor() + 1;
-    const std::int64_t committed = ev.seq;
-    AppendEvent(session, std::move(ev));
-    // 回传落盘 seq：0.4 attempt end 帧的 outcome.seq 必须是它（见 agent_loop.h 的 emit 注释）。
+    std::int64_t committed = 0;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      ev.seq = session->folder.cursor() + 1;
+      committed = ev.seq;
+      AppendEvent(session, std::move(ev));
+    }
+    // 锁外发 followers 帧；回传落盘 seq：0.4 attempt end 帧的 outcome.seq 必须是它
+    // （见 agent_loop.h 的 emit 注释）。
+    FlushDeferredSends();
     return committed;
   };
 
@@ -9978,9 +10039,12 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
         event.type = "environment/change";
         event.time = NowMs();
         event.data = std::move(data);
-        std::lock_guard<std::mutex> lock(mu_);
-        event.seq = session->folder.cursor() + 1;
-        AppendEvent(session, std::move(event));
+        {
+          std::lock_guard<std::mutex> lock(mu_);
+          event.seq = session->folder.cursor() + 1;
+          AppendEvent(session, std::move(event));
+        }
+        FlushDeferredSends();
       }
     }
   }
@@ -10063,9 +10127,12 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
     data.emplace_back("added", Json(total_added));
     data.emplace_back("removed", Json(total_removed));
     ev.data = Json(JsonObject(std::move(data)));
-    std::lock_guard<std::mutex> lock(mu_);
-    ev.seq = session->folder.cursor() + 1;
-    AppendEvent(session, std::move(ev));
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      ev.seq = session->folder.cursor() + 1;
+      AppendEvent(session, std::move(ev));
+    }
+    FlushDeferredSends();
   }
 
   // ---- 收口：**每个 start 都必须有 end** ----

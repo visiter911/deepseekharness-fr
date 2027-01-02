@@ -288,6 +288,7 @@ struct GoalEventIo {
       ev.seq = runtime->folder.cursor() + 1;                               \
       (engine_ptr)->AppendEvent(runtime, std::move(ev));                   \
     }                                                                      \
+    (engine_ptr)->FlushDeferredSends();                                    \
     return Status();                                                       \
   }
 

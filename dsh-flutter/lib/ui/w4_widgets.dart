@@ -140,7 +140,8 @@ class _BuildVersionBadge extends StatelessWidget {
           fontSize: 6,
           height: 10 / 6,
           fontWeight: FontWeight.w500,
-          color: pal.labelOnColor,
+          // 原版 color: --dsw-alias-label-primary-inverted（暗色 nb800）。
+          color: pal.labelPrimaryInverted,
         ),
       ),
     );

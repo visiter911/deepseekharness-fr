@@ -213,6 +213,20 @@ class DshPalette {
   final Color labelCaption;
   final Color labelOnColor;
 
+  /// --dsw-alias-label-primary-foreground：以 [labelPrimary] 为底时的前景色。
+  ///
+  /// 亮色 labelPrimary 是近黑 → 白字；暗色是近白 → 深字。暗色下不能沿用
+  /// [labelOnColor]（恒白），否则就是白底白字。
+  Color get labelPrimaryForeground =>
+      dark ? DshColors.nb1000 : DshColors.nb00;
+
+  /// --dsw-alias-label-primary-inverted：以 [labelPrimary] 为底时的反色字
+  /// （构建版本角标、附件移除键）。亮色 nb00，暗色 nb800。
+  Color get labelPrimaryInverted => dark ? DshColors.nb800 : DshColors.nb00;
+
+  /// --dsw-alias-switch-thumb：开关关态 thumb。亮色 nb00，暗色 nb400。
+  Color get switchThumb => dark ? DshColors.nb400 : DshColors.nb00;
+
   /// `--dsw-alias-state-business-primary`（选中态、光标、品牌蓝）
   final Color businessPrimary;
 
