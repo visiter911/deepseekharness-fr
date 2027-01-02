@@ -324,6 +324,20 @@ struct LlmRequest {
   /// 实现见 dsh/llm/stream_idle_timeout.h。
   int idle_timeout_ms = 300000;
 
+  /// 取消探针（可为空 = 不检查）。
+  ///
+  /// 为什么需要：流式读的空闲超时看门狗在等待数据时最多等 idle_timeout_ms
+  /// （默认 300000ms = 5 分钟），而 on_delta 里的 cancelled() 只有「下一个 chunk
+  /// 到达」才有机会跑。模型停顿/长思考（或网关 accept 后不回字节）时用户按「停止」
+  /// 就完全没反应。引擎的 call_model 把会话的 cancel_requested 装在这里：
+  ///   * 读等待：StreamIdleTimeout 每 <=100ms 查一次，命中立刻返回 kLlmAborted；
+  ///   * 连接/写请求阶段：openai.cc / anthropic.cc 在 Connect 前后、WriteAll 的
+  ///     每块之间查一次（WriteAllCancellable）。
+  /// 命中后的 kLlmAborted 一路原样上抛（IsLlmFailureCode 认它、不重试）→ call_model
+  /// 非 ok → agent loop 的 cancelled() 分支以 turn/end{kind:"cancelled"} 收尾。
+  /// 为空时不改变原行为（标题生成等后台请求没有用户可见的停止按钮）。
+  std::function<bool()> cancel_probe;
+
   /// 用户自定义的额外请求头（来自设置 models.providers[*].headers 的多行文本）。
   ///
   /// 只增不覆盖：拼装请求时逐条追加到请求头块里，与内核自有头同名（大小写

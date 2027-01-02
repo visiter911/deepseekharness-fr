@@ -699,6 +699,10 @@ Status ReadStatusLine(SocketReader* reader, int* code) {
   for (int attempt = 0; attempt < 4; ++attempt) {
     Status st = reader->ReadLine(&line);
     if (!st) {
+      // LLM 失败码（空闲超时 kLlmTimeout / 用户取消 kLlmAborted）原样上抛：它们是
+      // 正常控制流，不能被归一成可重试的 kTransport（与 openai.cc 的
+      // ClassifyReadError「看门狗给出的 LLM 失败码原样保留」同口径）。
+      if (IsLlmFailureCode(st.code()) && !st.ok()) return st;
       return Status::Error(ErrorCode::kTransport, "anthropic: 读状态行失败: " + st.message());
     }
     if (!line.empty()) break;
@@ -736,6 +740,7 @@ Status ReadHead(SocketReader* reader, ResponseHead* head) {
       std::string line;
       st = reader->ReadLine(&line);
       if (!st) {
+        if (IsLlmFailureCode(st.code()) && !st.ok()) return st;
         return Status::Error(ErrorCode::kTransport, "anthropic: 读响应头失败: " + st.message());
       }
       if (line.empty()) break;
@@ -984,6 +989,12 @@ Status AnthropicClient::Stream(const LlmRequest& req, DeltaCallback on_delta,
   options.tls = endpoint.tls;
   options.tls_server_name = endpoint.tls ? endpoint.host : std::string();
 
+  // 取消探针：连接（最多 kConnectTimeoutMs）之前先查一次；连接成功后、写请求前
+  // 再查一次；读等待由看门狗每 <=100ms 查（见下方 watchdog.SetCancelProbe）。
+  if (req.cancel_probe && req.cancel_probe()) {
+    return Status::Error(ErrorCode::kLlmAborted,
+                         "llm: 已按用户取消中止请求（stream cancelled）");
+  }
   std::unique_ptr<Connection> conn;
   st = Connect(options, &conn);
   if (!st) return st;
@@ -1018,7 +1029,13 @@ Status AnthropicClient::Stream(const LlmRequest& req, DeltaCallback on_delta,
   wire += "connection: close\r\n\r\n";
   wire += body;
 
-  st = conn->WriteAll(wire.data(), wire.size());
+  if (req.cancel_probe && req.cancel_probe()) {
+    return Status::Error(ErrorCode::kLlmAborted,
+                         "llm: 已按用户取消中止请求（stream cancelled）");
+  }
+  // 可取消的整段写（与 openai.cc 共用）：对端不读时 WriteAll 会无限期卡在 send 上，
+  // 分块写并在块间查取消探针；命中返回 kLlmAborted，原样上抛。
+  st = WriteAllCancellable(conn.get(), wire.data(), wire.size(), req.cancel_probe);
   if (!st) return st;
 
   // ---- 空闲超时看门狗接线（与 openai.cc 同一份实现、同一条原版依据）----
@@ -1028,6 +1045,9 @@ Status AnthropicClient::Stream(const LlmRequest& req, DeltaCallback on_delta,
   // TLS 连接不能跨线程 Close（net_posix.cc:1175-1193 的 SSL_free），传 false。
   StreamIdleTimeout watchdog;
   watchdog.Start(std::move(conn), req.idle_timeout_ms, /*cross_thread_close=*/!endpoint.tls);
+  // 取消探针：模型停顿/长思考（对端很久不发字节）时 ReadSome 每 <=100ms 查一次，
+  // 命中立刻返回 kLlmAborted（读循环原样上抛），不必等下一个 chunk 或空闲超时。
+  if (req.cancel_probe) watchdog.SetCancelProbe(req.cancel_probe);
 
   SocketReader reader(&watchdog);
   ResponseHead head;

@@ -780,6 +780,13 @@ class Engine final {
 
   std::mutex mu_;  ///< 保护下面全部容器
   std::map<std::string, std::unique_ptr<SessionRuntime>> sessions_;
+  /// sessions_ 的**结构**小锁（叶子锁）：只保护「按 id 取 / 插入 SessionRuntime*」
+  /// 这一步，与 mu_ 分开。为什么要有它：session/cancel 必须尽量不被别的持 mu_ 的
+  /// 长操作（读盘、广播）拖住，而裸遍历 sessions_ 与并发插入竞争（std::map 节点
+  /// 重平衡时裸读是 UB）。写入方持 mu_ 后再取本锁；拿本锁时不取 mu_（锁序
+  /// mu_ → 本锁）。SessionRuntime 对象从不从 sessions_ 摘除，拿到裸指针后在锁外
+  /// 使用是安全的（与 FindSession 的既有约定一致）。
+  mutable std::mutex sessions_index_mu_;
 
   /// AppendEvent 在 `mu_` 内收集、待锁外发送的一条 follower 帧。
   /// 为什么要延后：AppendEvent 的调用方持 `mu_`，而在锁内 SendText 时对端不读

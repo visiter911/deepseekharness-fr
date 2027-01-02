@@ -1020,6 +1020,12 @@ Status ExchangeJson(const LlmRequest& req, const ExchangeOptions& opts,
   con_opt.tls_server_name = url.host;
   con_opt.timeout_ms = 10000;
 
+  // 取消探针：连接建立（最多 10s）之前先查一次；连接成功后、写请求前再查一次。
+  // 读等待阶段由看门狗每 <=100ms 查（见下方 watchdog.SetCancelProbe）。
+  if (req.cancel_probe && req.cancel_probe()) {
+    return Status::Error(ErrorCode::kLlmAborted,
+                         "llm: 已按用户取消中止请求（stream cancelled）");
+  }
   std::unique_ptr<Connection> conn;
   st = Connect(con_opt, &conn);
   if (!st || !conn) {
@@ -1039,9 +1045,20 @@ Status ExchangeJson(const LlmRequest& req, const ExchangeOptions& opts,
     ~Closer() { if (c != nullptr) c->Close(); }
   } closer{conn};
 
-  st = conn->WriteAll(request_head.data(), request_head.size());
-  if (st) st = conn->WriteAll(opts.body.data(), opts.body.size());
+  if (req.cancel_probe && req.cancel_probe()) {
+    return Status::Error(ErrorCode::kLlmAborted,
+                         "llm: 已按用户取消中止请求（stream cancelled）");
+  }
+  // 可取消的整段写：请求可能很大（长上下文 + 工具声明 + 图片），对端不读时
+  // WriteAll 会无限期卡在 send 上；WriteAllCancellable 分块并在块间查取消探针。
+  st = WriteAllCancellable(conn.get(), request_head.data(), request_head.size(),
+                           req.cancel_probe);
+  if (st.ok()) {
+    st = WriteAllCancellable(conn.get(), opts.body.data(), opts.body.size(),
+                             req.cancel_probe);
+  }
   if (!st) {
+    if (st.code() == ErrorCode::kLlmAborted) return st;
     return Status::Error(ErrorCode::kTransport, "llm: 写请求失败: " + st.message());
   }
 
@@ -1061,6 +1078,9 @@ Status ExchangeJson(const LlmRequest& req, const ExchangeOptions& opts,
   // Close（net_posix.cc:1175-1193 的 SSL_free），传 false 让看门狗自己收尾。
   StreamIdleTimeout watchdog;
   watchdog.Start(std::move(conn), req.idle_timeout_ms, /*cross_thread_close=*/!url.tls);
+  // 取消探针交给看门狗：模型停顿/长思考（对端很久不发字节）时 ReadSome 每
+  // <=100ms 查一次，命中立刻返回 kLlmAborted，不必等下一个 chunk 或空闲超时。
+  if (req.cancel_probe) watchdog.SetCancelProbe(req.cancel_probe);
 
   std::vector<char> buf(kReadChunk);
 

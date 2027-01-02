@@ -1102,7 +1102,15 @@ Status Engine::SessionCancel(const Json& args, Json* value, void* user) {
   if (session_id.empty()) {
     return Status::Error(ErrorCode::kArgumentsInvalid, "sessionId 不能为空");
   }
-  SessionRuntime* session = e->FindSession(session_id);
+  // 按 id 查表只取 sessions_ 的结构小锁（sessions_index_mu_，叶子锁）：不能拿 mu_ ——
+  // 那会被别的线程持 mu_ 的读盘/广播拖住，而「停止」必须最快。裸遍历 sessions_ 与
+  // 并发插入（session/create、子代理）竞争是 UB，所以这里必须取这把小锁。
+  // SessionRuntime 对象从不从 sessions_ 摘除，拿到裸指针后在锁外使用是安全的。
+  SessionRuntime* session = nullptr;
+  {
+    std::lock_guard<std::mutex> index_lock(e->sessions_index_mu_);
+    session = e->FindSession(session_id);
+  }
   if (session == nullptr) {
     return Status::Error(ErrorCode::kSessionNotFound, "会话不存在：" + session_id);
   }

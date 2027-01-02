@@ -69,7 +69,8 @@ publish_to: 'none'
 # 1.9.45+66：流式上滑速度随模型输出速度自适应；修内核 chunk 双发（同一 chunk 以不同 index 广播两次 → 正文重复）；同 attempt start 重放先摘行重画
 # 1.9.47+68：1.9.46 锁改动的后续 P1 —— sink 改 shared_ptr 保活（deferred_sends_/锁外 SendText 不再悬垂）、Forget 加 auto_resume_mu_、schedule 写盘串行化（write_mu_ + 快照序号防旧快照覆盖新数据）
 # 1.9.46+67：修流式时无法上翻（jumpTo 掐死拖拽）、贴底后 Ticker 不停（永久 60fps）；修 item 帧 streamId 过滤把审批/提问/workspace 帧全丢（→ 执行命令卡在审批 10 分钟）；锁外发 follower 帧 + 2s 写超时（mu_ 持锁写阻塞 socket 死锁环）；SessionStore 解析移出全局锁；暗色模式补 3 个语义色修白底白字
-version: 1.9.47+68
+# 1.9.48+69：终止优先 —— LLM 流式读等待加取消探针（StreamIdleTimeout 每 100ms 查一次，命中立刻 kLlmAborted）；openai/anthropic 连接/写阶段与压缩摘要 LLM 也接探针；SessionCancel 的 FindSession 用独立叶子锁不再数据竞争
+version: 1.9.48+69
 
 environment:
   sdk: ^3.14.0

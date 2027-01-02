@@ -113,6 +113,10 @@ add_executable(dsh_tests
   # （WaterfallBroker::CancelPendingForAgent：审批 kCancelled fail-closed、提问 kForbidden、
   # 只取消目标 agent、结算即摘除、迟到回执 kNotFound）。被测是 dsh_questions 的真实实现。
   waterfall_cancel_tests.cc
+  # 1.9.47（cancel-priority）：LLM 流式等待对 session/cancel 的响应
+  # （StreamIdleTimeout 取消探针 -> kLlmAborted；OpenAI/Anthropic Stream 用只 accept
+  # 不回字节的 loopback 服务验证 200ms 内返回；无探针时 idle timeout 仍是 kLlmTimeout）。
+  llm_cancel_probe_tests.cc
 )
 # dsh_llm 只为 include 其公开头（openai.h 的 EndpointPathFor 是 inline，不需要链接实现）。
 # dsh_wire 只依赖 dsh_foundation（1.9.21 审查 #8 的 WS 帧长/分片上限测试在这里跑）。

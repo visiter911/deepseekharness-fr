@@ -16,6 +16,7 @@
 //   * 超时不再 Close 连接（net.h:52-53 承诺超时后同一连接仍可继续读）。
 #include "dsh/llm/stream_idle_timeout.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace dsh {
@@ -261,8 +262,19 @@ Status StreamIdleTimeout::ReadSome(void* buf, std::size_t n, std::size_t* out_n)
           "llm: 流式读空闲超时：连续 " + std::to_string(timeout_ms_) +
               "ms 未收到任何数据（相邻两个分片之间的空闲上限）");
     }
+    // 取消探针：模型停顿/长思考时对端可能很久不发一个字节。只靠 on_delta 里的
+    // cancelled() 要等下一个 chunk 才看得到；这里把等待切成 <=kCancelPollMs 的片，
+    // 每片查一次探针，命中就立刻放弃本次读（不关连接、不置 timed_out_）。
+    // 返回 kLlmAborted：读循环原样上抛 → call_model 非 ok → agent loop 的
+    // cancelled() 分支以 turn/end{kind:"cancelled"} 收尾。
+    if (cancel_probe_ && cancel_probe_()) {
+      state_->demand_active = false;
+      return Status::Error(ErrorCode::kLlmAborted,
+                           "llm: 已按用户取消中止流式读（stream cancelled）");
+    }
+    const std::int64_t wake_ms = std::min(deadline_ms, NowMs() + kCancelPollMs);
     state_->cv.wait_until(lock, std::chrono::steady_clock::time_point(
-                                    std::chrono::milliseconds(deadline_ms)));
+                                    std::chrono::milliseconds(wake_ms)));
   }
 }
 
@@ -293,5 +305,43 @@ void StreamIdleTimeout::Stop() {
 }
 
 StreamIdleTimeout::~StreamIdleTimeout() { Stop(); }
+
+Status WriteAllCancellable(Connection* conn, const void* data, std::size_t n,
+                           const std::function<bool()>& cancel_probe) {
+  if (conn == nullptr) {
+    return Status::Error(ErrorCode::kArgumentsInvalid, "WriteAllCancellable: conn is null");
+  }
+  const auto* bytes = static_cast<const char*>(data);
+  // 16 KiB 一块：与预读块同量级，块间检查取消探针；每块的写等待最多 2s
+  // （POSIX 真实现带截止时间；其它平台退化为阻塞写，只在块间检查探针）。
+  constexpr std::size_t kWriteChunk = 16u * 1024u;
+  constexpr int kWriteSliceMs = 2000;
+  std::size_t sent = 0;
+  while (sent < n) {
+    if (cancel_probe && cancel_probe()) {
+      return Status::Error(ErrorCode::kLlmAborted,
+                           "llm: 已按用户取消中止请求写入（stream cancelled）");
+    }
+    const std::size_t take = std::min(kWriteChunk, n - sent);
+    const Status st = conn->WriteAllWithTimeout(bytes + sent, take, kWriteSliceMs);
+    if (!st.ok()) {
+      // 写超时：这一块可能已经写出去了一部分（WriteAllWithTimeout 不回报进度），
+      // 不能再重发同一块（会把请求流写坏）。先看是不是用户取消；不是就按写超时
+      // 失败（可重试的传输错误，由上层重试策略决定）。
+      if (st.code() == ErrorCode::kDisconnected && st.message() == "write timeout") {
+        if (cancel_probe && cancel_probe()) {
+          return Status::Error(ErrorCode::kLlmAborted,
+                               "llm: 已按用户取消中止请求写入（stream cancelled）");
+        }
+        return Status::Error(ErrorCode::kTransport,
+                             "llm: 写请求超时（对端 " + std::to_string(kWriteSliceMs) +
+                                 "ms 内没有接收，请求已中止）");
+      }
+      return st;
+    }
+    sent += take;
+  }
+  return Status();
+}
 
 }  // namespace dsh

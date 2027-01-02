@@ -1450,7 +1450,11 @@ Status Engine::LoadSessions() {
       if (!SessionEventFromJson(raw, &ev)) continue;
       runtime->folder.Apply(ev);
     }
-    sessions_[id] = std::move(runtime);
+    {
+      // 结构小锁：与 session/cancel 的按 id 查表互斥（见 engine.h 的说明）。
+      std::lock_guard<std::mutex> index_lock(sessions_index_mu_);
+      sessions_[id] = std::move(runtime);
+    }
   }
   return Status();
 }
@@ -1476,6 +1480,7 @@ SessionRuntime* Engine::CreateSession(const std::string& workspace_id,
   // 否则预留语义就丢了、每条提醒都换一个会话。同一 id 已存在时直接返回旧对象
   // （原版 resolveTarget 先 activate 再 create，本内核的等价短路）。
   if (!session_id.empty()) {
+    std::lock_guard<std::mutex> index_lock(sessions_index_mu_);
     auto existing = sessions_.find(session_id);
     if (existing != sessions_.end()) return existing->second.get();
   }
@@ -1515,7 +1520,11 @@ SessionRuntime* Engine::CreateSession(const std::string& workspace_id,
   }
   runtime->folder.SetHeader(header);
   SessionRuntime* raw = runtime.get();
-  sessions_[id] = std::move(runtime);
+  {
+    // 结构小锁：与 session/cancel 的按 id 查表互斥（见 engine.h 的说明）。
+    std::lock_guard<std::mutex> index_lock(sessions_index_mu_);
+    sessions_[id] = std::move(runtime);
+  }
 
   // api-session/added(summary) —— 原版在「会话变可见 / Agent 建好」时发
   // （dsh-api-session-controller/src/index.ts:224-236 的 session/created 与
@@ -6620,7 +6629,11 @@ Status Engine::BuildCompactionDeps(SessionRuntime* session, const dsh::CompactSp
   // 只收 text 块；出现工具调用或空文本即失败（原版 :169/:214-221）。
   const bool spec_set = spec.min_summary_tokens > 0;
   const std::int64_t min_summary_tokens = spec.min_summary_tokens;
-  deps->summarize = [this, llm, llm_provider, summary_max, spec_set, min_summary_tokens](
+  // 取消探针：摘要调用走同一套 LlmRequest（看门狗读等待 + 可取消写）。把会话的
+  // 取消位传进去，压缩摘要期间按停止不必等摘要的 HTTP 往返（秒级）或空闲超时。
+  const std::atomic<bool>* cancel_bit = &session->cancel_requested;
+  deps->summarize = [this, llm, llm_provider, summary_max, spec_set, min_summary_tokens,
+                     cancel_bit](
                        const JsonArray& messages, const Json* tools, std::int64_t max_tokens,
                        dsh::SummaryRecord* out) -> Status {
     if (out == nullptr) return Status::Error(ErrorCode::kArgumentsInvalid, "out is null");
@@ -6656,6 +6669,9 @@ Status Engine::BuildCompactionDeps(SessionRuntime* session, const dsh::CompactSp
     request.model = llm.model;
     request.stream = true;
     request.max_tokens = static_cast<int>(max_tokens > 0 ? max_tokens : summary_max);
+    request.cancel_probe = [cancel_bit]() {
+      return cancel_bit != nullptr && cancel_bit->load();
+    };
     // ---- P5：摘要沿用「最新路由请求」的 reasoningEffort（上游 ebd9fad9f4）----
     // 摘要复用对话前缀以命中 provider 暖缓存，所以当摘要目标与最新路由请求**同 route**
     // 时，参数也要与缓存里那次请求一致：带上它当时实际下发的 reasoningEffort。
@@ -7223,6 +7239,14 @@ void Engine::RunPrompt(SessionRuntime* session, const std::string& text) {
     lreq.reasoning_effort = llm.reasoning_effort;
     // 关闭思考的写法（compat.thinkingFormat 的等价物）：空串＝沿用协议默认。
     lreq.thinking_format = llm.thinking_format;
+    // 取消探针：会话的 cancel_requested（session/cancel 置位）交给 LLM 传输层：
+    //   * 流式读等待（StreamIdleTimeout）每 <=100ms 查一次 → 命中立刻 kLlmAborted；
+    //   * 连接/写请求阶段（WriteAllCancellable）块间也查。
+    // 只靠 on_delta 里的 cancelled() 要等「下一个 chunk 到达」才看得到 —— 模型停顿/
+    // 长思考/网关不回字节时，用户按停止就完全没反应，要等满 5 分钟空闲超时。
+    lreq.cancel_probe = [session]() {
+      return session != nullptr && session->cancel_requested.load();
+    };
     // 自定义请求头（models.providers[*].headers，多行 "Name: Value" 文本）。
     //
     // provider 选择口径必须与 CurrentLlm 完全一致，否则会出现「请求发给了 A
@@ -11859,8 +11883,14 @@ Engine::SpawnSubagentResult Engine::SpawnSubagent(SessionRuntime* parent,
     fork_last_seq = fork_cut.last_seq;
   }
   lineage.is_seeded = fork_cut.inherit;
-  SessionRuntime* child = CreateSession(parent->workspace_id, child_cwd,
-                                       std::string(), &lineage);
+  SessionRuntime* child = nullptr;
+  {
+    // CreateSession 读写 sessions_（全仓约定：调用方持 mu_，其余调用点都持）。
+    // 子代理派发这里原本漏了这把锁 —— 与 session/cancel 的按 id 查表 / 别的
+    // FindSession 并发时是 std::map 结构上的数据竞争。只包建对象本身。
+    std::lock_guard<std::mutex> lock(mu_);
+    child = CreateSession(parent->workspace_id, child_cwd, std::string(), &lineage);
+  }
   if (child == nullptr) {
     std::lock_guard<std::mutex> lock(subagent_mu_);
     auto it = subagent_active_.find(pool_key);

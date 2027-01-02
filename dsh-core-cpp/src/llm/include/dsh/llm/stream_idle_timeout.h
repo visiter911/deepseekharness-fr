@@ -53,6 +53,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -86,6 +87,13 @@ class StreamIdleTimeout final {
   /// 条件变量上，每秒最多 10 次 poll 唤醒。
   static constexpr int kReadSliceMs = 100;
 
+  /// 取消探针的最长检查间隔（毫秒）。
+  ///
+  /// ReadSome 的等待最多等这么久就醒一次检查探针：对端长时间不发字节（模型停顿 /
+  /// 长思考）时，用户按「停止」也要在 ~100ms 内被看到，而不是等下一个 chunk
+  /// （on_delta 里的 cancelled() 只在收到数据时才有机会跑）或等满空闲超时。
+  static constexpr int kCancelPollMs = 100;
+
   StreamIdleTimeout() = default;
   ~StreamIdleTimeout();
 
@@ -108,10 +116,20 @@ class StreamIdleTimeout final {
     Start(std::move(conn), idle_timeout_ms);
   }
 
+  /// 安装取消探针（可为空 = 不检查）。ReadSome 等待期间每 <=kCancelPollMs 调一次；
+  /// 返回 true 时立即结束本次读：demand_active 清掉、返回 code=kLlmAborted 的 Status
+  /// （不置 timed_out_、不关连接）。上层（openai.cc / anthropic.cc 的读循环）
+  /// 把这个 Status 原样上抛 → call_model 非 ok → agent loop 的 cancelled() 分支
+  /// 以 turn/end{kind:"cancelled"} 收尾。
+  /// 探针在调用 ReadSome 的线程上执行（不是后台预读线程），所以可以安全读
+  /// 会话的原子取消位。
+  void SetCancelProbe(std::function<bool()> probe) { cancel_probe_ = std::move(probe); }
+
   /// 读至多 n 字节；ok 且 *out_n==0 表示对端关闭（与 net.h:23-27 的约定一致）。
   /// 相邻两次数据之间的间隔超过超时值时返回 code=kLlmTimeout 的 Status
   /// （原版 dsh-llm-pi-ai/src/adapter.ts:504-506 映射成 TIMEOUT）。
-  /// 超时**不关闭连接**（net.h:52-53）：同一对象可以继续读，直到析构/Stop。
+  /// 取消探针命中时返回 code=kLlmAborted（见 SetCancelProbe）。
+  /// 超时/取消都**不关闭连接**（net.h:52-53）：同一对象可以继续读，直到析构/Stop。
   Status ReadSome(void* buf, std::size_t n, std::size_t* out_n);
 
   /// @returns 是否因空闲超时结束（连接仍可用，见 ReadSome 注释）。
@@ -128,6 +146,7 @@ class StreamIdleTimeout final {
 
   std::shared_ptr<State> state_;
   std::thread worker_;
+  std::function<bool()> cancel_probe_;
   int timeout_ms_ = kDefaultTimeoutMs;
   /// 本平台的 Connection 是否真的支持带截止时间的读（NetCapabilities() 的
   /// “read-timeout=deadline”）。决定超时/停止时走「清 demand + join」还是
@@ -135,5 +154,19 @@ class StreamIdleTimeout final {
   bool deadline_supported_ = true;
   bool timed_out_ = false;
 };
+
+/// 可取消的整段写（LLM 的请求头 + 请求体）。
+///
+/// 为什么需要它：`Connection::WriteAll` 在对端不读（TCP 接收窗口满）时会无限期
+/// 阻塞在 send 上，且不看任何取消位 —— 用户按「停止」在这个阶段完全没反应。
+/// 这里按 16 KiB 分块，每块用 `WriteAllWithTimeout(2000ms)`（POSIX 真实现；
+/// 其它平台继承默认实现、退化为阻塞写），块前/块间检查取消探针；命中返回
+/// code=kLlmAborted（调用方把它当读中断同一条路：call_model 非 ok → agent loop
+/// 的 cancelled() 分支）。块写超时（kDisconnected + "write timeout"）时先再查一次
+/// 探针（命中 → kLlmAborted），否则返回 kTransport：这一块可能已部分写出，不能
+/// 重发（重发会把请求流写坏），由上层重试策略决定是否重试整个请求。
+/// @param cancel_probe 可为空 = 不检查（退化成普通 WriteAll 的语义）。
+Status WriteAllCancellable(Connection* conn, const void* data, std::size_t n,
+                           const std::function<bool()>& cancel_probe);
 
 }  // namespace dsh
