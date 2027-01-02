@@ -137,6 +137,35 @@ std::size_t WaterfallBroker::PendingCount() const {
   return pending_.size();
 }
 
+std::size_t WaterfallBroker::CancelPendingForAgent(const std::string& agent_id) {
+  if (agent_id.empty()) return 0;
+  std::lock_guard<std::mutex> lock(mutex_);
+  std::size_t cancelled = 0;
+  for (auto it = pending_.begin(); it != pending_.end();) {
+    const std::shared_ptr<Waiter>& waiter = it->second;
+    if (waiter == nullptr || waiter->agent_id != agent_id) {
+      ++it;
+      continue;
+    }
+    // 已结算 / 有回执在途：让 Deliver（或等待线程的收尾）按它自己的一次性语义
+    // 落定，不能在这里二次结算覆盖结论。
+    if (waiter->settled || waiter->delivering) {
+      ++it;
+      continue;
+    }
+    const bool approval = waiter->kind == "approval/request";
+    if (approval) waiter->outcome = ApprovalOutcome::kCancelled;
+    SettleLocked(*waiter, false, ErrorCode::kForbidden,
+                 approval ? "approval request cancelled" : "question cancelled",
+                 std::string());
+    // 结算即摘除：与 Deliver 成功后、超时后等待线程的摘除同一口径。等待线程醒来
+    // 还会再 erase 一次（对已摘除的键是 no-op）；迟到的回执得到 no pending event。
+    it = pending_.erase(it);
+    ++cancelled;
+  }
+  return cancelled;
+}
+
 Status WaterfallBroker::AskQuestions(const std::string& agent_id,
                                      const std::vector<QuestionItem>& qs,
                                      const std::string& call_id, int timeout_ms,
@@ -209,6 +238,7 @@ Status WaterfallBroker::AskQuestions(const std::string& agent_id,
 
   auto waiter = std::make_shared<Waiter>();
   waiter->event_id = event.event_id;
+  waiter->agent_id = agent_id;
   waiter->kind = event.kind;
   waiter->questions = qs;
   {
@@ -295,6 +325,7 @@ Status WaterfallBroker::AskApprovalOutcome(
 
   auto waiter = std::make_shared<Waiter>();
   waiter->event_id = event.event_id;
+  waiter->agent_id = agent_id;
   waiter->kind = event.kind;
   int timeout_ms = 0;
   {

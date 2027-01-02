@@ -1109,6 +1109,14 @@ Status Engine::SessionCancel(const Json& args, Json* value, void* user) {
   // 置位由 RunPrompt 的 is_cancelled 每块读一次（原子读，无锁）：
   // 模型读循环会立刻返回非 ok，本轮以 turn/end{kind:"cancelled"} 收尾。
   session->cancel_requested.store(true);
+  // 审批/提问的等待不在读循环里：它们阻塞在 WaterfallBroker 的 condition_variable
+  // 上（AskCommandApproval / ask_user_question 的 call_tool 分支），只置取消位唤不醒，
+  // 要等满 10 分钟默认超时 —— 用户按停止后仍卡在「正在运行命令」。置位后立刻把本会话
+  // 挂起的 waterfall 事件结算为 cancelled：审批 fail-closed 为 kCancelled（绝不放行，
+  // 上层叙述成 APPROVAL_CANCELLED），提问以 kForbidden 失败返回，模型线程马上退出等待。
+  if (e->waterfall_ != nullptr) {
+    (void)e->waterfall_->CancelPendingForAgent(session_id);
+  }
   Json out(JsonObject{});
   out["cancelled"] = Json(true);
   *value = std::move(out);

@@ -109,6 +109,10 @@ add_executable(dsh_tests
   # 走 dsh_actioncards 的真实实现（projection.cc / kind.cc 等），故下面补一条 dsh_actioncards 链接；
   # 该库的 include 目录是 PUBLIC，链接后头文件自然可见。
   actioncards_projection_tests.cc
+  # 1.9.46（cancel-cmd）：审批/提问挂起等待被 session/cancel 唤醒
+  # （WaterfallBroker::CancelPendingForAgent：审批 kCancelled fail-closed、提问 kForbidden、
+  # 只取消目标 agent、结算即摘除、迟到回执 kNotFound）。被测是 dsh_questions 的真实实现。
+  waterfall_cancel_tests.cc
 )
 # dsh_llm 只为 include 其公开头（openai.h 的 EndpointPathFor 是 inline，不需要链接实现）。
 # dsh_wire 只依赖 dsh_foundation（1.9.21 审查 #8 的 WS 帧长/分片上限测试在这里跑）。
@@ -175,6 +179,9 @@ target_include_directories(dsh_tests PRIVATE
 target_link_libraries(dsh_tests PRIVATE dsh_loop)
 # 0.4：验证 settings/update 对 null 的真实语义（dsh_settings 只依赖 foundation）。
 target_link_libraries(dsh_tests PRIVATE dsh_settings)
+# 1.9.46（cancel-cmd）：waterfall_cancel_tests 走 WaterfallBroker 的真实实现
+# （dsh_questions 只依赖 dsh_foundation；MSVC 下照常构建，不在跳过名单里）。
+target_link_libraries(dsh_tests PRIVATE dsh_questions)
 # 0.4：工作区存储域 v3 的真实实现（workspace_040_tests 直接驱动 WorkspaceStore）。
 target_link_libraries(dsh_tests PRIVATE dsh_workspace)
 # 辅助模型纯逻辑层（auxiliary_title_040_tests.cc）。抽成独立库正是为了这里能链接。

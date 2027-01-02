@@ -142,6 +142,23 @@ class WaterfallBroker final {
   /// 客户端回执：扁平 {clientId, eventId, outcome}，字段集合严格校验。
   Status Deliver(const Json& result_args);
 
+  /// 取消某个 agent（会话）名下所有仍挂起的事件（session/cancel 调用）。
+  ///
+  /// 等待者阻塞在本 broker 的 condition_variable 上、不轮询取消位；不主动唤醒
+  /// 就要等到 10 分钟默认超时。本方法把匹配 agent_id 的挂起事件按一次性结算语义
+  /// 落定并唤醒：
+  ///   * 审批：outcome = kCancelled、ok = false、code = kForbidden、
+  ///     message = "approval request cancelled" —— fail-closed，绝不放行；
+  ///     AskApprovalOutcome 返回 ok 的 Status 且 outcome_out = kCancelled
+  ///     （上层按词表把它叙述成 APPROVAL_CANCELLED）；
+  ///   * 提问：ok = false、code = kForbidden、message = "question cancelled"，
+  ///     AskQuestions 返回 kForbidden 错误（调用方把「提问失败：…」回给模型）。
+  ///   * 已结算（settled）或已有回执在途（delivering）的条目不重复结算，
+  ///     留给 Deliver 收尾；被取消的条目立即从 pending_ 摘除（不泄漏；
+  ///     迟到的回执得到 no pending event）。
+  /// @returns 本次实际取消的挂起事件数（诊断/测试用）。
+  std::size_t CancelPendingForAgent(const std::string& agent_id);
+
   /// 调整 AskApproval / AskApprovalOutcome 的等待上限（毫秒；<=0 表示永久等待）。默认 10 分钟。
   void SetDefaultApprovalTimeoutMs(int timeout_ms);
 
@@ -151,6 +168,7 @@ class WaterfallBroker final {
  private:
   struct Waiter {
     std::string event_id;
+    std::string agent_id;      ///< 归属会话；CancelPendingForAgent 按它匹配
     std::string kind;
     bool delivering = false;   ///< 有一个 Deliver 正在校验，防止重复回执并发提交
     bool settled = false;      ///< 结果已提交，等待者可以醒了
